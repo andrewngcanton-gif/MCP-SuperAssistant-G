@@ -98,9 +98,11 @@ export const useToolExecution = () =>
       executions: state.toolExecutions,
       isExecuting: state.isExecuting,
       lastExecutionId: state.lastExecutionId,
+      enqueueExecution: state.enqueueToolExecution,
       startExecution: state.startToolExecution,
       updateExecution: state.updateToolExecution,
       completeExecution: state.completeToolExecution,
+      cancelExecution: state.cancelToolExecution,
       getExecution: state.getToolExecution
     })
   ));

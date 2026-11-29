@@ -19,6 +19,7 @@ export interface EventMap {
   // Tool events
   'tool:detected': { tools: DetectedTool[]; source: string };
   'tool:execution-started': { toolName: string; callId: string };
+  'tool:execution-updated': { execution: ToolExecution };
   'tool:execution-completed': { execution: ToolExecution };
   'tool:execution-failed': { toolName: string; error: string; callId: string };
   'tool:list-updated': { tools: Tool[] };

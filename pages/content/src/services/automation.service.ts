@@ -15,6 +15,7 @@
  */
 
 import { useUserPreferences } from '../hooks/useStores';
+import { useToolStore } from '../stores/tool.store';
 import { useCurrentAdapter } from '../hooks/useAdapter';
 import { eventBus } from '../events/event-bus';
 import {
@@ -37,6 +38,7 @@ import {
   type AistudioProvenance,
 } from '../render_prescript/src/provenance/aistudioTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
+import { TOOL_TIMEOUT_DEFAULTS } from '@extension/shared';
 
 // Store references for accessing state outside React components
 
@@ -1153,7 +1155,8 @@ export class AutomationService {
         return;
       }
 
-      const running = !!document.querySelector('.function-block.exec-running');
+      const storeExecuting = useToolStore.getState().isExecuting;
+      const running = storeExecuting || !!document.querySelector('.function-block.exec-running, .function-block.exec-queued');
       const pending = ((window as any).__mcpExecPending || 0) > 0;
       // Only loading blocks with positive current-lifecycle evidence count. Historical/abandoned
       // loaders (pre-existing, abruptly ended, completed, or no live incomplete source) are ignored.
@@ -1175,17 +1178,23 @@ export class AutomationService {
           && block.classList.contains('function-loading')
           && this.isLoadingBlockCurrent(block);
         const active = !!block && (
+          block.classList.contains('exec-queued') ||
           block.classList.contains('exec-running') ||
           block.classList.contains('exec-success') ||
-          block.classList.contains('exec-error')
+          block.classList.contains('exec-error') ||
+          block.classList.contains('exec-timed-out')
         );
         if (hasBody) done++;
         if (active || currentLoading || hasBody) expected++; // || hasBody keeps done <= expected invariant
       });
       const resultsPending = done < expected;
 
-      // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage
-      const deferredTooLong = Date.now() - this.submitDeferStart > 60000;
+      // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage;
+      // allow up to 310s when the tool store confirms an active long-running execution.
+      const hardCapMs = storeExecuting
+        ? TOOL_TIMEOUT_DEFAULTS.settleHardCapMs
+        : TOOL_TIMEOUT_DEFAULTS.nonExecutingSubmitCapMs;
+      const deferredTooLong = Date.now() - this.submitDeferStart > hardCapMs;
 
       if ((running || pending || streaming || resultsPending) && !deferredTooLong) {
         this.pendingSubmitTimer = window.setTimeout(check, 500);

@@ -375,6 +375,7 @@ const makeJsonlPre = (
 
 async function runTest(name: string, fn: () => Promise<void>) {
   try {
+    useToolStore.setState({ toolExecutions: {}, isExecuting: false, lastExecutionId: null });
     localStorage.clear();
     renderedFunctionBlocks.clear();
     inputChips.teardown();
@@ -386,6 +387,7 @@ async function runTest(name: string, fn: () => Promise<void>) {
   } catch (err: any) {
     results.push({ name, pass: false, error: err?.stack || String(err) });
   } finally {
+    useToolStore.setState({ toolExecutions: {}, isExecuting: false, lastExecutionId: null });
     delete (window as any).mcpClient;
     delete (window as any).__mcpAutomationState;
     delete (window as any).__mcpToolEnablement;

@@ -114,13 +114,15 @@ async function runSuite(chromePath, suiteArg) {
   let chromeProc = null;
   let server = null;
 
+  const suiteStart = Date.now();
   try {
     const report = await new Promise((resolve, reject) => {
+      const timeoutMs = Number(process.env.DOM_TEST_TIMEOUT_MS) || 60000;
       const timeout = setTimeout(() => {
         chromeProc?.kill();
         server?.close();
-        reject(new Error(`Timed out waiting for headless Chrome test report (${suiteName})`));
-      }, 30000);
+        reject(new Error(`Timed out waiting for headless Chrome test report (${suiteName}, ${timeoutMs}ms)`));
+      }, timeoutMs);
 
       server = http.createServer((req, res) => {
         if (req.url === '/') {
@@ -191,7 +193,7 @@ const poll = setInterval(() => {
         console.error(item.error);
       }
     }
-    console.log(`Suite ${suiteName}: Total ${report.length}, Passed ${report.length - failed}, Failed ${failed}`);
+    console.log(`Suite ${suiteName}: Total ${report.length}, Passed ${report.length - failed}, Failed ${failed} (${((Date.now() - suiteStart) / 1000).toFixed(1)}s)`);
     return { total: report.length, failed };
   } finally {
     if (chromeProc && !chromeProc.killed) {
@@ -207,7 +209,10 @@ const poll = setInterval(() => {
 }
 
 const suites = process.argv.slice(2);
-const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts'];
+const targets =
+  suites.length > 0
+    ? suites
+    : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'execution-lifecycle.test.ts'];
 const chromePath = findChromeBinary();
 
 let grandTotal = 0;

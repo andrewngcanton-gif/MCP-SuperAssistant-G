@@ -217,6 +217,7 @@ function setupStoresAndAdapter(): AIStudioAdapter {
 
 async function runTest(name: string, fn: () => Promise<void>) {
   try {
+    useToolStore.setState({ toolExecutions: {}, isExecuting: false, lastExecutionId: null });
     inputChips.teardown();
     automationService.cleanup();
     __resetAistudioTurnGateForTests();
@@ -225,6 +226,7 @@ async function runTest(name: string, fn: () => Promise<void>) {
   } catch (err: any) {
     results.push({ name, pass: false, error: err?.stack || String(err) });
   } finally {
+    useToolStore.setState({ toolExecutions: {}, isExecuting: false, lastExecutionId: null });
     inputChips.teardown();
     automationService.cleanup();
     __resetAistudioTurnGateForTests();

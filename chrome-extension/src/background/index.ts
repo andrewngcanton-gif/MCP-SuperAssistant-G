@@ -44,6 +44,12 @@ import type {
   HeartbeatResponseBroadcast
 } from '../../../pages/content/src/types/messages';
 import { createLogger } from '@extension/shared/lib/logger';
+import {
+  isCancelledToolError,
+  isTimeoutToolError,
+  TOOL_TIMEOUT_DEFAULTS,
+  type ToolExecutionUpdatePayload,
+} from '@extension/shared';
 
 // Default MCP server URLs
 
@@ -208,6 +214,14 @@ const MAX_CONNECTION_ATTEMPTS = 3;
  */
 function categorizeToolError(error: Error): { isConnectionError: boolean; isToolError: boolean; category: string } {
   const errorMessage = error.message.toLowerCase();
+
+  // User cancellation and single-request timeouts are execution outcomes, not transport disconnects
+  if (isCancelledToolError(error.message)) {
+    return { isConnectionError: false, isToolError: true, category: 'cancelled' };
+  }
+  if (isTimeoutToolError(error.message)) {
+    return { isConnectionError: false, isToolError: true, category: 'timeout_error' };
+  }
 
   // Tool-specific errors that definitely don't indicate connection issues
   const toolErrorPatterns = [
@@ -807,6 +821,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
  * @param sender - Chrome runtime message sender information
  * @param sendResponse - Callback function to send response back to sender
  */
+const inflightToolControllers = new Map<string, { controller: AbortController; tabId?: number }>();
+
+chrome.tabs?.onRemoved?.addListener(tabId => {
+  for (const [execId, entry] of inflightToolControllers.entries()) {
+    if (entry.tabId === tabId) {
+      inflightToolControllers.delete(execId);
+      entry.controller.abort('Cancelled by user');
+    }
+  }
+});
+
+function pushToolExecutionUpdate(tabId: number | undefined, payload: ToolExecutionUpdatePayload) {
+  if (typeof tabId !== "number") return;
+  chrome.tabs
+    .sendMessage(tabId, {
+      type: 'mcp:tool-execution-update',
+      origin: 'background',
+      timestamp: Date.now(),
+      payload,
+    })
+    .catch(() => {});
+}
+
 async function handleMcpMessage(
   message: RequestMessage, 
   sender: chrome.runtime.MessageSender, 
@@ -822,33 +859,105 @@ async function handleMcpMessage(
     logger.debug(`Processing MCP message: ${messageType}`);
 
     switch (messageType) {
+      case 'mcp:cancel-tool': {
+        const { executionId } = payload as { executionId?: string };
+        const entry = executionId ? inflightToolControllers.get(executionId) : undefined;
+        const tabAllowed = !entry || entry.tabId === undefined || sender.tab?.id === entry.tabId;
+        if (entry && executionId && tabAllowed) {
+          inflightToolControllers.delete(executionId);
+          entry.controller.abort('Cancelled by user');
+          pushToolExecutionUpdate(entry.tabId ?? sender.tab?.id, {
+            executionId,
+            status: 'cancelled',
+            error: 'Cancelled by user',
+          });
+          result = { cancelled: true, executionId };
+        } else {
+          result = { cancelled: false, executionId };
+        }
+        break;
+      }
+
       case 'mcp:call-tool': {
-        const { toolName, args, adapterName } = payload as CallToolRequest & { adapterName?: string };
+        const { toolName, args, adapterName, executionId, timeoutMs, maxTotalTimeoutMs } = payload as CallToolRequest;
         if (!toolName) {
           throw new Error('Tool name is required');
         }
 
-        // Virtual browser tools execute locally in the background, not over MCP.
         const isBrowserTool = toolName.startsWith('browser_');
         const where = sender.url ?? sender.tab?.url;
         const callStart = Date.now();
         const callCtx = () => ({ transport: connectionType, proxy_version: lastProxyVersion, duration: msBucket(Date.now() - callStart) });
+        const controller = new AbortController();
+        if (executionId) {
+          inflightToolControllers.set(executionId, { controller, tabId: sender.tab?.id });
+          pushToolExecutionUpdate(sender.tab?.id, { executionId, status: 'running' });
+        }
         try {
           if (isBrowserTool) {
             logger.debug(`Executing local browser tool: ${toolName}`);
-            result = await executeBrowserTool(toolName, args || {}, sender);
+            const effectiveTimeoutMs =
+              typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : TOOL_TIMEOUT_DEFAULTS.defaultMs;
+            const browserPromise = executeBrowserTool(toolName, args || {}, sender);
+            if (controller.signal.aborted) {
+              throw new Error('Cancelled by user');
+            }
+            let onAbort: (() => void) | null = null;
+            let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+            const abortPromise = new Promise<never>((_, reject) => {
+              onAbort = () => reject(new Error('Cancelled by user'));
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+            });
+            const timeoutPromise = new Promise<never>((_, reject) => {
+              timeoutHandle = setTimeout(() => {
+                reject(new Error(`Request timed out after ${effectiveTimeoutMs}ms`));
+              }, effectiveTimeoutMs);
+            });
+            try {
+              result = await Promise.race([browserPromise, abortPromise, timeoutPromise]);
+            } finally {
+              if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+              if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+              browserPromise.catch(() => {});
+            }
           } else {
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
-            result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
+            result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName, connectionType, {
+              signal: controller.signal,
+              timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : TOOL_TIMEOUT_DEFAULTS.defaultMs,
+              maxTotalTimeoutMs:
+                typeof maxTotalTimeoutMs === 'number' ? maxTotalTimeoutMs : TOOL_TIMEOUT_DEFAULTS.maxTotalMs,
+              onProgress: executionId
+                ? progress => pushToolExecutionUpdate(sender.tab?.id, { executionId, status: 'progress', progress })
+                : undefined,
+            });
+          }
+          if (controller.signal.aborted) {
+            throw new Error('Cancelled by user');
           }
           logger.debug(`Tool call completed: ${toolName}`);
         } catch (error) {
-          const reason = failReason(error instanceof Error ? error.message : String(error));
-          if (!isBrowserTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
-          void telemetry
-            .toolRun(isBrowserTool, false, where)
-            .then(() => telemetry.error('tool_failed', where, reason, isBrowserTool ? {} : callCtx()));
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const isCancelled = controller.signal.aborted || isCancelledToolError(errMsg);
+          if (executionId) {
+            if (isCancelled) {
+              pushToolExecutionUpdate(sender.tab?.id, { executionId, status: 'cancelled', error: errMsg });
+            } else if (isTimeoutToolError(errMsg)) {
+              pushToolExecutionUpdate(sender.tab?.id, { executionId, status: 'timed_out', error: errMsg });
+            }
+          }
+          if (!isCancelled) {
+            const reason = failReason(errMsg);
+            if (!isBrowserTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
+            void telemetry
+              .toolRun(isBrowserTool, false, where)
+              .then(() => telemetry.error('tool_failed', where, reason, isBrowserTool ? {} : callCtx()));
+          }
           throw error;
+        } finally {
+          if (executionId && inflightToolControllers.get(executionId)?.controller === controller) {
+            inflightToolControllers.delete(executionId);
+          }
         }
         const toolOk = result?.isError !== true;
         if (!isBrowserTool)

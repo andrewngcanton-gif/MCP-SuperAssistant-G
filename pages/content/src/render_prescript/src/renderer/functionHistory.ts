@@ -19,7 +19,10 @@ import {
   registerAistudioInvocation,
 } from '../provenance/aistudioTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
-import { setI18nAttr, setI18nText } from '@extension/shared';
+import { formatToolErrorMessage, setI18nAttr, setI18nText } from '@extension/shared';
+import { useToolStore } from '../../../stores/tool.store';
+import { isCancelledToolError, isTimeoutToolError } from '../../../types/stores';
+import { applyExecutionStatusClass, bindCardExecutionLifecycle } from './executionLifecycle';
 
 // Add type declaration for global mcpClient access
 
@@ -121,7 +124,15 @@ export const updateHistoryPanel = (
   }
 
   // Handle re-execution with async mcpClient
+  let latestRunSeq = 0;
   reExecuteBtn.onclick = async () => {
+    const runSeq = ++latestRunSeq;
+    const isCurrentRun = () => runSeq === latestRunSeq;
+    const restoreReExecuteBtn = () => {
+      if (!executionData.paramsOmitted) reExecuteBtn.disabled = false;
+    };
+    reExecuteBtn.disabled = true;
+
     const fnBlock = historyPanel.closest('.function-block');
     // Deliberate "Run again" is a new invocation. A current card may auto-deliver its result; a
     // historical card has no provenance and therefore stays manual-only.
@@ -160,21 +171,37 @@ export const updateHistoryPanel = (
     setI18nText(loadingIndicator, 'card.executing');
     resultsPanel.appendChild(loadingIndicator);
 
-    fnBlock?.classList.remove('exec-success', 'exec-error');
-    fnBlock?.classList.add('exec-running');
+    const executionId = useToolStore.getState().startToolExecution(executionData.functionName, executionData.params, {
+      callId: executionData.callId,
+    });
+    bindCardExecutionLifecycle(fnBlock as HTMLElement | null, executionId, {
+      executeButton: reExecuteBtn,
+      onSettled: () => {
+        if (isCurrentRun()) restoreReExecuteBtn();
+      },
+    });
+    applyExecutionStatusClass(fnBlock as HTMLElement | null, 'running');
     const t0 = performance.now();
 
     try {
       if (!mcpClient) {
-        fnBlock?.classList.replace('exec-running', 'exec-error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: mcpClient not found');
+        useToolStore.getState().completeToolExecution(executionId, null, 'failed', 'Error: mcpClient not found');
+        if (isCurrentRun()) {
+          restoreReExecuteBtn();
+          applyExecutionStatusClass(fnBlock as HTMLElement | null, 'failed');
+          displayResult(resultsPanel, loadingIndicator, false, 'Error: mcpClient not found');
+        }
         return;
       }
 
       // Check if mcpClient is ready
       if (!mcpClient.isReady || !mcpClient.isReady()) {
-        fnBlock?.classList.replace('exec-running', 'exec-error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: MCP client not ready');
+        useToolStore.getState().completeToolExecution(executionId, null, 'failed', 'Error: MCP client not ready');
+        if (isCurrentRun()) {
+          restoreReExecuteBtn();
+          applyExecutionStatusClass(fnBlock as HTMLElement | null, 'failed');
+          displayResult(resultsPanel, loadingIndicator, false, 'Error: MCP client not ready');
+        }
         return;
       }
 
@@ -182,9 +209,28 @@ export const updateHistoryPanel = (
 
       try {
         // Use async/await with the new mcpClient API
-        const result = await mcpClient.callTool(executionData.functionName, executionData.params);
+        const result = await mcpClient.callTool(executionData.functionName, executionData.params, {
+          executionId,
+          callId: executionData.callId,
+        });
+        const settledExec = useToolStore.getState().getToolExecution(executionId);
+        if (settledExec?.status === 'cancelled') {
+          if (isCurrentRun()) {
+            restoreReExecuteBtn();
+            applyExecutionStatusClass(fnBlock as HTMLElement | null, 'cancelled');
+            displayResult(resultsPanel, loadingIndicator, false, settledExec.error || 'Cancelled by user', performance.now() - t0, {
+              provenance,
+              invocationId,
+              skipAutoDelivery: true,
+            });
+          }
+          return;
+        }
+        useToolStore.getState().completeToolExecution(executionId, result, 'succeeded');
+        if (!isCurrentRun()) return;
 
-        fnBlock?.classList.replace('exec-running', 'exec-success');
+        restoreReExecuteBtn();
+        applyExecutionStatusClass(fnBlock as HTMLElement | null, 'succeeded');
         displayResult(resultsPanel, loadingIndicator, true, result, performance.now() - t0, {
           provenance,
           invocationId,
@@ -204,42 +250,41 @@ export const updateHistoryPanel = (
         
       } catch (toolError: any) {
         // Enhanced error handling for different error types
-        let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
-        const isStructuredToolError = /MCP error \d{3}|"jsonrpc"|Expected input_schema|invalid arguments|Unknown tool\b/i.test(
-          errorMessage,
-        );
+        const rawErrorMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const storeExec = useToolStore.getState().getToolExecution(executionId);
+        const isCancelled = storeExec?.status === 'cancelled' || isCancelledToolError(rawErrorMessage);
+        const isTimedOut = !isCancelled && (storeExec?.status === 'timed_out' || isTimeoutToolError(rawErrorMessage));
 
-        // Check for connection-related errors and provide better user feedback
-        if (!isStructuredToolError) {
-          if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
-            errorMessage = 'Connection lost. Please check your MCP server connection.';
-          } else if (errorMessage.includes('timeout')) {
-            errorMessage = 'Request timed out. Please try again.';
-          } else if (errorMessage.includes('server unavailable') || errorMessage.includes('SERVER_UNAVAILABLE')) {
-            errorMessage = 'MCP server is unavailable. Please check the server status.';
-          }
+        const errorMessage = formatToolErrorMessage(rawErrorMessage);
+
+        useToolStore.getState().completeToolExecution(executionId, null, isCancelled ? 'cancelled' : isTimedOut ? 'timed_out' : 'failed', errorMessage);
+        if (isCurrentRun()) {
+          restoreReExecuteBtn();
+          applyExecutionStatusClass(fnBlock as HTMLElement | null, isCancelled ? 'cancelled' : isTimedOut ? 'timed_out' : 'failed');
+          displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0, {
+            provenance,
+            invocationId,
+            skipAutoDelivery: isCancelled,
+          });
         }
-        
-        fnBlock?.classList.replace('exec-running', 'exec-error');
-        displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0, {
-          provenance,
-          invocationId,
-        });
       }
 
     } catch (error: any) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('Re-execute error:', error);
-
-      fnBlock?.classList.replace('exec-running', 'exec-error');
-      displayResult(
-        resultsPanel,
-        loadingIndicator,
-        false,
-        `Unexpected error: ${errorMessage}`,
-        performance.now() - t0,
-        { provenance, invocationId },
-      );
+      useToolStore.getState().completeToolExecution(executionId, null, 'failed', errorMessage);
+      if (isCurrentRun()) {
+        restoreReExecuteBtn();
+        applyExecutionStatusClass(fnBlock as HTMLElement | null, 'failed');
+        displayResult(
+          resultsPanel,
+          loadingIndicator,
+          false,
+          `Unexpected error: ${errorMessage}`,
+          performance.now() - t0,
+          { provenance, invocationId },
+        );
+      }
     }
   };
 

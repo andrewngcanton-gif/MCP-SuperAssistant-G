@@ -1244,12 +1244,46 @@ const baseStyles = `
   }
 
   /* Execution status accent on the block */
-  .function-block.exec-running { border-left: 3px solid var(--light-primary); }
-  .function-block.exec-success { border-left: 3px solid var(--light-success); }
-  .function-block.exec-error   { border-left: 3px solid var(--light-error); }
-  .function-block.theme-dark.exec-running { border-left-color: var(--dark-primary); }
-  .function-block.theme-dark.exec-success { border-left-color: var(--dark-success); }
-  .function-block.theme-dark.exec-error   { border-left-color: var(--dark-error); }
+  .function-block.exec-queued    { border-left: 3px solid var(--light-border, #d0d7de); }
+  .function-block.exec-running   { border-left: 3px solid var(--light-primary); }
+  .function-block.exec-success   { border-left: 3px solid var(--light-success); }
+  .function-block.exec-error     { border-left: 3px solid var(--light-error); }
+  .function-block.exec-timed-out { border-left: 3px solid #d97706; }
+  .function-block.exec-cancelled { border-left: 3px solid #9ca3af; }
+  .function-block.theme-dark.exec-queued    { border-left-color: var(--dark-border, #4b5563); }
+  .function-block.theme-dark.exec-running   { border-left-color: var(--dark-primary); }
+  .function-block.theme-dark.exec-success   { border-left-color: var(--dark-success); }
+  .function-block.theme-dark.exec-error     { border-left-color: var(--dark-error); }
+  .function-block.theme-dark.exec-timed-out { border-left-color: #f59e0b; }
+  .function-block.theme-dark.exec-cancelled { border-left-color: #6b7280; }
+
+  @keyframes execDotPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.82); }
+  }
+  .exec-status-badge {
+    display: inline-flex; align-items: center; gap: 5px; margin-left: auto; margin-right: 6px;
+    font-size: 12px; font-weight: 500; line-height: 1.2; white-space: nowrap; max-width: 280px;
+    overflow: hidden; text-overflow: ellipsis; color: var(--light-text-secondary, #57606a);
+  }
+  .function-block.theme-dark .exec-status-badge { color: var(--dark-text-secondary, #9ca3af); }
+  .exec-status-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; }
+  .exec-status-badge[data-status="queued"] .exec-status-dot { background: #9ca3af; }
+  .exec-status-badge[data-status="running"] .exec-status-dot { background: var(--light-primary, #2563eb); animation: execDotPulse 1.2s ease-in-out infinite; }
+  .function-block.theme-dark .exec-status-badge[data-status="running"] .exec-status-dot { background: var(--dark-primary, #60a5fa); }
+  .exec-status-badge[data-status="succeeded"] .exec-status-dot,
+  .exec-status-badge[data-status="success"] .exec-status-dot { background: var(--light-success, #16a34a); }
+  .exec-status-badge[data-status="timed_out"] .exec-status-dot { background: #d97706; }
+  .exec-status-badge[data-status="cancelled"] .exec-status-dot { background: #9ca3af; }
+  .exec-status-badge[data-status="failed"] .exec-status-dot,
+  .exec-status-badge[data-status="error"] .exec-status-dot { background: var(--light-error, #dc2626); }
+  .cancel-exec-button {
+    display: inline-flex; align-items: center; justify-content: center; padding: 3px 8px; margin-left: 6px;
+    font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(220, 38, 38, 0.35);
+    background: rgba(220, 38, 38, 0.08); color: #dc2626; cursor: pointer;
+  }
+  .cancel-exec-button:hover { background: rgba(220, 38, 38, 0.16); border-color: rgba(220, 38, 38, 0.55); }
+  .function-block.theme-dark .cancel-exec-button { border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.12); color: #f87171; }
 
   /* Result panel header */
   .result-header {
@@ -1375,10 +1409,14 @@ const baseStyles = `
   }
   .function-block.theme-dark { color: var(--dark-text); }
   .function-block.function-loading,
-  .function-block.exec-running,
+  .function-block.exec-queued,
   .function-block.exec-success,
   .function-block.exec-error,
+  .function-block.exec-timed-out,
+  .function-block.exec-cancelled,
   .function-block.auto-expanded { border-left-width: 1px !important; }
+  .function-block.exec-running { border-left-width: 3px !important; border-left-color: var(--light-primary, #2563eb) !important; }
+  .function-block.theme-dark.exec-running { border-left-color: var(--dark-primary, #60a5fa) !important; }
   .function-block .language-tag,
   .function-block .function-name .call-id { display: none; }
 

@@ -2,7 +2,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { LoggingMessageNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 
-import type { ITransportPlugin, PluginMetadata, PluginConfig } from '../../types/plugin.js';
+import type { ITransportPlugin, PluginMetadata, PluginConfig, ToolCallOptions } from '../../types/plugin.js';
+import { buildToolCallRequestOptions } from '../requestOptions.js';
 import type { WebSocketPluginConfig } from '../../types/config.js';
 import { WebSocketTransport } from './WebSocketTransport.js';
 import { createLogger } from '@extension/shared/lib/logger';
@@ -194,7 +195,7 @@ export class WebSocketPlugin implements ITransportPlugin {
     }
   }
 
-  async callTool(client: Client, toolName: string, args: any): Promise<any> {
+  async callTool(client: Client, toolName: string, args: any, options?: ToolCallOptions): Promise<any> {
     if (!this.isConnected()) {
       throw new Error('WebSocket Plugin: Not connected');
     }
@@ -202,7 +203,8 @@ export class WebSocketPlugin implements ITransportPlugin {
     logger.debug(`Calling tool: ${toolName}`);
 
     try {
-      const result = await client.callTool({ name: toolName, arguments: args });
+      const requestOptions = buildToolCallRequestOptions(options);
+      const result = await client.callTool({ name: toolName, arguments: args }, undefined, requestOptions);
       logger.debug(`Tool call completed: ${toolName}`);
       return result;
     } catch (error) {

@@ -4,7 +4,7 @@ import { storeExecutedFunction, generateContentSignature } from '../mcpexecute/s
 import { checkAndDisplayFunctionHistory, createHistoryPanel, updateHistoryPanel } from './functionHistory';
 import { extractJSONParameters, stripLanguageTags, extractCleanContent } from '../parser/jsonFunctionParser';
 import { createLogger } from '@extension/shared/lib/logger';
-import { bindI18nDomSync, clearI18nText, setI18nAttr, setI18nText, t } from '@extension/shared';
+import { bindI18nDomSync, clearI18nText, formatToolErrorMessage, setI18nAttr, setI18nText, t } from '@extension/shared';
 import {
   claimAistudioAutomaticInvocation,
   createAistudioInvocationId,
@@ -17,6 +17,9 @@ import {
 } from '../provenance/aistudioTurnGate';
 import { canGeminiAutoExecute, isGeminiHost } from '../provenance/geminiTurnGate';
 import { canAistudioAppsAutoExecute, isAistudioAppsHost } from '../provenance/aistudioAppsTurnGate';
+import { useToolStore } from '../../../stores/tool.store';
+import { isCancelledToolError, isTerminalExecutionStatus, isTimeoutToolError } from '../../../types/stores';
+import { applyExecutionStatusClass, bindCardExecutionLifecycle } from './executionLifecycle';
 
 // Add type declarations for the global adapter and mcpClient access
 
@@ -414,6 +417,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
   // Cache DOM references for performance
   const buttonText = executeButton.querySelector('span')!;
+  let latestRunSeq = 0;
 
   // Optimized click handler with better performance and mcpClient integration
   executeButton.onclick = async (event?: MouseEvent) => {
@@ -422,6 +426,13 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
     // A programmatic click is the renderer's automatic path and must pass every live gate.
     // A trusted click is the user's explicit action: it may run historical cards, but its result
     // still carries no provenance so automation cannot insert/submit it into a stale context.
+    const cancelPreQueued = (reason: string) => {
+      const qid = fnBlock?.dataset.mcpExecutionId;
+      if (fnBlock && qid) {
+        delete fnBlock.dataset.mcpExecutionId;
+        useToolStore.getState().cancelToolExecution(qid, reason);
+      }
+    };
     const isAutomaticClick = event ? event.isTrusted === false : false;
     if (isAistudioHost() && isAutomaticClick) {
       if (
@@ -430,6 +441,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         !isAistudioAutomaticActionEnabled(functionName)
       ) {
         logger.debug(`Blocked automatic execute click for non-current AI Studio call ${functionName}`);
+        cancelPreQueued('Blocked automatic execute');
         return;
       }
     }
@@ -444,6 +456,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         if (!invocationId) invocationId = claimAistudioAutomaticInvocation(provenance, callId);
         if (!invocationId) {
           logger.debug(`Blocked duplicate automatic dispatch for AI Studio call ${callId}`);
+          cancelPreQueued('Blocked duplicate automatic dispatch');
           return;
         }
       } else {
@@ -451,6 +464,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       }
       if (provenance && !registerAistudioInvocation(provenance, callId, invocationId) && isAutomaticClick) {
         logger.debug(`Blocked duplicate automatic invocation registration for AI Studio call ${callId}`);
+        cancelPreQueued('Blocked duplicate automatic invocation');
         return;
       }
     }
@@ -459,12 +473,25 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
     executeButton.disabled = true;
     buttonText.style.display = 'none';
 
-    const setStatus = (s: 'running' | 'success' | 'error') => {
-      if (!fnBlock) return;
-      fnBlock.classList.remove('exec-running', 'exec-success', 'exec-error');
-      fnBlock.classList.add(`exec-${s}`);
+    const runSeq = ++latestRunSeq;
+    const isCurrentRun = () => runSeq === latestRunSeq;
+
+    const setStatus = (s: 'queued' | 'running' | 'success' | 'error' | 'timed_out' | 'cancelled') => {
+      applyExecutionStatusClass(fnBlock, s);
     };
-    setStatus('running');
+    const rawPreQueuedId = fnBlock?.dataset.mcpExecutionId;
+    if (fnBlock && rawPreQueuedId) {
+      delete fnBlock.dataset.mcpExecutionId;
+    }
+    const preQueuedExec = rawPreQueuedId ? useToolStore.getState().getToolExecution(rawPreQueuedId) : undefined;
+    const preQueuedId =
+      rawPreQueuedId && (!preQueuedExec || !isTerminalExecutionStatus(preQueuedExec.status))
+        ? rawPreQueuedId
+        : undefined;
+    const executionId = useToolStore.getState().startToolExecution(functionName, parameters, {
+      id: preQueuedId,
+      callId,
+    });
     const t0 = performance.now();
 
     // Add spinner efficiently
@@ -494,11 +521,21 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       }
     };
 
+    bindCardExecutionLifecycle(fnBlock, executionId, {
+      executeButton,
+      buttonText,
+      onSettled: () => {
+        if (isCurrentRun()) resetButtonState();
+      },
+    });
+    setStatus('running');
+
     try {
       // Use global mcpClient instead of mcpHandler
       const mcpClient = (window as any).mcpClient;
 
       if (!mcpClient) {
+        useToolStore.getState().completeToolExecution(executionId, null, 'failed', 'Error: mcpClient not found');
         resetButtonState();
         setStatus('error');
         displayResult(resultsPanel, loadingIndicator, false, 'Error: mcpClient not found');
@@ -508,6 +545,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
       // Check if mcpClient is ready
       if (!mcpClient.isReady || !mcpClient.isReady()) {
+        useToolStore.getState().completeToolExecution(executionId, null, 'failed', 'Error: MCP client not ready');
         resetButtonState();
         setStatus('error');
         displayResult(resultsPanel, loadingIndicator, false, 'Error: MCP client not ready');
@@ -528,7 +566,22 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
       // Call tool using the new mcpClient async API
       try {
-        const result = await mcpClient.callTool(functionName, parameters);
+        const result = await mcpClient.callTool(functionName, parameters, { executionId, callId });
+        const settledExec = useToolStore.getState().getToolExecution(executionId);
+        if (settledExec?.status === 'cancelled') {
+          if (isCurrentRun()) {
+            resetButtonState();
+            setStatus('cancelled');
+            displayResult(resultsPanel, loadingIndicator, false, settledExec.error || 'Cancelled by user', performance.now() - t0, {
+              provenance,
+              invocationId,
+              skipAutoDelivery: true,
+            });
+          }
+          return;
+        }
+        useToolStore.getState().completeToolExecution(executionId, result, 'succeeded');
+        if (!isCurrentRun()) return;
 
         resetButtonState();
         setStatus('success');
@@ -547,37 +600,29 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         updateHistoryPanel(historyPanel, executionData, mcpClient);
 
       } catch (toolError: any) {
-        resetButtonState();
-
         // Enhanced error handling for connection issues
-        let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
-        const isStructuredToolError = /MCP error \d{3}|"jsonrpc"|Expected input_schema|invalid arguments|Unknown tool\b/i.test(
-          errorMessage,
-        );
+        const rawErrorMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const storeExec = useToolStore.getState().getToolExecution(executionId);
+        const isContextInvalid = isExtensionContextInvalidError(rawErrorMessage);
+        const isCancelled = storeExec?.status === 'cancelled' || isCancelledToolError(rawErrorMessage);
+        const isTimedOut = !isCancelled && (storeExec?.status === 'timed_out' || isTimeoutToolError(rawErrorMessage));
 
-        // Check for connection-related errors and provide better user feedback
-        if (!isStructuredToolError) {
-          if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
-            errorMessage = 'Connection lost. Please check your MCP server connection.';
-          } else if (errorMessage.includes('timeout')) {
-            errorMessage = 'Request timed out. Please try again.';
-          } else if (errorMessage.includes('server unavailable') || errorMessage.includes('SERVER_UNAVAILABLE')) {
-            errorMessage = 'MCP server is unavailable. Please check the server status.';
-          }
+        const errorMessage = formatToolErrorMessage(rawErrorMessage);
+
+        useToolStore.getState().completeToolExecution(executionId, null, isCancelled ? 'cancelled' : isTimedOut ? 'timed_out' : 'failed', errorMessage);
+        if (isCurrentRun()) {
+          resetButtonState();
+          setStatus(isCancelled ? 'cancelled' : isTimedOut ? 'timed_out' : 'error');
+          displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0, {
+            provenance,
+            invocationId,
+            skipAutoDelivery: isHistoricalCard || isContextInvalid || isCancelled,
+          });
         }
 
-        const isContextInvalid = isExtensionContextInvalidError(errorMessage);
-
-        setStatus('error');
-        displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0, {
-          provenance,
-          invocationId,
-          skipAutoDelivery: isHistoricalCard || isContextInvalid,
-        });
-
-        // Invalidated extension contexts (e.g. tab not refreshed after extension reload) should
-        // display locally without persisting history or dispatching auto-submit events into chat.
-        if (isContextInvalid) {
+        // Cancelled calls and invalidated extension contexts should display locally
+        // without persisting history or dispatching auto-insert/auto-submit events.
+        if (isContextInvalid || isCancelled) {
           return;
         }
 
@@ -613,20 +658,22 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       }
 
     } catch (error: any) {
-      resetButtonState();
-      resultsPanel.style.display = 'block';
-
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('Execute button error:', error);
+      useToolStore.getState().completeToolExecution(executionId, null, 'failed', errorMessage);
 
-      setStatus('error');
-      displayResult(
-        resultsPanel,
-        loadingIndicator,
-        false,
-        `Unexpected error: ${errorMessage}`,
-        performance.now() - t0,
-      );
+      if (isCurrentRun()) {
+        resetButtonState();
+        resultsPanel.style.display = 'block';
+        setStatus('error');
+        displayResult(
+          resultsPanel,
+          loadingIndicator,
+          false,
+          `Unexpected error: ${errorMessage}`,
+          performance.now() - t0,
+        );
+      }
     }
   };
 

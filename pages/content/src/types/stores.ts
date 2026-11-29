@@ -1,3 +1,5 @@
+import type { ToolExecutionProgress } from '@extension/shared';
+
 export interface GlobalSettings {
   theme: 'light' | 'dark' | 'system';
   autoSubmit: boolean;
@@ -36,15 +38,47 @@ export interface DetectedTool {
   confidence: number;
 }
 
+export type ToolExecutionStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled';
+
+export type LegacyToolExecutionStatus = 'pending' | 'success' | 'error';
+
 export interface ToolExecution {
   id: string;
+  callId?: string;
   toolName: string;
   parameters: Record<string, any>;
   result: any; // Keeping 'any' as per original spec for broad compatibility
   timestamp: number;
-  status: 'pending' | 'success' | 'error';
+  queuedAt?: number;
+  startedAt?: number;
+  endedAt?: number;
+  progress?: ToolExecutionProgress;
+  status: ToolExecutionStatus | LegacyToolExecutionStatus;
   error?: string;
 }
+
+export function isActiveExecutionStatus(status: ToolExecution['status']): boolean {
+  return status === 'queued' || status === 'running' || status === 'pending';
+}
+
+export function isTerminalExecutionStatus(status: ToolExecution['status']): boolean {
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'timed_out' ||
+    status === 'cancelled' ||
+    status === 'success' ||
+    status === 'error'
+  );
+}
+
+export { isCancelledToolError, isTimeoutToolError } from '@extension/shared';
 
 export interface SidebarState {
   isVisible: boolean;

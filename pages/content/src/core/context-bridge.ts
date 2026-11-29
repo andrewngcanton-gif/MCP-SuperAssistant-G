@@ -19,6 +19,7 @@ import type {
   McpMessageType
 } from '../types/messages';
 import { createLogger } from '@extension/shared/lib/logger';
+import { isCancelledToolError } from '@extension/shared';
 
 // Legacy compatibility interface
 
@@ -491,7 +492,13 @@ class ContextBridge {
       message.includes('extension context invalidated') ||
       message.includes('chrome runtime not available') ||
       message.includes('invalid arguments') ||
-      message.includes('permission denied')
+      message.includes('permission denied') ||
+      isCancelledToolError(error.message) ||
+      message.includes('request timed out') ||
+      message.includes('mcp error -32001') ||
+      message.includes('mcp error -32602') ||
+      message.includes('mcp error -32601') ||
+      message.includes('mcp error -32600')
     );
   }
 

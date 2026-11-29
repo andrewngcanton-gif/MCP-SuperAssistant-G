@@ -15,8 +15,11 @@ import {
   analyzeJSONSegment,
 } from '../parser/jsonFunctionParser';
 import { createLogger } from '@extension/shared/lib/logger';
-import { setI18nAttr } from '@extension/shared';
+import { setI18nAttr, TOOL_TIMEOUT_DEFAULTS } from '@extension/shared';
 import { telemetry } from '../../../utils/telemetry';
+import { useToolStore } from '../../../stores/tool.store';
+import { isTerminalExecutionStatus } from '../../../types/stores';
+import { bindCardExecutionLifecycle } from './executionLifecycle';
 import {
   claimAistudioAutomaticInvocation,
   getAistudioProvenance,
@@ -92,17 +95,50 @@ if (typeof window !== 'undefined') (window as any).__mcpExecPending = 0;
 // Resolve once a card finishes executing (success or error class set by
 // components.ts), or after a hard timeout so one stuck call can't wedge the queue.
 // ponytail: 250ms class poll, MutationObserver if it ever matters
-const waitForSettled = (blockEl: HTMLElement): Promise<void> =>
+const waitForSettled = (blockEl: HTMLElement, executionId?: string): Promise<void> =>
   new Promise(resolve => {
+    let settled = false;
+    let unsub: (() => void) | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      unsub?.();
+      resolve();
+    };
+    if (executionId) {
+      const cur = useToolStore.getState().getToolExecution(executionId);
+      if (cur && isTerminalExecutionStatus(cur.status)) {
+        resolve();
+        return;
+      }
+      unsub = useToolStore.subscribe(state => {
+        const exec = state.toolExecutions[executionId];
+        if (exec && isTerminalExecutionStatus(exec.status)) {
+          finish();
+        }
+      });
+    }
     const start = Date.now();
     const poll = window.setInterval(() => {
+      if (!blockEl.isConnected) {
+        if (executionId) {
+          const cur = useToolStore.getState().getToolExecution(executionId);
+          if (cur && cur.status === 'queued') {
+            useToolStore.getState().cancelToolExecution(executionId, 'Card detached before execution');
+          }
+        }
+        finish();
+        return;
+      }
       if (
         blockEl.classList.contains('exec-success') ||
         blockEl.classList.contains('exec-error') ||
-        Date.now() - start > 35000 // mcp-client tool timeout is 30s; resolve anyway past that
+        blockEl.classList.contains('exec-timed-out') ||
+        blockEl.classList.contains('exec-cancelled') ||
+        Date.now() - start > TOOL_TIMEOUT_DEFAULTS.settleHardCapMs
       ) {
-        clearInterval(poll);
-        resolve();
+        finish();
       }
     }, 250);
   });
@@ -201,6 +237,7 @@ const canAutoExecuteNow = (block: HTMLElement | null, details: { functionName: s
   const automationState = getAutomationState();
   const settingOn = automationState.autoExecute || (isMetaTool(details.functionName) && automationState.autoDiscovery);
   if (!settingOn) return false;
+  if (block && !block.isConnected) return false;
 
   if (isGeminiHost()) return canGeminiAutoExecute(block);
   if (isAistudioAppsHost()) return canAistudioAppsAutoExecute(block, details.functionName);
@@ -1246,24 +1283,59 @@ const AutoExecutionUtils = {
           if (executeButton) {
             logger.debug(`Auto-execute: Enqueuing function ${functionDetails.functionName}`);
             const blockToSettle = currentBlock;
+            const queuedExecId = useToolStore.getState().enqueueToolExecution(
+              functionDetails.functionName,
+              functionDetails.params || {},
+              { callId: functionDetails.callId },
+            );
+            blockToSettle.dataset.mcpExecutionId = queuedExecId;
+            bindCardExecutionLifecycle(blockToSettle, queuedExecId, {
+              executeButton,
+              buttonText: executeButton.querySelector('span'),
+            });
             (window as any).__mcpExecPending = ((window as any).__mcpExecPending || 0) + 1;
             execChain = execChain
               .then(async () => {
+                const clearQueuedDataset = () => {
+                  if (blockToSettle.dataset.mcpExecutionId === queuedExecId) {
+                    delete blockToSettle.dataset.mcpExecutionId;
+                  }
+                };
                 try {
+                  const queuedState = useToolStore.getState().getToolExecution(queuedExecId);
+                  if (queuedState && isTerminalExecutionStatus(queuedState.status)) {
+                    clearQueuedDataset();
+                    logger.debug(`Auto-execute: queued execution ${queuedExecId} already ${queuedState.status}; skipping click`);
+                    return;
+                  }
                   // Re-check immediately before the queued click: a delayed batch, a settings
                   // change, Disable All, navigation or a remount may have invalidated it.
                   if (!canAutoExecuteNow(blockToSettle, functionDetails)) {
+                    clearQueuedDataset();
                     logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
+                    useToolStore.getState().cancelToolExecution(queuedExecId, 'Auto-execute eligibility changed');
+                    return;
+                  }
+                  const queuedButton = blockToSettle.querySelector<HTMLButtonElement>('.execute-button');
+                  if (!queuedButton) {
+                    clearQueuedDataset();
+                    logger.debug(`Auto-execute: queued execute button missing for block ${blockId}; cancelling`);
+                    useToolStore.getState().cancelToolExecution(queuedExecId, 'Execute button unavailable');
                     return;
                   }
                   telemetry('auto_execute');
-                  const queuedButton = blockToSettle.querySelector<HTMLButtonElement>('.execute-button');
-                  if (functionDetails.invocationId && queuedButton) {
+                  if (functionDetails.invocationId) {
                     queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
                   }
-                  queuedButton?.click();
-                  await waitForSettled(blockToSettle);
+                  queuedButton.disabled = false;
+                  queuedButton.click();
+                  await waitForSettled(blockToSettle, queuedExecId);
                 } catch (e) {
+                  clearQueuedDataset();
+                  const cur = useToolStore.getState().getToolExecution(queuedExecId);
+                  if (cur && !isTerminalExecutionStatus(cur.status)) {
+                    useToolStore.getState().cancelToolExecution(queuedExecId, 'Auto-execute chain error');
+                  }
                   logger.error('Auto-execute chain error:', e);
                 }
               })

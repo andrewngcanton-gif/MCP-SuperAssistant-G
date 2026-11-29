@@ -10,7 +10,7 @@ import { WebSocketPlugin } from '../plugins/websocket/WebSocketPlugin.js';
 import { StreamableHttpPlugin } from '../plugins/streamable-http/StreamableHttpPlugin.js';
 import type { ClientConfig, ConnectionRequest } from '../types/config.js';
 import { DEFAULT_CLIENT_CONFIG } from '../types/config.js';
-import type { TransportType, ITransportPlugin, PluginConfig } from '../types/plugin.js';
+import type { TransportType, ITransportPlugin, PluginConfig, ToolCallOptions } from '../types/plugin.js';
 import type { Primitive, NormalizedTool, PrimitivesResponse } from '../types/primitives.js';
 import type { AllEvents } from '../types/events.js';
 import { createLogger } from '@extension/shared/lib/logger';
@@ -308,7 +308,7 @@ export class McpClient extends EventEmitter<AllEvents> {
     this.clearPrimitivesCache();
   }
 
-  async callTool(toolName: string, args: Record<string, any>, adapterName?: string): Promise<any> {
+  async callTool(toolName: string, args: Record<string, any>, adapterName?: string, options?: ToolCallOptions): Promise<any> {
     if (!this.isConnectedFlag || !this.activePlugin || !this.client) {
       throw new Error('Not connected to any MCP server');
     }
@@ -319,7 +319,7 @@ export class McpClient extends EventEmitter<AllEvents> {
 
     try {
       logger.debug(`Calling tool: ${toolName}`);
-      const result = await this.activePlugin.callTool(this.client, toolName, args);
+      const result = await this.activePlugin.callTool(this.client, toolName, args, options);
 
       const duration = Date.now() - startTime;
       this.emit('tool:call-completed', { toolName, result, duration });
@@ -331,8 +331,9 @@ export class McpClient extends EventEmitter<AllEvents> {
 
       this.emit('tool:call-failed', { toolName, error: toolError, duration });
 
+      const isRequestTimeout = toolError instanceof McpError && toolError.code === ErrorCode.RequestTimeout;
       // Check if connection is still healthy after error
-      if (!(await this.isHealthy())) {
+      if (!options?.signal?.aborted && !isRequestTimeout && !(await this.isHealthy())) {
         this.isConnectedFlag = false;
         this.emit('connection:status-changed', {
           isConnected: false,

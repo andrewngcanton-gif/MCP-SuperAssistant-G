@@ -4,6 +4,7 @@
  * These types ensure consistency between the context bridge, MCP client, and background script
  */
 
+import type { ToolExecutionUpdatePayload } from '@extension/shared';
 import type { ServerConfig, ConnectionStatus, Tool } from './stores';
 
 // Base message structure for all communication
@@ -35,7 +36,22 @@ export interface ResponseMessage<T = any> extends BaseMessage {
 export interface CallToolRequest {
   toolName: string;
   args: Record<string, unknown>;
+  adapterName?: string;
+  executionId?: string;
+  timeoutMs?: number;
+  maxTotalTimeoutMs?: number;
 }
+
+export interface CancelToolRequest {
+  executionId: string;
+}
+
+export interface CancelToolResponse {
+  cancelled: boolean;
+  executionId?: string;
+}
+
+export type ToolExecutionUpdateBroadcast = ToolExecutionUpdatePayload;
 
 export interface CallToolResponse {
   result: any;
@@ -119,6 +135,8 @@ export interface HeartbeatResponseBroadcast {
 // Message type union for better type safety
 export type McpMessageType = 
   | 'mcp:call-tool'
+  | 'mcp:cancel-tool'
+  | 'mcp:tool-execution-update'
   | 'mcp:get-connection-status'
   | 'mcp:get-tools'
   | 'mcp:force-reconnect'
@@ -135,6 +153,10 @@ export interface McpMessageMap {
   'mcp:call-tool': {
     request: CallToolRequest;
     response: CallToolResponse;
+  };
+  'mcp:cancel-tool': {
+    request: CancelToolRequest;
+    response: CancelToolResponse;
   };
   'mcp:get-connection-status': {
     request: GetConnectionStatusRequest;
@@ -184,6 +206,8 @@ export interface McpError {
 export function isValidMessageType(type: string): type is McpMessageType {
   const validTypes: McpMessageType[] = [
     'mcp:call-tool',
+    'mcp:cancel-tool',
+    'mcp:tool-execution-update',
     'mcp:get-connection-status',
     'mcp:get-tools',
     'mcp:force-reconnect',

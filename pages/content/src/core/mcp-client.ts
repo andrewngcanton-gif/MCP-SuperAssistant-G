@@ -2,15 +2,26 @@ import { contextBridge } from './context-bridge';
 import { useConnectionStore } from '../stores/connection.store';
 import { useToolStore } from '../stores/tool.store';
 import { eventBus } from '../events/event-bus';
-import type { ServerConfig, ConnectionStatus } from '../types/stores';
+import { isCancelledToolError, isTimeoutToolError, type ServerConfig, type ConnectionStatus } from '../types/stores';
 import { logMessage } from '../utils/helpers';
 import { pluginRegistry } from '../plugins';
+import { TOOL_TIMEOUT_DEFAULTS } from '@extension/shared';
 import { buildUnknownToolError, META_TOOLS, runMetaTool } from './metaTools';
 
 // Wording that marks a tool error as an argument/validation failure worth
 // answering with the expected schema ("requires"/"must be one of" are the
 // browser tools' phrasing; the rest matches proxy/Zod errors).
 const SCHEMA_HINT_TRIGGER = /invalid|requir|schema|argument|parameter|missing|must be|expected/i;
+const LONG_RUNNING_TOOL_PATTERN = /(^|[._-])(run_shell|shell|exec|bash|cmd|terminal)([._-]|$)/i;
+
+export interface CallToolCallOptions {
+  executionId?: string;
+  callId?: string;
+  timeoutMs?: number;
+  maxTotalTimeoutMs?: number;
+}
+
+export { isCancelledToolError, isTimeoutToolError };
 
 /**
  * McpClient – Enhanced wrapper around ContextBridge for communicating with the
@@ -243,6 +254,26 @@ class McpClient {
       }
     });
 
+    // Listen for per-execution lifecycle/progress pushes from background script
+    contextBridge.onMessage('mcp:tool-execution-update', message => {
+      try {
+        const { executionId, status, progress, error } = message.payload ?? {};
+        if (!executionId || !status) return;
+        const store = useToolStore.getState();
+        if (status === 'running') {
+          store.markToolExecutionRunning(executionId);
+        } else if (status === 'progress' && progress) {
+          store.updateToolExecutionProgress(executionId, progress);
+        } else if (status === 'cancelled') {
+          store.cancelToolExecution(executionId, error || 'Cancelled by user');
+        } else if (status === 'timed_out') {
+          store.completeToolExecution(executionId, null, 'timed_out', error || 'Request timed out');
+        }
+      } catch (error) {
+        logMessage(`[McpClient] Error processing tool execution update: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+
     logMessage('[McpClient] Message listeners configured successfully');
   }
 
@@ -372,110 +403,146 @@ class McpClient {
   /**
    * Call a tool on the MCP server with enhanced error handling and validation
    */
-  async callTool(toolName: string, args: Record<string, unknown>): Promise<any> {
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    options?: CallToolCallOptions,
+  ): Promise<any> {
     if (!this.isInitialized) {
-      throw new Error('McpClient not initialized');
+      const msg = 'McpClient not initialized';
+      if (options?.executionId) {
+        useToolStore.getState().completeToolExecution(options.executionId, null, 'failed', msg);
+      }
+      throw new Error(msg);
     }
 
     if (!toolName || typeof toolName !== 'string') {
       throw new Error('Tool name is required and must be a string');
     }
 
-    // Meta-tools (get_tool_schema / tool_lookup) resolve entirely client-side
-    // from the tool store — no MCP server needed. Intercept BEFORE the
-    // connection guard and BEFORE contextBridge so they work offline and never
-    // reach the background/MCP proxy. Same result shape as a real tool call.
+    if (options?.executionId) {
+      const preExisting = useToolStore.getState().getToolExecution(options.executionId);
+      if (preExisting?.status === 'cancelled') {
+        throw new Error(preExisting.error || 'Cancelled by user');
+      }
+    }
+
     if (META_TOOLS.has(toolName)) {
       logMessage(`[McpClient] Handling meta-tool locally: ${toolName}`);
-      return runMetaTool(toolName, args || {});
+      const metaExecId = useToolStore.getState().startToolExecution(toolName, args || {}, {
+        id: options?.executionId,
+        callId: options?.callId,
+      });
+      try {
+        const metaResult = runMetaTool(toolName, args || {});
+        useToolStore.getState().completeToolExecution(metaExecId, metaResult, 'succeeded');
+        return metaResult;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        useToolStore.getState().completeToolExecution(metaExecId, null, 'failed', msg);
+        throw err;
+      }
     }
 
-    // Validate connection status before making the call.
-    // Virtual browser_* tools execute locally in the background and work with no
-    // MCP server connected — only gate real MCP tools on connection status.
     const connectionStore = useConnectionStore.getState();
     if (!toolName.startsWith('browser_') && connectionStore.status !== 'connected') {
-      throw new Error(`Not connected to MCP server. Current status: ${connectionStore.status}. Please check your connection.`);
+      const msg = `Not connected to MCP server. Current status: ${connectionStore.status}. Please check your connection.`;
+      if (options?.executionId) {
+        useToolStore.getState().completeToolExecution(options.executionId, null, 'failed', msg);
+      }
+      throw new Error(msg);
     }
 
-    // Fast-fail hallucinated tool names locally (~1ms) before hitting the proxy
-    // so auto-execute loops self-correct immediately instead of waiting through retries.
     const { availableTools, enabledTools, isLoadingEnablement } = useToolStore.getState();
     const unknownToolError = buildUnknownToolError(toolName, availableTools, enabledTools, isLoadingEnablement);
     if (unknownToolError) {
       logMessage(`[McpClient] Intercepted unknown tool locally: ${toolName}`);
+      if (options?.executionId) {
+        useToolStore.getState().completeToolExecution(options.executionId, null, 'failed', unknownToolError);
+      }
       throw new Error(unknownToolError);
     }
 
     logMessage(`[McpClient] Calling tool: ${toolName} with args: ${JSON.stringify(args)}`);
 
     const adapterName = pluginRegistry.getActivePlugin()?.name || 'unknown';
+    const timeoutMs =
+      options?.timeoutMs ??
+      (LONG_RUNNING_TOOL_PATTERN.test(toolName) ? TOOL_TIMEOUT_DEFAULTS.longRunningMs : TOOL_TIMEOUT_DEFAULTS.defaultMs);
+    const maxTotalTimeoutMs = Math.max(options?.maxTotalTimeoutMs ?? TOOL_TIMEOUT_DEFAULTS.maxTotalMs, timeoutMs);
 
-    // Generate execution ID for tracking
-    const executionId = useToolStore.getState().startToolExecution(toolName, args);
+    const executionId = useToolStore.getState().startToolExecution(toolName, args, {
+      id: options?.executionId,
+      callId: options?.callId,
+    });
 
     try {
       const result = await contextBridge.sendMessage(
         'background',
         'mcp:call-tool',
-        { toolName, args, adapterName }, // Pass adapter name to background
-        { timeout: 30_000 }
+        { toolName, args, adapterName, executionId, timeoutMs, maxTotalTimeoutMs },
+        { timeout: maxTotalTimeoutMs + TOOL_TIMEOUT_DEFAULTS.bridgeBufferMs, retries: 0 },
       );
 
+      const currentExec = useToolStore.getState().getToolExecution(executionId);
+      if (currentExec?.status === 'cancelled') {
+        throw new Error(currentExec.error || 'Cancelled by user');
+      }
+
       logMessage(`[McpClient] Tool call successful: ${toolName}`);
-
-      // Tool errors usually come back as RESOLVED results (proxy: isError:true;
-      // browser tools: plain text starting with the tool name), not thrown errors —
-      // append the schema hint here too so the model can self-correct.
       this.appendSchemaHint(toolName, result);
-
-      // Update tool execution with success
-      useToolStore.getState().completeToolExecution(executionId, result, 'success');
-
-      // Emit event for tracking
-      eventBus.emit('tool:execution-completed', {
-        execution: {
-          id: executionId,
-          toolName,
-          parameters: args,
-          result,
-          timestamp: Date.now(),
-          status: 'success' as const
-        }
-      });
-
+      useToolStore.getState().completeToolExecution(executionId, result, 'succeeded');
       return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       logMessage(`[McpClient] Tool call failed: ${toolName} - ${errorMessage}`);
 
-      // Update tool execution with error
-      useToolStore.getState().completeToolExecution(executionId, null, 'error', errorMessage);
+      const terminalStatus = isCancelledToolError(errorMessage)
+        ? 'cancelled'
+        : isTimeoutToolError(errorMessage)
+          ? 'timed_out'
+          : 'failed';
 
-      // Emit error event
-      eventBus.emit('tool:execution-failed', {
-        toolName,
-        error: errorMessage,
-        callId: executionId
-      });
+      useToolStore.getState().completeToolExecution(executionId, null, terminalStatus, errorMessage);
 
-      // Check if this is a connection-related error
-      if (this.isConnectionError(errorMessage)) {
+      if (terminalStatus === 'failed' && this.isConnectionError(errorMessage)) {
         logMessage(`[McpClient] Tool call failed due to connection issue, updating connection status`);
         connectionStore.setDisconnected(`Tool call failed: ${errorMessage}`);
       }
 
-      // Schema-on-error: if this looks like a validation error and we know the
-      // tool's schema client-side, append it so the model can self-correct.
       const failedTool = useToolStore.getState().availableTools.find(x => x.name === toolName);
-      if (failedTool && SCHEMA_HINT_TRIGGER.test(errorMessage)) {
+      if (terminalStatus === 'failed' && failedTool && SCHEMA_HINT_TRIGGER.test(errorMessage)) {
         throw new Error(
-          `${errorMessage}\n\nExpected input_schema for ${toolName}:\n` +
+          `${errorMessage}
+
+Expected input_schema for ${toolName}:
+` +
             JSON.stringify(failedTool.input_schema, null, 2),
         );
       }
 
       throw error;
+    }
+  }
+
+  /**
+   * Cancel an in-flight or queued tool execution by executionId.
+   */
+  async cancelToolExecution(executionId: string): Promise<boolean> {
+    if (!executionId) return false;
+    useToolStore.getState().cancelToolExecution(executionId, 'Cancelled by user');
+    if (!this.isInitialized) return true;
+    try {
+      const response = await contextBridge.sendMessage(
+        'background',
+        'mcp:cancel-tool',
+        { executionId },
+        { timeout: 5_000, retries: 0 },
+      );
+      return Boolean(response?.cancelled ?? true);
+    } catch (error) {
+      logMessage(`[McpClient] Failed to notify background of cancellation (${executionId}): ${error instanceof Error ? error.message : String(error)}`);
+      return true;
     }
   }
 
@@ -505,18 +572,19 @@ class McpClient {
    * Check if an error message indicates a connection problem
    */
   private isConnectionError(errorMessage: string): boolean {
+    if (isCancelledToolError(errorMessage) || isTimeoutToolError(errorMessage)) {
+      return false;
+    }
     const connectionErrorPatterns = [
       /connection refused/i,
       /econnrefused/i,
-      /timeout/i,
-      /etimedout/i,
       /network error/i,
       /server unavailable/i,
       /could not connect/i,
       /connection failed/i,
       /transport error/i,
       /fetch failed/i,
-      /chrome runtime error/i
+      /chrome runtime error/i,
     ];
 
     return connectionErrorPatterns.some(pattern => pattern.test(errorMessage));
