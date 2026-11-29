@@ -1,12 +1,13 @@
 // Copyright (c) 2026 andrewngcanton-gif
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-const GEMINI_HOST = 'gemini.google.com';
+import {
+  findVisibleGeminiStopControl,
+  isGeminiControlDisabled,
+  looksLikeGeminiSendControl,
+} from './geminiControls';
 
-const SEND_HINT_RE =
-  /^(?:send|submit)(?:[ -](?:message|prompt|button))?$|^(?:发送|傳送|送出)(?:消息|訊息|提示)?$|^提交$/i;
-const STOP_OR_NON_SEND_RE =
-  /stop|pause|停止|中止|暫停|暂停|mic|voice|attach|upload|tools?|model|menu|more/i;
+const GEMINI_HOST = 'gemini.google.com';
 
 const isBrowser = (): boolean =>
   typeof window !== 'undefined' && typeof document !== 'undefined' && typeof location !== 'undefined';
@@ -55,57 +56,8 @@ const hasSubsequentUserQuery = (target: Element): boolean => {
   return (target.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 };
 
-const isButtonDisabled = (button: HTMLButtonElement): boolean =>
-  button.disabled ||
-  button.getAttribute('disabled') !== null ||
-  button.getAttribute('aria-disabled') === 'true' ||
-  button.classList.contains('disabled') ||
-  button.classList.contains('mat-mdc-button-disabled');
-
-const STOP_CONTROL_RE = /(?:^|[\s_-])(?:stop|pause)(?:[\s_-]|$)|停止|中止|暫停|暂停/i;
-
-const isElementVisible = (el: HTMLElement): boolean => {
-  if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-  const rect = el.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return false;
-  const style = window.getComputedStyle(el);
-  return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse';
-};
-
-const hasVisibleGeminiStopControl = (): boolean => {
-  if (!isBrowser()) return false;
-  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('button'))) {
-    if (!isElementVisible(btn)) continue;
-    const vocab = [
-      btn.getAttribute('aria-label'),
-      btn.getAttribute('title'),
-      btn.getAttribute('data-test-id'),
-      btn.getAttribute('data-testid'),
-      typeof btn.className === 'string' ? btn.className : '',
-      btn.textContent,
-    ]
-      .filter(Boolean)
-      .join(' ');
-    if (STOP_CONTROL_RE.test(vocab)) return true;
-  }
-  return false;
-};
-
-const looksLikeGeminiSendButton = (button: HTMLButtonElement): boolean => {
-  const className = typeof button.className === 'string' ? button.className : '';
-  const aria = button.getAttribute('aria-label') ?? '';
-  const title = button.getAttribute('title') ?? '';
-  const testId = button.getAttribute('data-test-id') ?? button.getAttribute('data-testid') ?? '';
-  const vocab = `${aria} ${title} ${testId} ${className}`.trim();
-  if (STOP_OR_NON_SEND_RE.test(vocab)) return false;
-
-  return (
-    /(?:^|\s)send-button(?:\s|$)/.test(className) ||
-    SEND_HINT_RE.test(aria) ||
-    SEND_HINT_RE.test(title) ||
-    SEND_HINT_RE.test(testId)
-  );
-};
+const hasVisibleGeminiStopControl = (): boolean =>
+  isBrowser() && findVisibleGeminiStopControl(document) !== null;
 
 export const notifyGeminiSubmission = (): void => {
   if (!isGeminiHost()) return;
@@ -127,7 +79,7 @@ const onWindowClick = (e: MouseEvent): void => {
   const target = e.target instanceof Element ? e.target : null;
   const button = target?.closest('button');
   if (!(button instanceof HTMLButtonElement)) return;
-  if (isButtonDisabled(button) || !looksLikeGeminiSendButton(button)) return;
+  if (isGeminiControlDisabled(button) || !looksLikeGeminiSendControl(button)) return;
   notifyGeminiSubmission();
 };
 

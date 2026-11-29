@@ -406,6 +406,10 @@ function detectWebsiteSpecificTheme(): ThemeMode | null {
   const pathname = window.location.pathname.toLowerCase();
   const search = window.location.search.toLowerCase();
 
+  if (hostname.includes('gemini.google.com')) {
+    return readGeminiNodeTheme(document.body, false) ?? readGeminiNodeTheme(document.documentElement, false);
+  }
+
   // GitHub
   if (hostname.includes('github.com')) {
     // Check for dark theme indicators
@@ -1180,8 +1184,52 @@ export function isDarkTheme(): boolean {
  * Apply theme class to an element based on detected theme
  * @param element The element to apply theme class to
  */
-export function applyThemeClass(element: HTMLElement): void {
-  const theme = detectTheme();
+const GEMINI_SURFACE_VARS = ['--gem-sys-color--surface', '--bard-color-surface'];
+
+function readGeminiNodeTheme(el: Element | null, includeBg: boolean, ignoreInheritedTheme?: ThemeMode | null): ThemeMode | null {
+  if (!el || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+  const cl = el.classList;
+  if (cl.contains('dark-theme') || cl.contains('theme-dark')) return 'dark';
+  if (cl.contains('light-theme') || cl.contains('theme-light')) return 'light';
+  const attr = (el.getAttribute('data-theme') || el.getAttribute('data-color-scheme') || '').toLowerCase();
+  if (attr === 'dark' || attr === 'light') return attr;
+  const style = window.getComputedStyle(el);
+  const scheme = (style.colorScheme || '').trim().toLowerCase();
+  if ((scheme === 'dark' || scheme === 'light') && scheme !== ignoreInheritedTheme) return scheme;
+  for (const name of GEMINI_SURFACE_VARS) {
+    const b = getColorBrightness(style.getPropertyValue(name));
+    if (b !== null) {
+      const t: ThemeMode = b < 128 ? 'dark' : 'light';
+      if (t !== ignoreInheritedTheme) return t;
+    }
+  }
+  if (includeBg) {
+    const bg = (style.backgroundColor || '').trim().toLowerCase();
+    if (bg && bg !== 'transparent') {
+      if (bg.startsWith('rgba(')) {
+        const parts = bg.slice(5, bg.indexOf(')')).split(',');
+        const alpha = parts.length >= 4 ? parseFloat(parts[3]) : 1;
+        if (!Number.isFinite(alpha) || alpha < 0.2) return null;
+      }
+      const b = getColorBrightness(bg);
+      if (b !== null) return b < 128 ? 'dark' : 'light';
+    }
+  }
+  return null;
+}
+
+function detectGeminiSurfaceTheme(contextElement: Element | null): ThemeMode | null {
+  if (!contextElement || typeof window === 'undefined' || !window.location.hostname.toLowerCase().includes('gemini.google.com')) return null;
+  const pageTheme = readGeminiNodeTheme(document.body, false) ?? readGeminiNodeTheme(document.documentElement, false);
+  for (let node: Element | null = contextElement, d = 0; node && d < 12 && node !== document.body && node !== document.documentElement; d++, node = node.parentElement) {
+    const local = readGeminiNodeTheme(node, true, pageTheme);
+    if (local) return local;
+  }
+  return null;
+}
+
+export function applyThemeClass(element: HTMLElement, hostContext?: Element | null): void {
+  const theme = detectGeminiSurfaceTheme(hostContext ?? element.parentElement) ?? detectTheme();
 
   // Remove existing theme classes
   element.classList.remove('theme-light', 'theme-dark', 'theme-system');

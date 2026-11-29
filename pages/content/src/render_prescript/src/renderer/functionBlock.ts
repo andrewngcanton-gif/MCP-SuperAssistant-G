@@ -1365,7 +1365,7 @@ const renderCard = (
   if (isNewRender) {
     blockDiv.className = 'function-block';
     blockDiv.setAttribute('data-block-id', cardId);
-    applyThemeClass(blockDiv);
+    applyThemeClass(blockDiv, block.parentElement ?? block);
     renderedFunctionBlocks.set(cardId, blockDiv);
     blockDiv.classList.remove('expanded', 'auto-expanded');
   }
@@ -1757,7 +1757,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   if (isNewRender) {
     blockDiv.className = 'function-block';
     blockDiv.setAttribute('data-block-id', blockId);
-    applyThemeClass(blockDiv);
+    applyThemeClass(blockDiv, block.parentElement ?? block);
     renderedFunctionBlocks.set(blockId, blockDiv);
     
     // Ensure blocks start collapsed by default

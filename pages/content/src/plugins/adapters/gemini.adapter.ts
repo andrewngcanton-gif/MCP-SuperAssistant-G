@@ -4,6 +4,15 @@ import { adapterConfigManager, type AdapterConfig } from './defaultConfigs';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
 import { notifyGeminiSubmission } from '../../render_prescript/src/provenance/geminiTurnGate';
+import {
+  captureComposerButtonReadiness,
+  findUsableGeminiSendControl,
+  findVisibleGeminiStopControl,
+  isGeminiControlDisabled,
+  isGeminiElementVisible,
+  isGeminiNonSendControl,
+  looksLikeGeminiSendControl,
+} from '../../render_prescript/src/provenance/geminiControls';
 
 /**
  * Gemini Adapter for Google Gemini (gemini.google.com)
@@ -24,14 +33,8 @@ const STOP_CLEAR_TIMEOUT_MS = 15000;
 /** Re-evaluation cadence while waiting for the composer to settle. */
 const SUBMIT_POLL_INTERVAL_MS = 120;
 
-/**
- * Words that mean a control is NOT the send action. Checked before any send hint so a control
- * that morphs from Send into Stop (same wrapper) can never be clicked by auto-submit.
- */
-const NON_SEND_CONTROL_RE =
-  /(?:^|[\s_-])(?:stop|microphone|mic|voice|audio|dictation|attach|attachment|upload|add\s*files?|tools?|model|settings|menu|more)(?:[\s_-]|$)/i;
-const STOP_CONTROL_RE = /(?:^|[\s_-])(?:stop|pause)(?:[\s_-]|$)|停止|中止|暫停|暂停/i;
-const SEND_HINT_RE = /^(?:send|submit)(?:[ -](?:message|prompt|button))?$|^(?:发送|傳送|送出)(?:消息|訊息|提示)?$|^提交$/i;
+const isGeminiNewChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(path);
+const isGeminiConcreteChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/[^/?#]+/i.test(path);
 
 interface GeminiComposerContext {
   input: HTMLElement;
@@ -366,6 +369,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         }
       }
 
+      const preFlushReadiness = preFlushComposer
+        ? captureComposerButtonReadiness(this.resolveComposerRoot(preFlushComposer.input))
+        : undefined;
       const flushed = await inputChips.flushBeforeSubmit(this);
       if (!flushed) {
         // flushBeforeSubmit restores the chips on failure. Sending now could submit a partial draft.
@@ -401,7 +407,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
           sawStopControl = true;
         } else {
           sawStopControl = false;
-          const submitButton = this.findUsableSendControl(root);
+          const submitButton = this.findUsableSendControl(root, preFlushReadiness);
           if (submitButton) {
             // Re-check synchronously immediately before the single click.
             const lateChange = this.getComposerChange(snapshot);
@@ -475,18 +481,20 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    * yet, keep climbing known wrappers so a late-rendered button is still found. Never probes the
    * document or body.
    */
-  private resolveComposerRoot(input: HTMLElement): Element {
-    const knownSelector = '.input-area-container, .chat-input-container, .input-area, .text-input-field, form';
+  private resolveComposerRoot(input: HTMLElement, preferWidestFallback = true): Element {
+    const knownSelector = 'input-container, input-area-v2, .input-area-container, .chat-input-container, .input-area, .text-input-field, form';
     let firstKnown: Element | null = null;
+    let widestKnown: Element | null = null;
     let node: Element | null = input.parentElement;
 
     for (let depth = 0; node && depth < 10 && node !== document.body; depth++, node = node.parentElement) {
       if (!node.matches(knownSelector)) continue;
       if (!firstKnown) firstKnown = node;
-      if (this.hasSendLikeControl(node)) return node;
+      widestKnown = node;
+      if (this.hasSendLikeControl(node) || this.findVisibleStopControl(node)) return node;
     }
 
-    return firstKnown ?? input.parentElement ?? input;
+    return (preferWidestFallback ? widestKnown : firstKnown) ?? firstKnown ?? input.parentElement ?? input;
   }
 
   /**
@@ -495,7 +503,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    * or horizontal flex row, shifting `.ql-editor` sideways and crushing it when 3+ chips are added.
    */
   private resolveChipContainer(input: HTMLElement): HTMLElement | null {
-    const composerRoot = this.resolveComposerRoot(input) as HTMLElement | null;
+    const composerRoot = this.resolveComposerRoot(input, false) as HTMLElement | null;
     if (!composerRoot) return null;
 
     const stopSelector = 'main, [role="main"], .chat-web, .main-content, .conversation-container';
@@ -531,6 +539,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
       return (input as HTMLTextAreaElement).value;
     }
+    if (input.childNodes.length > 1) {
+      return Array.from(input.childNodes)
+        .map(node => node.textContent ?? '')
+        .join('\n');
+    }
     return input.textContent ?? '';
   }
 
@@ -538,8 +551,20 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return text.replace(/\s+/g, ' ').trim();
   }
 
+  private isSameGeminiConversation(fromHref: string, toHref: string): boolean {
+    if (fromHref === toHref) return true;
+    try {
+      const from = new URL(fromHref);
+      const to = new URL(toHref);
+      if (from.origin !== to.origin) return false;
+      return isGeminiNewChatPath(from.pathname + from.search) && isGeminiConcreteChatPath(to.pathname + to.search);
+    } catch {
+      return false;
+    }
+  }
+
   private getComposerChange(snapshot: GeminiComposerSnapshot): string | null {
-    if (window.location.href !== snapshot.href) return 'navigation';
+    if (!this.isSameGeminiConversation(snapshot.href, window.location.href)) return 'navigation';
     if (!snapshot.input.isConnected) return 'editor node replaced';
     if (this.normalizeDraft(this.readDraft(snapshot.input)) !== this.normalizeDraft(snapshot.draft)) {
       return 'draft text changed';
@@ -548,77 +573,30 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private isElementVisible(element: HTMLElement): boolean {
-    if (!element.isConnected || element.hidden) return false;
-    if (element.closest('[hidden]')) return false;
-    const rect = element.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    const style = window.getComputedStyle(element);
-    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse';
+    return isGeminiElementVisible(element);
   }
 
   private isControlDisabled(button: HTMLButtonElement): boolean {
-    return button.disabled
-      || button.getAttribute('disabled') !== null
-      || button.getAttribute('aria-disabled') === 'true'
-      || button.classList.contains('disabled')
-      || button.classList.contains('mat-mdc-button-disabled');
-  }
-
-  private controlVocabulary(control: Element): string {
-    const className = typeof control.className === 'string' ? control.className : '';
-    return [
-      control.getAttribute('aria-label'),
-      control.getAttribute('title'),
-      control.getAttribute('data-test-id'),
-      control.getAttribute('data-testid'),
-      className,
-      control.textContent,
-    ].filter(Boolean).join(' ');
+    return isGeminiControlDisabled(button);
   }
 
   private isNonSendControl(control: Element): boolean {
-    return NON_SEND_CONTROL_RE.test(this.controlVocabulary(control));
+    return isGeminiNonSendControl(control);
   }
 
   private looksLikeSendControl(control: Element): boolean {
-    if (!(control instanceof HTMLButtonElement)) return false;
-    if (this.isNonSendControl(control) || /feedback|反馈|意見回饋|麦克风|麥克風|语音|語音/i.test(this.controlVocabulary(control))) return false;
-
-    const className = typeof control.className === 'string' ? control.className : '';
-    const testId = control.getAttribute('data-test-id')
-      ?? control.getAttribute('data-testid')
-      ?? '';
-    const ariaLabel = control.getAttribute('aria-label') ?? '';
-    const title = control.getAttribute('title') ?? '';
-
-    return /(?:^|\s)send-button(?:\s|$)/.test(className)
-      || SEND_HINT_RE.test(testId)
-      || SEND_HINT_RE.test(ariaLabel)
-      || SEND_HINT_RE.test(title)
-      || control.matches(this.getSelector('submitButton'));
+    return looksLikeGeminiSendControl(control, this.getSelector('submitButton'));
   }
 
-  private isUsableSendControl(control: Element): control is HTMLButtonElement {
-    return control instanceof HTMLButtonElement
-      && this.looksLikeSendControl(control)
-      && !this.isControlDisabled(control)
-      && this.isElementVisible(control);
-  }
-
-  /** First usable send control in document order; hidden/disabled candidates are skipped. */
-  private findUsableSendControl(root: Element): HTMLButtonElement | null {
-    for (const control of Array.from(root.querySelectorAll('button'))) {
-      if (this.isUsableSendControl(control)) return control;
-    }
-    return null;
+  private findUsableSendControl(
+    root: Element,
+    preFlushReadiness?: Map<HTMLButtonElement, boolean>,
+  ): HTMLButtonElement | null {
+    return findUsableGeminiSendControl(root, this.getSelector('submitButton'), preFlushReadiness);
   }
 
   private findVisibleStopControl(root: Element): HTMLButtonElement | null {
-    for (const control of Array.from(root.querySelectorAll('button'))) {
-      if (!this.isElementVisible(control)) continue;
-      if (STOP_CONTROL_RE.test(this.controlVocabulary(control))) return control;
-    }
-    return null;
+    return findVisibleGeminiStopControl(root);
   }
 
   private hasSendLikeControl(root: Element): boolean {
@@ -1457,7 +1435,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
         // Update preferences through store
         if (context.stores.ui?.updatePreferences) {
-          context.stores.ui.updatePreferences({ autoSubmit: enabled });
+          context.stores.ui.updatePreferences({ autoInsert: enabled });
         }
 
         stateManager.updateUI();

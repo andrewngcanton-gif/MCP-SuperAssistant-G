@@ -834,6 +834,72 @@ async function main() {
     assert(renderFunctionResult(elC, { current: false }) === false, 'Unpaired <function_result> prose must NOT be collapsed');
   });
 
+  // Test 13: Locale-agnostic send detection (mat-icon + DOM readiness diff), Quill <p> split & /app -> /app/<id> migration
+  await runTest('Gemini submitForm supports mat-icon, DOM readiness diff, Quill <p> split and /app migration', async () => {
+    for (const mode of ['mat-icon', 'dom-diff'] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app');
+      document.body.innerHTML = '';
+      const outer = Object.assign(document.createElement('div'), { className: 'input-area-container' });
+      const leading = Object.assign(document.createElement('div'), { className: 'leading-actions-wrapper' });
+      const micBtn = Object.assign(document.createElement('button'), { type: 'button' });
+      micBtn.setAttribute('aria-label', '音声入力 (^⇧D)');
+      Object.assign(micBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      leading.appendChild(micBtn);
+      const field = Object.assign(document.createElement('div'), { className: 'text-input-field' });
+      const editor = Object.assign(document.createElement('div'), { className: 'ql-editor textarea new-input-ui' });
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.appendChild(document.createElement('p'));
+      field.appendChild(editor);
+      const trailing = Object.assign(document.createElement('div'), { className: 'send-button-container' });
+      const sendBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'mdc-icon-button', disabled: true });
+      Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      if (mode === 'mat-icon') {
+        const icon = document.createElement('mat-icon');
+        icon.setAttribute('fonticon', 'send');
+        sendBtn.appendChild(icon);
+      } else {
+        sendBtn.setAttribute('aria-label', 'Envoyer');
+      }
+      trailing.appendChild(sendBtn);
+      outer.append(leading, field, trailing);
+      document.body.appendChild(outer);
+      const sent: string[] = [];
+      editor.addEventListener('input', () => {
+        if ((editor.textContent || '').trim()) sendBtn.disabled = false;
+        setTimeout(() => {
+          window.__setMockPath('/app/migrated-123');
+          const lines = (editor.textContent || '').split('\n').filter(Boolean);
+          editor.innerHTML = '';
+          for (const line of lines) { const p = document.createElement('p'); p.textContent = line; editor.appendChild(p); }
+        }, 50);
+      }, { once: true });
+      sendBtn.addEventListener('click', () => sent.push(editor.textContent || ''));
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText('<function_result call_id="41">\nLine A\nLine B\n</function_result>', { source: 'tool-result' });
+      assert(await adapter.submitForm() === true, `Expected submitForm to succeed (${mode})`);
+      assert(sent.length === 1 && sent[0].includes('Line A'), `Expected 1 sent message (${mode})`);
+    }
+  });
+
+  // Test 14: Gemini dark code-block surface on a light page applies theme-dark to cards
+  await runTest('Gemini dark code-block on light page applies theme-dark to function-block', async () => {
+    document.body.innerHTML = '';
+    document.body.className = 'light-theme';
+    const codeBlock = Object.assign(document.createElement('div'), { className: 'code-block' });
+    codeBlock.style.setProperty('--gem-sys-color--surface', '#131314');
+    const pre = document.createElement('pre');
+    pre.textContent = '{"type":"function_call_start","name":"webcodex.list_projects","call_id":1}\n{"type":"function_call_end","call_id":1}';
+    codeBlock.appendChild(pre);
+    document.body.appendChild(codeBlock);
+    renderedFunctionBlocks.clear();
+    processedElements.delete(pre);
+    renderFunctionCall(pre, new Map(), true);
+    const card = codeBlock.querySelector('.function-block') as HTMLElement | null;
+    assert(card !== null && card.classList.contains('theme-dark'), `Expected theme-dark on Gemini dark code-block, got: ${card?.className}`);
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }
