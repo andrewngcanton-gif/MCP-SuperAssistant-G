@@ -2,6 +2,7 @@ import { BaseAdapterPlugin } from './base.adapter';
 import type { AdapterCapability, PluginContext, ChipAnchors } from '../plugin-types';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
+import { getCurrentConversationSessionId, isSameConversationContext } from '../../render_prescript/src/provenance/conversationRoute';
 
 /**
  * ChatGPT Adapter for OpenAI ChatGPT (chatgpt.com)
@@ -239,6 +240,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       // handler: move the caret to the end (so we append after any user-typed text), let PM's
       // selectionchange observer adopt the DOM caret, then dispatch a paste ClipboardEvent.
       // Verified live Jan 2026.
+      const originHref = window.location.href;
+      const sessionId = getCurrentConversationSessionId();
       targetElement.focus();
       const range = document.createRange();
       range.selectNodeContents(targetElement);
@@ -252,6 +255,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         await new Promise(r => setTimeout(r, 40));
       }
 
+      if (!targetElement.isConnected || !isSameConversationContext(originHref, window.location.href, sessionId)) return false;
+      if (!options?.targetElement && this.getChipAnchors()?.input !== targetElement) return false;
       const dataTransfer = new DataTransfer();
       dataTransfer.setData('text/plain', text);
       targetElement.dispatchEvent(new ClipboardEvent('paste', {
@@ -310,8 +315,18 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
    * Submit the current text in the ChatGPT chat input
    * Enhanced with multiple selector fallbacks and better error handling
    */
-  async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
-    await inputChips.flushBeforeSubmit(this);
+  async submitForm(options?: { formElement?: HTMLFormElement; canProceed?: () => boolean }): Promise<boolean> {
+    const originHref = window.location.href;
+    const sessionId = getCurrentConversationSessionId();
+    const composer = this.getChipAnchors()?.input;
+    const canSend = () => !!composer && this.getChipAnchors()?.input === composer &&
+      isSameConversationContext(originHref, window.location.href, sessionId) && (options?.canProceed?.() ?? true);
+    inputChips.reconcileToolResultChips(originHref);
+    if (!canSend()) return false;
+    if (!(await inputChips.flushBeforeSubmit(this))) {
+      inputChips.reconcileToolResultChips();
+      return false;
+    }
 
     this.context.logger.debug('Attempting to submit ChatGPT chat input');
 
@@ -350,6 +365,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       }
 
       // Click the submit button to send the message
+      if (!canSend()) return false;
       submitButton.click();
 
       // Emit success event to the new event system

@@ -24,6 +24,12 @@
 
 import { createLogger } from '@extension/shared/lib/logger';
 import { isAistudioAppsRoute, isAistudioRawHost } from './aistudioAppsTurnGate';
+import {
+  noteSubmissionGesture,
+  registerSpaRouteListener,
+  resetSpaNavigationForTests,
+  wasUserInitiatedRouteChange,
+} from './spaNavigation';
 
 const logger = createLogger('AistudioTurnGate');
 
@@ -133,8 +139,12 @@ const seenUserTurnIds = new Set<string>();
 let initialized = false;
 let cycle: SubmissionCycle | null = null;
 let nextEpoch = 1;
+let sessionGeneration = 0;
+let lastObservedPath = '';
+let migratedPlaygroundTurn: { fromHref: string; toHref: string } | null = null;
 let urlPollTimer: number | null = null;
 let bindObserver: MutationObserver | null = null;
+let unsubSpaRoute: (() => void) | null = null;
 
 /**
  * One actual tool invocation started from a card (automatic or deliberate manual Run).
@@ -410,15 +420,45 @@ const pathFromConversation = (conversation: string): string => {
 const migrateOrCancelOnNavigation = (): boolean => {
   const activeCycle = cycle;
   if (!activeCycle) return false;
+  const nextPath = normalizeRoutePath(isBrowser() ? location.pathname : '');
+  if (!isAistudioHost()) {
+    logger.debug('AI Studio route left Playground; invalidating submission cycle');
+    sessionGeneration++;
+    stopBindObserver();
+    cycle = null;
+    migratedPlaygroundTurn = null;
+    clearInvocationRecords();
+    lastObservedPath = nextPath;
+    return false;
+  }
   const current = currentConversation();
-  if (current === activeCycle.conversation && !activeCycle.pendingNamedConversation) return true;
+  if (current === activeCycle.conversation && !activeCycle.pendingNamedConversation) {
+    if (
+      activeCycle.firstSendMigrated &&
+      activeCycle.submittedUserTurnId &&
+      !activeCycle.submittedUserTurnElement?.isConnected &&
+      !findTurnById(activeCycle.submittedUserTurnId)
+    ) {
+      logger.debug('AI Studio migrated first-send turn disconnected; invalidating cycle');
+      sessionGeneration++;
+      stopBindObserver();
+      cycle = null;
+      migratedPlaygroundTurn = null;
+      clearInvocationRecords();
+      lastObservedPath = nextPath;
+      return false;
+    }
+    lastObservedPath = nextPath;
+    return true;
+  }
 
   // Only the real first-send route (new chat -> its assigned named chat) may migrate, once, and
   // only with the same submitted user turn. Every other URL change invalidates the old effects,
   // including named -> named navigation while the old DOM is still attached.
   const previousPath = normalizeRoutePath(pathFromConversation(activeCycle.conversation));
-  const nextPath = normalizeRoutePath(isBrowser() ? location.pathname : '');
+  const userInitiated = wasUserInitiatedRouteChange(previousPath, nextPath);
   const isVerifiableFirstSend =
+    !userInitiated &&
     !activeCycle.firstSendMigrated &&
     (!activeCycle.pendingNamedConversation || activeCycle.pendingNamedConversation === current) &&
     NEW_CHAT_ROUTES.has(previousPath) &&
@@ -438,13 +478,16 @@ const migrateOrCancelOnNavigation = (): boolean => {
   });
 
   if (isVerifiableFirstSend && (boundUserStillAttached || matchingSubmittedTurn)) {
-    activeCycle.conversationAliases.add(activeCycle.conversation);
+    const fromHref = activeCycle.conversation;
+    activeCycle.conversationAliases.add(fromHref);
     activeCycle.conversation = current;
     activeCycle.conversationAliases.add(current);
     activeCycle.firstSendMigrated = true;
     activeCycle.pendingNamedConversation = undefined;
+    migratedPlaygroundTurn = { fromHref, toHref: current };
+    lastObservedPath = nextPath;
     for (const record of invocationRecords.values()) {
-      record.conversationAliases.add(activeCycle.conversation);
+      record.conversationAliases.add(fromHref);
       record.conversationAliases.add(current);
     }
     logger.debug(`AI Studio submission cycle moved with first-send URL transition to ${current}`);
@@ -453,11 +496,15 @@ const migrateOrCancelOnNavigation = (): boolean => {
     // The URL can change before the page renders the submitted user turn. Allow one pending
     // destination to wait for the existing exact draft and stable ID checks.
     activeCycle.pendingNamedConversation = current;
+    lastObservedPath = nextPath;
   } else {
     logger.debug('AI Studio navigation invalidated the submission cycle');
+    sessionGeneration++;
     stopBindObserver();
     cycle = null;
+    migratedPlaygroundTurn = null;
     clearInvocationRecords();
+    lastObservedPath = nextPath;
   }
   return false;
 };
@@ -579,6 +626,8 @@ const beginSubmissionCycle = (
   explicitDraft?: string,
 ): void => {
   if (!isAistudioHost()) return;
+  noteSubmissionGesture();
+  migratedPlaygroundTurn = null;
   migrateOrCancelOnNavigation();
   trackSeenTurns();
 
@@ -742,13 +791,26 @@ const onClick = (event: MouseEvent): void => {
 };
 
 const onNavigation = (): void => {
+  if (!isBrowser() || !isAistudioRawHost()) return;
+  const nextPath = normalizeRoutePath(location.pathname);
   if (cycle) {
     refreshSubmissionCycle();
     return;
   }
+  if (lastObservedPath && nextPath !== lastObservedPath) {
+    if (!isAistudioAppsRoute(lastObservedPath) || !isAistudioAppsRoute(nextPath)) {
+      sessionGeneration++;
+      migratedPlaygroundTurn = null;
+    }
+    lastObservedPath = nextPath;
+  } else if (!lastObservedPath) {
+    lastObservedPath = nextPath;
+  }
   if (invocationRecords.size === 0 && autoClaims.size === 0) return;
   const current = currentConversation();
-  const stillHere = Array.from(invocationRecords.values()).some(record => record.conversationAliases.has(current));
+  const stillHere =
+    isAistudioHost() &&
+    Array.from(invocationRecords.values()).some(record => record.conversationAliases.has(current));
   if (!stillHere) {
     clearInvocationRecords();
     logger.debug('AI Studio navigation cancelled in-flight delivery authority');
@@ -760,6 +822,7 @@ let navigationListenersAttached = false;
 export const initializeAistudioTurnGate = (): void => {
   if (!isAistudioRawHost() || initialized) return;
   initialized = true;
+  lastObservedPath = normalizeRoutePath(isBrowser() ? location.pathname : '');
   snapshotHistorical();
 
   document.addEventListener('keydown', onKeyDown, true);
@@ -768,6 +831,11 @@ export const initializeAistudioTurnGate = (): void => {
     window.addEventListener('popstate', onNavigation);
     window.addEventListener('hashchange', onNavigation);
     navigationListenersAttached = true;
+  }
+  if (!unsubSpaRoute) {
+    unsubSpaRoute = registerSpaRouteListener(() => {
+      onNavigation();
+    });
   }
   // pushState cannot be wrapped from an isolated world; a low-frequency poll is only a fallback.
   // Every renderer/effect check also compares the URL synchronously.
@@ -782,7 +850,28 @@ export const beginExtensionSubmission = (): void => beginSubmissionCycle('extens
 export const cancelAistudioSubmission = (): void => {
   stopBindObserver();
   cycle = null;
+  migratedPlaygroundTurn = null;
   clearInvocationRecords();
+};
+
+export const getAistudioPlaygroundTurnSessionId = (): number => {
+  if (!isAistudioRawHost()) return 0;
+  if (!unsubSpaRoute && isBrowser()) {
+    unsubSpaRoute = registerSpaRouteListener(() => {
+      onNavigation();
+    });
+  }
+  onNavigation();
+  return sessionGeneration;
+};
+
+export const isAistudioPlaygroundFirstTurnMigrationAllowed = (fromHref: string, toHref: string): boolean => {
+  if (!isAistudioHost()) return false;
+  onNavigation();
+  if (migratedPlaygroundTurn && migratedPlaygroundTurn.fromHref === fromHref && migratedPlaygroundTurn.toHref === toHref) {
+    return true;
+  }
+  return !!(cycle && cycle.firstSendMigrated && cycle.conversationAliases.has(fromHref) && cycle.conversationAliases.has(toHref));
 };
 
 /**
@@ -946,6 +1035,7 @@ export const registerAistudioInvocation = (
 };
 
 const isInvocationRecordAuthorized = (invocationId: string, provenance?: AistudioProvenance | null): boolean => {
+  if (!isAistudioHost()) return false;
   const record = invocationRecords.get(invocationId);
   if (!record) return false;
   if (record.delivered || record.cancelled) return false;
@@ -1063,11 +1153,17 @@ export const __resetAistudioTurnGateForTests = (): void => {
     window.clearInterval(urlPollTimer);
     urlPollTimer = null;
   }
+  unsubSpaRoute?.();
+  unsubSpaRoute = null;
   stopBindObserver();
   initialized = false;
   cycle = null;
+  migratedPlaygroundTurn = null;
+  lastObservedPath = '';
+  sessionGeneration++;
   nextEpoch = 1;
   nextInvocation = 1;
+  resetSpaNavigationForTests();
   clearInvocationRecords();
   historicalTurnIds.clear();
   historicalUserTurnIds.clear();

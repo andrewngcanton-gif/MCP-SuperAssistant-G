@@ -77,6 +77,12 @@ export interface ChipAnchors {
   ctrlEnterOnly?: boolean;
 }
 
+export interface ComposerSnapshot {
+  href: string;
+  input: HTMLElement;
+  draft: string;
+}
+
 export interface AdapterPlugin {
   readonly name: string;
   readonly version: string;
@@ -100,7 +106,18 @@ export interface AdapterPlugin {
    * pending so the chips flush before the native turn is dispatched.
    */
   matchesNativeSendControl?(target: EventTarget | null): boolean;
-  submitForm?(options?: { formElement?: HTMLFormElement; canProceed?: () => boolean }): Promise<boolean>;
+  submitForm?(options?: {
+    formElement?: HTMLFormElement;
+    canProceed?: () => boolean;
+    composerSnapshot?: ComposerSnapshot;
+    onChipsFlushed?: (snapshot: ComposerSnapshot | null) => void;
+  }): Promise<boolean>;
+  /** Optional synchronous check for whether the host model is currently streaming a response. */
+  isGenerating?(): boolean;
+  /** Optional snapshot of the active composer (URL, editor node, draft) for edit/navigation guards. */
+  captureComposerSnapshot?(): ComposerSnapshot | null;
+  /** Returns a non-null reason if the composer drifted from a previously captured snapshot. */
+  getComposerChange?(snapshot: ComposerSnapshot): string | null;
   attachFile?(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean>;
 
   // Optional capabilities

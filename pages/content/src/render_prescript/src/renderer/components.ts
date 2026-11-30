@@ -10,6 +10,7 @@ import {
   createAistudioInvocationId,
   getAistudioProvenance,
   isAistudioAutomaticActionEnabled,
+  isAistudioDeliveryAuthorized,
   isAistudioHost,
   isAistudioProvenanceCurrent,
   registerAistudioInvocation,
@@ -17,6 +18,7 @@ import {
 } from '../provenance/aistudioTurnGate';
 import { canGeminiAutoExecute, isGeminiHost } from '../provenance/geminiTurnGate';
 import { canAistudioAppsAutoExecute, isAistudioAppsHost } from '../provenance/aistudioAppsTurnGate';
+import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 
 // Add type declarations for the global adapter and mcpClient access
 
@@ -516,9 +518,30 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       }
 
       logger.debug(`Executing function ${functionName}, call_id: ${callId} with arguments:`, parameters);
+      const executionOriginHref = typeof window !== 'undefined' ? window.location.href : '';
+      const executionSessionId = getCurrentConversationSessionId();
+      const startedOnAistudioPlayground = isAistudioHost();
       const isHistoricalCard =
         (isGeminiHost() && !canGeminiAutoExecute(fnBlock)) ||
         (isAistudioAppsHost() && !canAistudioAppsAutoExecute(fnBlock));
+      const hasNavigatedAway = (): boolean => {
+        if (typeof window === 'undefined') return false;
+        if (startedOnAistudioPlayground) {
+          if (!isAistudioHost()) return true;
+          if (provenance) {
+            return !isAistudioDeliveryAuthorized(provenance, invocationId, callId);
+          }
+          return (
+            Boolean(executionOriginHref) &&
+            !isSameConversationContext(executionOriginHref, window.location.href, executionSessionId)
+          );
+        }
+        if (isAistudioHost()) return true;
+        return (
+          Boolean(executionOriginHref) &&
+          !isSameConversationContext(executionOriginHref, window.location.href, executionSessionId)
+        );
+      };
 
       // Show results panel and loading indicator
       resultsPanel.style.display = 'block';
@@ -532,11 +555,18 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
         resetButtonState();
         setStatus('success');
+        const navigatedAway = hasNavigatedAway();
         displayResult(resultsPanel, loadingIndicator, true, result, performance.now() - t0, {
           provenance,
           invocationId,
-          skipAutoDelivery: isHistoricalCard,
+          skipAutoDelivery: isHistoricalCard || navigatedAway,
+          originHref: executionOriginHref,
+          turnSessionId: executionSessionId,
         });
+
+        if (navigatedAway) {
+          return;
+        }
 
         // Store execution and update history efficiently
         const executionData = storeExecutedFunction(functionName, callId, parameters, contentSignature);
@@ -567,17 +597,20 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         }
 
         const isContextInvalid = isExtensionContextInvalidError(errorMessage);
+        const navigatedAway = hasNavigatedAway();
 
         setStatus('error');
         displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0, {
           provenance,
           invocationId,
-          skipAutoDelivery: isHistoricalCard || isContextInvalid,
+          skipAutoDelivery: isHistoricalCard || isContextInvalid || navigatedAway,
+          originHref: executionOriginHref,
+          turnSessionId: executionSessionId,
         });
 
-        // Invalidated extension contexts (e.g. tab not refreshed after extension reload) should
-        // display locally without persisting history or dispatching auto-submit events into chat.
-        if (isContextInvalid) {
+        // Invalidated extension contexts or abandoned conversations should display locally
+        // without persisting history or dispatching auto-submit events into another chat.
+        if (isContextInvalid || navigatedAway) {
           return;
         }
 
@@ -606,6 +639,8 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
                 skipAutoInsertCheck: false,
                 provenance,
                 invocationId,
+                originHref: executionOriginHref,
+                turnSessionId: executionSessionId,
               },
             }),
           );
@@ -1114,7 +1149,7 @@ export const displayResult = (
   success: boolean,
   result: any,
   durationMs?: number,
-  delivery?: { provenance?: AistudioProvenance | null; invocationId?: string | null; skipAutoDelivery?: boolean },
+  delivery?: { provenance?: AistudioProvenance | null; invocationId?: string | null; skipAutoDelivery?: boolean; originHref?: string; turnSessionId?: number | null },
 ): void => {
   // Cache attributes for performance
   const callId = resultsPanel.getAttribute('data-call-id') || '';
@@ -1634,6 +1669,8 @@ export const displayResult = (
               skipAutoInsertCheck: false,
               provenance,
               invocationId,
+              originHref: delivery?.originHref,
+              turnSessionId: delivery?.turnSessionId,
             },
           }),
         );

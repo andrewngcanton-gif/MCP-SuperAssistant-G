@@ -2,6 +2,11 @@ import type { AdapterPlugin, ChipAnchors } from '../plugins/plugin-types';
 import { createLogger } from '@extension/shared/lib/logger';
 import { subscribeI18n, t } from '@extension/shared';
 import { cancelAistudioSubmission } from '../render_prescript/src/provenance/aistudioTurnGate';
+import {
+  getCurrentConversationSessionId,
+  isFirstTurnIdMigration,
+  isSameConversationContext,
+} from '../render_prescript/src/provenance/conversationRoute';
 import { useToolStore } from '../stores/tool.store';
 import { generateBrowserPrimer } from '../components/sidebar/Instructions/instructionGeneratorCompact';
 import { telemetry } from '../utils/telemetry';
@@ -61,6 +66,8 @@ interface Chip {
   customLabel?: string;
   text: string;
   source: ChipSource;
+  href?: string;
+  sessionId?: number | null;
 }
 
 interface CaptureOptions {
@@ -301,6 +308,8 @@ class InputChipManager {
       customLabel: options?.label,
       text,
       source: options?.source ?? 'unknown',
+      href: typeof window !== 'undefined' ? window.location.href : '',
+      sessionId: getCurrentConversationSessionId(),
     });
     this.adapter = adapter;
     this.ensureUI(anchors);
@@ -383,6 +392,77 @@ class InputChipManager {
     const body = sections.join('\n\n');
     // Single neutral divider so the model can tell the typed query from the appended context.
     return body ? `\n\n---\n${body}` : '';
+  }
+
+  /** Migrate chips captured on `fromHref` to `toHref` (e.g. first-turn formal ID allocation). */
+  migrateChipsHref(fromHref: string, toHref: string, sources?: ChipSource[]): void {
+    if (!fromHref || !toHref || fromHref === toHref) return;
+    for (const chip of this.chips) {
+      if (chip.href === fromHref && (!sources || sources.includes(chip.source))) {
+        chip.href = toHref;
+      }
+    }
+  }
+
+  /** Upgrade any first-turn landing-route tool-result chips to the newly assigned concrete URL. */
+  migrateFirstTurnToolResultChips(currentHref: string): void {
+    if (!currentHref) return;
+    for (const chip of this.chips) {
+      if (chip.source === 'tool-result' && chip.href && isFirstTurnIdMigration(chip.href, currentHref)) {
+        chip.href = currentHref;
+        chip.sessionId = getCurrentConversationSessionId();
+      }
+    }
+  }
+
+  /** Migrate verified first-turn chips and drop stale tool-result chips from other conversations. */
+  reconcileToolResultChips(currentHref: string = typeof window !== 'undefined' ? window.location.href : ''): void {
+    if (!currentHref) return;
+    this.migrateFirstTurnToolResultChips(currentHref);
+    this.removeMatchingChips(
+      chip =>
+        chip.source === 'tool-result' &&
+        !!chip.href &&
+        !isSameConversationContext(chip.href, currentHref, chip.sessionId),
+    );
+  }
+
+  /** Drop chips captured on a specific URL (optionally restricted to specific sources). */
+  pruneChipsForHref(targetHref: string, sources?: ChipSource[]): number {
+    if (!targetHref) return 0;
+    return this.removeMatchingChips(
+      chip => chip.href === targetHref && (!sources || sources.includes(chip.source)),
+    );
+  }
+
+  /** Drop chips captured on any URL other than currentHref (optionally restricted to sources). */
+  pruneChipsNotForHref(currentHref: string, sources?: ChipSource[]): number {
+    if (!currentHref) return 0;
+    return this.removeMatchingChips(
+      chip => !!chip.href && chip.href !== currentHref && (!sources || sources.includes(chip.source)),
+    );
+  }
+
+  private removeMatchingChips(predicate: (chip: Chip) => boolean): number {
+    if (!this.chips.length) return 0;
+    const before = this.chips.length;
+    this.chips = this.chips.filter(chip => !predicate(chip));
+    const removed = before - this.chips.length;
+    if (!removed) return 0;
+    if (this.openPreviewChipId && !this.chips.some(c => c.id === this.openPreviewChipId)) {
+      this.openPreviewChipId = null;
+      this.removeOutsideClose();
+    }
+    if (!this.chips.length) {
+      if (!this.flushing && !this.sending) {
+        this.teardown();
+      } else {
+        this.renderBar();
+      }
+      return removed;
+    }
+    this.renderBar();
+    return removed;
   }
 
   /** Called from pilot deactivate()/cleanup(): clears chips, removes UI + listeners + watchdog. */
@@ -740,6 +820,9 @@ class InputChipManager {
       e.stopImmediatePropagation();
       return;
     }
+    if ((this.adapter.name === 'GeminiAdapter' || isAistudio) && typeof window !== 'undefined') {
+      this.reconcileToolResultChips(window.location.href);
+    }
     if (!this.chips.length) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -765,6 +848,10 @@ class InputChipManager {
         e.stopImmediatePropagation();
         return;
       }
+      if (typeof window !== 'undefined') {
+        this.migrateFirstTurnToolResultChips(window.location.href);
+        this.pruneChipsNotForHref(window.location.href, ['tool-result']);
+      }
       if (!this.chips.length) return;
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -788,6 +875,9 @@ class InputChipManager {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
+    }
+    if (isAistudio && typeof window !== 'undefined') {
+      this.reconcileToolResultChips(window.location.href);
     }
     if (!this.chips.length) return;
     e.preventDefault();
@@ -853,6 +943,10 @@ class InputChipManager {
     if (this.watchdog != null) return;
     this.watchdog = window.setInterval(() => {
       if (!this.chips.length) return;
+      if ((this.adapter?.name === 'GeminiAdapter' || this.adapter?.name === 'AIStudioAdapter') && typeof window !== 'undefined') {
+        this.reconcileToolResultChips(window.location.href);
+        if (!this.chips.length) return;
+      }
       const anchors = this.adapter?.getChipAnchors?.();
       if (!anchors) {
         // Input not on page right now — drop the UI but keep chips for its return.

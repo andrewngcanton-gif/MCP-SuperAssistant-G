@@ -30,11 +30,11 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ## Changelog
 
-### v0.2.2 (2026-11-28)
+### v0.2.3 (2026-11-30)
 
-- **Added local pre-flight guard and self-correction for unknown tool names.** When a model hallucinates or calls a tool name missing from the live catalog, the extension immediately returns the available tool list and steers it to a valid tool locally—preserving the error verbatim instead of showing connection-lost or timeout messages, and keeping multi-turn automation running without asking to refresh the tool list.
-- **Expanded initial WebCodex guidance for code search and file reading.** Added usage rules for `search_project_texts` argument placement and batched `read_files` range reads (generated only for tools actually enabled), reducing first-turn validation errors, redundant reads, and token usage.
-- **Added a unified cross-platform WebCodex launcher and streamlined OS guides.** Introduced a shared Node launcher for Windows and macOS covering config discovery, local proxy startup, and optional headless auto-start at login, while simplifying both [WEBCODEX_WINDOWS.en.md](WEBCODEX_WINDOWS.en.md) and [WEBCODEX_MACOS.en.md](WEBCODEX_MACOS.en.md).
+- **Reliable multi-tool batching without premature auto-submit.** Fixed multi-call turns submitting after the first result and stranding slower sibling results in the composer; auto-submit now waits across model generation, auto-execute scheduling delays, chip expansion, and long-running (>60s) active tools before sending a single combined reply whose **Tool result** card expands to show every output in order.
+- **Accurate session-switch cancellation vs. first-turn ID assignment.** Switching to another chat (including in-page `A → B → A` round trips and AI Studio Playground ↔ Apps transitions) while a tool is running or queued immediately cancels delivery and prunes stale result chips so results never leak across conversations, while preserving normal delivery when a new chat receives its formal ID or when you merely toggle the sidebar or open a row menu.
+- **End-to-end draft protection while results are pending.** Editing a draft in the composer—whether while waiting for `Stop` to clear, during the 300ms chip-flush settle window, or across first-turn formal ID assignment—immediately aborts automatic submission and holds the composer for manual send.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md).
 

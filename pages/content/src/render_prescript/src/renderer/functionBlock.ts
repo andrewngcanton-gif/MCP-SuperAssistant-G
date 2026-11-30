@@ -87,7 +87,25 @@ const CACHE_TTL = 1000; // 1 second cache TTL
 // hold its coalesced submit until the whole queue drains.
 // ponytail: enqueue order = card completion order = call_id order within a block; DOM order across blocks.
 let execChain: Promise<void> = Promise.resolve();
-if (typeof window !== 'undefined') (window as any).__mcpExecPending = 0;
+const scheduledAutoExecBlocks = new Set<string>();
+const syncAutoExecScheduledCount = (): void => {
+  if (typeof window !== 'undefined') {
+    (window as any).__mcpAutoExecScheduled = scheduledAutoExecBlocks.size;
+  }
+};
+const markAutoExecScheduled = (blockId: string): void => {
+  scheduledAutoExecBlocks.add(blockId);
+  syncAutoExecScheduledCount();
+};
+const clearAutoExecScheduled = (blockId: string): void => {
+  if (scheduledAutoExecBlocks.delete(blockId)) {
+    syncAutoExecScheduledCount();
+  }
+};
+if (typeof window !== 'undefined') {
+  (window as any).__mcpExecPending = 0;
+  (window as any).__mcpAutoExecScheduled = 0;
+}
 
 // Resolve once a card finishes executing (success or error class set by
 // components.ts), or after a hard timeout so one stuck call can't wedge the queue.
@@ -746,6 +764,7 @@ export const executionTracker: ExecutionTracker = {
 
   cleanupBlock(blockId: string): void {
     this.attempts.delete(blockId);
+    clearAutoExecScheduled(blockId);
   },
 };
 
@@ -1195,9 +1214,11 @@ const AutoExecutionUtils = {
 
       logger.debug(`Using delay of ${autoExecuteDelay}ms for block ${blockId}`);
 
+      markAutoExecScheduled(blockId);
       PerformanceUtils.setManagedTimeout(
         `auto-exec-${blockId}-${attempts}`,
         () => {
+          try {
           let currentBlock = document.querySelector<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`);
 
           if (!currentBlock) {
@@ -1280,6 +1301,10 @@ const AutoExecutionUtils = {
               releaseAistudioAutomaticInvocation(functionDetails.invocationId);
               executionTracker.cleanupBlock(blockId);
             }
+          }
+          } catch (error) {
+            logger.error(`Auto-execute timer error for block ${blockId}:`, error);
+            executionTracker.cleanupBlock(blockId);
           }
         },
         autoExecuteDelay + 500, // Add base delay to the configured delay
@@ -2155,11 +2180,14 @@ export const performanceCleanup = {
     pendingDOMUpdates.clear();
     activeTimeouts.forEach(timeoutId => clearTimeout(timeoutId));
     activeTimeouts.clear();
+    scheduledAutoExecBlocks.clear();
+    syncAutoExecScheduledCount();
   },
 
   clearBlockCache: (blockId: string): void => {
     renderedFunctionBlocks.delete(blockId);
     pendingDOMUpdates.delete(blockId);
+    clearAutoExecScheduled(blockId);
 
     const timeoutKeysToClean = Array.from(activeTimeouts.keys()).filter(key => key.includes(blockId));
     timeoutKeysToClean.forEach(key => {

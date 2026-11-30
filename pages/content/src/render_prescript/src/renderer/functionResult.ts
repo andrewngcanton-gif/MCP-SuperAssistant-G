@@ -387,9 +387,7 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     // Mark as processed to avoid duplicate processing
     processedResultElements.add(block);
 
-    // Get the content of the block
-    // let content = block.textContent || '';
-    let content = block.textContent || '';
+    const content = block.textContent || '';
 
     // Check if it contains MCP SuperAssistant system message or reminder tags
     const isSystemContext =
@@ -404,9 +402,14 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
       return true;
     }
 
-    // Require a complete <function_result ...>...</function_result> pair so prose merely mentioning the tag is not collapsed.
-    const resultMatch = content.match(/<function_result\b[^>]*>([\s\S]*?)<\/function_result>/);
-    if (!resultMatch) {
+    // One submitted message can contain results from several calls, in delivery order.
+    const results = Array.from(content.matchAll(/<function_result\b([^>]*)>([\s\S]*?)<\/function_result>/g),
+      ([, attributes, body]) => ({
+        callId: /\bcall_id="([^"]*)"/.exec(attributes)?.[1],
+        body: body.trim(),
+      }),
+    );
+    if (results.length === 0) {
       return false;
     }
 
@@ -414,14 +417,7 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     const blockId = `result-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     block.setAttribute('data-block-id', blockId);
 
-    // Parse the function result content
-    const resultContent = resultMatch[1] ? resultMatch[1].trim() : '';
     try {
-
-      // Extract call_id if available
-      const callIdMatch = content.match(/call_id="([^"]*)"/);
-      const callId = callIdMatch ? callIdMatch[1] : '';
-
       // Create configuration for expandable block
       const config: ExpandableConfig = {
         blockId,
@@ -429,12 +425,27 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
         headerKey: 'card.toolResultTitle',
         expandTitleKey: 'card.expandToolResult',
         collapseTitleKey: 'card.collapseToolResult',
-        callId,
+        callId: results.length === 1 ? results[0].callId : undefined,
       };
 
       // Create content area and render content
       const contentArea = createThemedContentArea('param-value function-result-content');
-      renderFunctionResultContent(resultContent, contentArea);
+      if (results.length === 1) {
+        renderFunctionResultContent(results[0].body, contentArea);
+      } else {
+        for (const { callId, body } of results) {
+          const section = document.createElement('div');
+          if (contentArea.childElementCount > 0) section.style.marginTop = '12px';
+          renderFunctionResultContent(body, section);
+          if (callId) {
+            const label = document.createElement('div');
+            label.className = 'call-id';
+            label.textContent = callId;
+            section.prepend(label);
+          }
+          contentArea.appendChild(section);
+        }
+      }
 
       // Create the complete expandable block
       const resultContainer = createExpandableBlock(config, contentArea);

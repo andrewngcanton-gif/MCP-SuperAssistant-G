@@ -24,6 +24,7 @@ import { runStorageCleanup } from './mcpexecute/storage';
 import { initializeAistudioTurnGate } from './provenance/aistudioTurnGate';
 import { initializeAistudioAppsTurnGate } from './provenance/aistudioAppsTurnGate';
 import { initializeGeminiTurnGate } from './provenance/geminiTurnGate';
+import { initializeChatGptTurnGate } from './provenance/chatgptTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
 // Import the website-specific components
 // import { initPerplexityComponents } from './websites_components/perplexity';
@@ -242,6 +243,9 @@ const initializeRenderer = () => {
   initializeAistudioTurnGate();
   initializeAistudioAppsTurnGate();
   initializeGeminiTurnGate();
+  // ChatGPT rewrites `/` to `/c/<id>` while a manual run is pending; the gate keeps that
+  // assignment attributed to the same conversation exactly once.
+  initializeChatGptTurnGate();
 
   // Prune stored function history + schedule periodic cleanup (idempotent).
   runStorageCleanup();

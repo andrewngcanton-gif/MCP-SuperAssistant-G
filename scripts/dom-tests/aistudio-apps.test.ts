@@ -925,6 +925,686 @@ async function main() {
     );
   });
 
+  // Test 12 (Round-3 P1): Tool started in AI Studio App A must not auto-send into App B after switching mid-execution or before submit
+  await runTest('Tool started in AI Studio App A does not auto-send result into App B', async () => {
+    // Subcase A: switch App A -> App B while mcpClient.callTool is in flight
+    {
+      window.__setMockPath('/apps/app-exec-switch-a');
+      const page = mountAistudioAppsWorkspaceDom();
+      setupStoresAndAdapter();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      await automationService.initialize();
+
+      // Arm App A via real submission
+      const ta = page.editor as HTMLTextAreaElement;
+      ta.value = 'Run tool in app A';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })));
+      await sleep(100);
+      const baselineSends = page.sentMessages.length;
+
+      let resolveToolA!: (val: string) => void;
+      let toolACalled = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: () => new Promise<string>(resolve => {
+          toolACalled = true;
+          resolveToolA = resolve;
+        }),
+      };
+
+      const preA = makeJsonlPre('apps-exec-a-1', 'list_projects', 81, { filter: 'a' });
+      page.chatPane.appendChild(preA);
+      assert(renderFunctionCall(preA, { current: false }), 'App A card must render');
+
+      const startDeadline = Date.now() + 2500;
+      while (Date.now() < startDeadline && !toolACalled) {
+        await sleep(50);
+      }
+      assert(toolACalled, 'Tool A must start executing in App A');
+
+      // Switch to App B while Tool A is still executing
+      window.__setMockPath('/apps/app-exec-switch-b');
+      window.dispatchEvent(new Event('popstate'));
+      const pageB = mountAistudioAppsWorkspaceDom();
+
+      resolveToolA('APP_A_INFLIGHT_SECRET');
+      await sleep(2200);
+
+      assert(pageB.sentMessages.length === 0, `Tool started in App A must not auto-submit into App B, got ${pageB.sentMessages.length} sends`);
+      assert(page.sentMessages.length === baselineSends, 'Old App A composer must not receive extra sends');
+      assert(!(pageB.editor as HTMLTextAreaElement).value.includes('APP_A_INFLIGHT_SECRET'), 'App A result must not enter App B textarea');
+    }
+
+    // Subcase B: Tool A completes and inserts chip in App A, then user switches to App B before coalesced submit fires
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/apps/app-timer-switch-a');
+      const pageA = mountAistudioAppsWorkspaceDom();
+      setupStoresAndAdapter();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      await automationService.initialize();
+
+      const ta = pageA.editor as HTMLTextAreaElement;
+      ta.value = 'Trigger app A';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })));
+      await sleep(100);
+
+      let toolADone = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          toolADone = true;
+          return 'APP_A_QUEUED_SECRET';
+        },
+      };
+
+      const preA = makeJsonlPre('apps-timer-a-1', 'list_projects', 82, { filter: 'a2' });
+      pageA.chatPane.appendChild(preA);
+      assert(renderFunctionCall(preA, { current: false }), 'App A timer card must render');
+      const doneDeadline = Date.now() + 2500;
+      while (Date.now() < doneDeadline && !toolADone) {
+        await sleep(40);
+      }
+      assert(toolADone, 'Tool A should complete before switching');
+      await sleep(150);
+
+      // Switch to App B before coalesced submit (1000ms + 800ms) fires
+      window.__setMockPath('/apps/app-timer-switch-b');
+      window.dispatchEvent(new Event('popstate'));
+      const pageB = mountAistudioAppsWorkspaceDom();
+      await sleep(2200);
+
+      assert(pageB.sentMessages.length === 0, `Queued App A result must not auto-submit into App B, got ${pageB.sentMessages.length} sends`);
+    }
+  });
+
+  // Test 13 (Round-3 P2): First-turn formal ID allocation (/app/apps -> /apps/<uuid>) during autoInsertDelay preserves tool result
+  await runTest('AI Studio Apps first-turn formal ID allocation (/app/apps -> /apps/<uuid>) preserves completed tool result', async () => {
+    window.__setMockPath('/app/apps');
+    const landing = mountAistudioAppsDom();
+    setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    initializeAistudioAppsTurnGate();
+    resetAistudioAppsTurnGateForTests();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+    }));
+    await automationService.initialize();
+    await automationService.updateAutomationStateOnWindow();
+
+    // Arm first turn on /app/apps
+    landing.editor.textContent = 'Build app with tool';
+    landing.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    landing.editor.dispatchEvent(
+      makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+    );
+    await sleep(120);
+
+    let toolResolved = false;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async () => {
+        await sleep(80);
+        toolResolved = true;
+        return 'APPS_FIRST_TURN_ID_OK';
+      },
+    };
+
+    // Render card while URL is still /app/apps
+    const pre = makeJsonlPre('apps-first-turn-1', 'list_projects', 83, { filter: 'first' });
+    document.body.appendChild(pre);
+    assert(renderFunctionCall(pre, { current: false }), 'First-turn apps card must render');
+
+    // Wait for tool execution to complete on /app/apps, then allocate formal UUID during autoInsertDelay
+    const resolveDeadline = Date.now() + 2500;
+    while (Date.now() < resolveDeadline && !toolResolved) {
+      await sleep(40);
+    }
+    assert(toolResolved, 'First-turn apps tool should have completed on /app/apps');
+    await sleep(120);
+
+    window.__setMockPath('/apps/first-turn-uuid-999');
+    window.dispatchEvent(new Event('popstate'));
+    const appPage = mountAistudioAppsWorkspaceDom();
+    const currentPrompt = document.createElement('div');
+    currentPrompt.className = 'bubble user';
+    currentPrompt.textContent = 'Build app with tool';
+    appPage.chatPane.append(currentPrompt);
+
+    const sendDeadline = Date.now() + 4500;
+    while (Date.now() < sendDeadline && appPage.sentMessages.length === 0) {
+      await sleep(80);
+    }
+    assert(appPage.sentMessages.length === 1, `Expected 1 auto-submit after /app/apps -> /apps/<uuid> with current .bubble.user, got ${appPage.sentMessages.length}`);
+    assert(appPage.sentMessages[0].includes('APPS_FIRST_TURN_ID_OK'), `Missing APPS_FIRST_TURN_ID_OK: ${appPage.sentMessages[0]}`);
+
+    // Subcase B (Bug 2 guard): Workspace mounting unrelated historical .bubble.user must still invalidate migration
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/app/apps');
+      const landing2 = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+      }));
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+
+      landing2.editor.textContent = 'Build fresh weather dashboard';
+      landing2.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landing2.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(120);
+
+      let tool2Resolved = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          await sleep(80);
+          tool2Resolved = true;
+          return 'APPS_STALE_SHOULD_BLOCK';
+        },
+      };
+
+      const pre2 = makeJsonlPre('apps-first-turn-hist-block', 'list_projects', 830, { filter: 'hist' });
+      document.body.appendChild(pre2);
+      assert(renderFunctionCall(pre2, { current: false }), 'Second landing card must render');
+
+      const resolveDeadline2 = Date.now() + 2500;
+      while (Date.now() < resolveDeadline2 && !tool2Resolved) {
+        await sleep(40);
+      }
+      assert(tool2Resolved, 'Second landing tool should complete on /app/apps');
+      await sleep(120);
+
+      window.__setMockPath('/apps/existing-unrelated-uuid-888');
+      window.dispatchEvent(new Event('popstate'));
+      const foreignPage = mountAistudioAppsWorkspaceDom();
+      const foreignBubble = document.createElement('div');
+      foreignBubble.className = 'bubble user';
+      foreignBubble.textContent = 'Unrelated archived inventory app prompt';
+      foreignPage.chatPane.append(foreignBubble);
+
+      await sleep(1800);
+      assert(
+        foreignPage.sentMessages.length === 0,
+        `Unrelated historical workspace .bubble.user must block stale submit, got ${foreignPage.sentMessages.length}`,
+      );
+    }
+
+    // Subcase C (Bug 2 P2): Multiline current prompt rendered with <br> in .bubble.user must preserve result
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/app/apps');
+      const landingBr = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+      }));
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+
+      landingBr.editor.textContent = 'Build a weather app\nShow rain totals';
+      landingBr.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landingBr.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(120);
+
+      let toolBrResolved = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          await sleep(80);
+          toolBrResolved = true;
+          return 'APPS_BR_MULTILINE_OK';
+        },
+      };
+
+      const preBr = makeJsonlPre('apps-first-turn-br-1', 'list_projects', 831, { filter: 'br' });
+      document.body.appendChild(preBr);
+      assert(renderFunctionCall(preBr, { current: false }), 'Multiline landing card must render');
+      const brDeadline = Date.now() + 2500;
+      while (Date.now() < brDeadline && !toolBrResolved) {
+        await sleep(40);
+      }
+      assert(toolBrResolved, 'Multiline landing tool should complete on /app/apps');
+      await sleep(120);
+
+      window.__setMockPath('/apps/first-turn-br-uuid-991');
+      window.dispatchEvent(new Event('popstate'));
+      const brPage = mountAistudioAppsWorkspaceDom();
+      const brBubble = document.createElement('div');
+      brBubble.className = 'bubble user';
+      brBubble.append('Build a weather app', document.createElement('br'), 'Show rain totals');
+      brPage.chatPane.append(brBubble);
+
+      const brSendDeadline = Date.now() + 4500;
+      while (Date.now() < brSendDeadline && brPage.sentMessages.length === 0) {
+        await sleep(80);
+      }
+      assert(brPage.sentMessages.length === 1, `Expected 1 auto-submit for <br> multiline .bubble.user, got ${brPage.sentMessages.length}`);
+      assert(brPage.sentMessages[0].includes('APPS_BR_MULTILINE_OK'), `Missing APPS_BR_MULTILINE_OK: ${brPage.sentMessages[0]}`);
+    }
+
+    // Subcases D & E (Bug 2 P1): Historical prompt extending or prefixing current prompt must block stale submit
+    for (const [caseIdx, currentText, historicalText] of [
+      [0, 'Build a weather app', 'Build a weather app for the old client'],
+      [1, 'Build a weather app for the new client', 'Build a weather app'],
+    ] as const) {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/app/apps');
+      const landingPfx = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+      }));
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+
+      landingPfx.editor.textContent = currentText;
+      landingPfx.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landingPfx.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(120);
+
+      let toolPfxResolved = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          await sleep(80);
+          toolPfxResolved = true;
+          return 'APPS_PREFIX_SHOULD_BLOCK';
+        },
+      };
+
+      const prePfx = makeJsonlPre(`apps-first-turn-pfx-${caseIdx}`, 'list_projects', 832 + caseIdx, { filter: `pfx-${caseIdx}` });
+      document.body.appendChild(prePfx);
+      assert(renderFunctionCall(prePfx, { current: false }), `Prefix case ${caseIdx} landing card must render`);
+      const pfxDeadline = Date.now() + 2500;
+      while (Date.now() < pfxDeadline && !toolPfxResolved) {
+        await sleep(40);
+      }
+      assert(toolPfxResolved, `Prefix case ${caseIdx} tool should complete on /app/apps`);
+      await sleep(120);
+
+      window.__setMockPath(`/apps/existing-prefix-uuid-${caseIdx}`);
+      window.dispatchEvent(new Event('popstate'));
+      const pfxPage = mountAistudioAppsWorkspaceDom();
+      const pfxBubble = document.createElement('div');
+      pfxBubble.className = 'bubble user';
+      pfxBubble.textContent = historicalText;
+      pfxPage.chatPane.append(pfxBubble);
+
+      await sleep(1800);
+      assert(
+        pfxPage.sentMessages.length === 0,
+        `Prefix case ${caseIdx} (${historicalText}) must block stale submit, got ${pfxPage.sentMessages.length}`,
+      );
+    }
+
+    // Subcase F (P1): Historical prompt containing literal <system> after current prompt text
+    // (both raw and folded by renderFunctionResult) must NEVER match submittedPrompts.
+    for (const [sysCaseIdx, historicalSystemText, foldBubble] of [
+      [0, 'Build a weather app\n<system>historical system note</system>', false],
+      [1, 'Build a weather app\n<system>historical system note</system>', true],
+    ] as const) {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/app/apps');
+      const landingSys = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+      }));
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+
+      landingSys.editor.textContent = 'Build a weather app';
+      landingSys.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landingSys.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(120);
+
+      let toolSysResolved = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          await sleep(80);
+          toolSysResolved = true;
+          return 'APPS_LITERAL_SYSTEM_SHOULD_BLOCK';
+        },
+      };
+
+      const preSys = makeJsonlPre(`apps-first-turn-sys-${sysCaseIdx}`, 'list_projects', 835 + sysCaseIdx, { filter: `sys-${sysCaseIdx}` });
+      document.body.appendChild(preSys);
+      assert(renderFunctionCall(preSys, { current: false }), `Literal <system> case ${sysCaseIdx} landing card must render`);
+      const sysDeadline = Date.now() + 2500;
+      while (Date.now() < sysDeadline && !toolSysResolved) {
+        await sleep(40);
+      }
+      assert(toolSysResolved, `Literal <system> case ${sysCaseIdx} tool should complete on /app/apps`);
+      await sleep(120);
+
+      window.__setMockPath(`/apps/existing-literal-system-${sysCaseIdx}`);
+      window.dispatchEvent(new Event('popstate'));
+      const sysPage = mountAistudioAppsWorkspaceDom();
+      const sysBubble = document.createElement('div');
+      sysBubble.className = 'bubble user';
+      sysBubble.textContent = historicalSystemText;
+      sysPage.chatPane.append(sysBubble);
+      if (foldBubble) {
+        renderFunctionResult(sysBubble, { current: false });
+      }
+
+      await sleep(1800);
+      assert(
+        sysPage.sentMessages.length === 0,
+        `Literal <system> historical bubble (fold=${foldBubble}) must block stale submit, got ${sysPage.sentMessages.length}`,
+      );
+    }
+
+    // Subcase G (P1 positive control): Legitimate current turn with merged <system> instructions
+    // rendered and folded by renderFunctionResult must still preserve and auto-submit result.
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/app/apps');
+      const landingMerged = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsertDelay: 0.45 },
+      }));
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+
+      const mergedPrompt =
+        'Build a weather app\n\n---\n[SuperAssistant tools]\n<system>You have real tools via MCP SuperAssistant.</system>';
+      landingMerged.editor.textContent = mergedPrompt;
+      landingMerged.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landingMerged.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(120);
+
+      let toolMergedResolved = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          await sleep(80);
+          toolMergedResolved = true;
+          return 'APPS_MERGED_SYSTEM_OK';
+        },
+      };
+
+      const preMerged = makeJsonlPre('apps-first-turn-merged-sys', 'list_projects', 839, { filter: 'merged' });
+      document.body.appendChild(preMerged);
+      assert(renderFunctionCall(preMerged, { current: false }), 'Merged <system> landing card must render');
+      const mergedDeadline = Date.now() + 2500;
+      while (Date.now() < mergedDeadline && !toolMergedResolved) {
+        await sleep(40);
+      }
+      assert(toolMergedResolved, 'Merged <system> tool should complete on /app/apps');
+      await sleep(120);
+
+      window.__setMockPath('/apps/first-turn-merged-sys-999');
+      window.dispatchEvent(new Event('popstate'));
+      const mergedPage = mountAistudioAppsWorkspaceDom();
+      const mergedBubble = document.createElement('div');
+      mergedBubble.className = 'bubble user';
+      mergedBubble.textContent = mergedPrompt;
+      mergedPage.chatPane.append(mergedBubble);
+      renderFunctionResult(mergedBubble, { current: false });
+
+      const mergedSendDeadline = Date.now() + 4500;
+      while (Date.now() < mergedSendDeadline && mergedPage.sentMessages.length === 0) {
+        await sleep(80);
+      }
+      assert(
+        mergedPage.sentMessages.length === 1,
+        `Expected 1 auto-submit for legitimate folded <system> prompt, got ${mergedPage.sentMessages.length}`,
+      );
+      assert(
+        mergedPage.sentMessages[0].includes('APPS_MERGED_SYSTEM_OK'),
+        `Missing APPS_MERGED_SYSTEM_OK: ${mergedPage.sentMessages[0]}`,
+      );
+    }
+  });
+
+  // Test 14 (Round-4): Apps /app/apps -> opening existing /apps/<id> & Apps A -> B -> A via in-page link must cancel
+  await runTest('AI Studio Apps blocks old /app/apps result when opening existing app and detects in-page A -> B -> A', async () => {
+    // Subcase A: /app/apps tool running -> user clicks link to open existing /apps/existing-app
+    {
+      window.__setMockPath('/app/apps');
+      const landing = mountAistudioAppsDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      await automationService.initialize();
+
+      landing.editor.textContent = 'Start new app';
+      landing.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      landing.editor.dispatchEvent(
+        makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })),
+      );
+      await sleep(100);
+
+      let resolveTool!: (v: string) => void;
+      let started = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: () => new Promise<string>(resolve => {
+          started = true;
+          resolveTool = resolve;
+        }),
+      };
+
+      const pre = makeJsonlPre('apps-open-hist-1', 'list_projects', 84, { filter: 'landing' });
+      document.body.appendChild(pre);
+      assert(renderFunctionCall(pre, { current: false }), 'Landing card must render');
+      const startDeadline = Date.now() + 2500;
+      while (Date.now() < startDeadline && !started) {
+        await sleep(40);
+      }
+      assert(started, 'Landing tool must start');
+
+      const appLink = document.createElement('a');
+      appLink.href = '/apps/existing-uuid-777';
+      appLink.addEventListener('click', e => {
+        e.preventDefault();
+        window.__setMockPath('/apps/existing-uuid-777');
+      });
+      document.body.appendChild(appLink);
+      appLink.click();
+      const existingWs = mountAistudioAppsWorkspaceDom();
+
+      resolveTool('APPS_OLD_LANDING_LEAK');
+      await sleep(1800);
+      assert(existingWs.sentMessages.length === 0, `Old /app/apps result must not send into existing app, got ${existingWs.sentMessages.length}`);
+    }
+
+    // Subcase B: /apps/app-a -> /apps/app-b -> /apps/app-a via in-page links without popstate
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/apps/app-aba-a');
+      const pageA = mountAistudioAppsWorkspaceDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      resetAistudioAppsTurnGateForTests();
+      await automationService.initialize();
+
+      const ta = pageA.editor as HTMLTextAreaElement;
+      ta.value = 'Run in app A';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })));
+      await sleep(100);
+      const baseSends = pageA.sentMessages.length;
+
+      let resolveA!: (v: string) => void;
+      let startedA = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: () => new Promise<string>(resolve => {
+          startedA = true;
+          resolveA = resolve;
+        }),
+      };
+
+      const preA = makeJsonlPre('apps-aba-1', 'list_projects', 85, { filter: 'aba' });
+      pageA.chatPane.appendChild(preA);
+      assert(renderFunctionCall(preA, { current: false }), 'App A card must render');
+      const startDeadline = Date.now() + 2500;
+      while (Date.now() < startDeadline && !startedA) {
+        await sleep(40);
+      }
+      assert(startedA, 'App A tool must start');
+
+      const toB = document.createElement('a');
+      toB.href = '/apps/app-aba-b';
+      toB.addEventListener('click', e => {
+        e.preventDefault();
+        window.__setMockPath('/apps/app-aba-b');
+      });
+      const toA = document.createElement('a');
+      toA.href = '/apps/app-aba-a';
+      toA.addEventListener('click', e => {
+        e.preventDefault();
+        window.__setMockPath('/apps/app-aba-a');
+      });
+      document.body.append(toB, toA);
+      toB.click();
+      toA.click();
+
+      resolveA('APPS_ABA_LEAK');
+      await sleep(1800);
+      assert(pageA.sentMessages.length === baseSends, `Apps A -> B -> A via in-page links must cancel stale submit, got ${pageA.sentMessages.length - baseSends} extra sends`);
+    }
+  });
+
+  // Test 15 (Round-4): Cross-mode AI Studio Apps <-> Playground navigation must neither pollute history nor leak chips
+  await runTest('AI Studio Apps <-> Playground cross-mode navigation blocks result delivery, history pollution, and chip leaks', async () => {
+    // Subcase A: Tool starts in Apps (/apps/cross-app-1), user navigates to Playground (/prompts/cross-pg-1) while running
+    {
+      window.__setMockPath('/apps/cross-app-1');
+      const appPage = mountAistudioAppsWorkspaceDom();
+      const adapter = setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      __resetAistudioTurnGateForTests();
+      resetAistudioAppsTurnGateForTests();
+      await automationService.initialize();
+
+      const ta = appPage.editor as HTMLTextAreaElement;
+      ta.value = 'Run in apps before switching to playground';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(makeTrustedEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })));
+      await sleep(100);
+
+      let resolveAppTool!: (v: string) => void;
+      let started = false;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: () => new Promise<string>(resolve => {
+          started = true;
+          resolveAppTool = resolve;
+        }),
+      };
+
+      const preApp = makeJsonlPre('cross-app-card-1', 'list_projects', 86, { filter: 'cross' });
+      appPage.chatPane.appendChild(preApp);
+      assert(renderFunctionCall(preApp, { current: false }), 'Apps card must render');
+      const startDeadline = Date.now() + 2500;
+      while (Date.now() < startDeadline && !started) {
+        await sleep(40);
+      }
+      assert(started, 'Apps tool must start');
+
+      // Switch to Playground /prompts/cross-pg-1 while Apps tool is still running
+      window.__setMockPath('/prompts/cross-pg-1');
+      window.dispatchEvent(new Event('popstate'));
+      resolveAppTool('APPS_TO_PLAYGROUND_SECRET');
+      await sleep(500);
+
+      const rawHistory = JSON.parse(localStorage.getItem('mcp_url_based_function_history') || '{}');
+      const pgBucket = rawHistory['https://aistudio.google.com/prompts/cross-pg-1'] || {};
+      assert(Object.keys(pgBucket).length === 0, `Apps execution must not pollute Playground history, got ${JSON.stringify(pgBucket)}`);
+      void adapter;
+    }
+
+    // Subcase B: Tool-result chip captured in Apps (/apps/cross-app-2), user navigates to Playground (/prompts/cross-pg-2) and sends manually
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      window.__setMockPath('/apps/cross-app-2');
+      mountAistudioAppsWorkspaceDom();
+      const adapter = setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      initializeAistudioAppsTurnGate();
+      __resetAistudioTurnGateForTests();
+      resetAistudioAppsTurnGateForTests();
+
+      await adapter.insertText('<function_result call_id="87">APPS_CHIP_LEAK</function_result>', { source: 'tool-result' });
+
+      // Switch to Playground composer DOM
+      window.__setMockPath('/prompts/cross-pg-2');
+      window.dispatchEvent(new Event('popstate'));
+      document.body.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'prompt-box-container';
+      const pgTa = document.createElement('textarea');
+      pgTa.className = 'textarea';
+      pgTa.setAttribute('aria-label', 'Enter a prompt');
+      const runBtn = document.createElement('button');
+      runBtn.type = 'submit';
+      const sentInPg: string[] = [];
+      runBtn.addEventListener('click', () => sentInPg.push(pgTa.value));
+      box.append(pgTa, runBtn);
+      document.body.appendChild(box);
+
+      pgTa.value = 'Hello Playground';
+      pgTa.dispatchEvent(new Event('input', { bubbles: true }));
+      runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      await sleep(450);
+      assert(sentInPg.length === 1, 'Manual send in Playground should run');
+      assert(!sentInPg[0].includes('APPS_CHIP_LEAK'), `Stale Apps chip leaked into Playground send: ${sentInPg[0]}`);
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

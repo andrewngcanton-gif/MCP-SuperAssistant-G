@@ -4,9 +4,13 @@
 import type { ChipAnchors } from '../plugin-types';
 import {
   isAistudioAppsRoute,
-  normalizeAistudioAppsPath,
   notifyAistudioAppsSubmission,
 } from '../../render_prescript/src/provenance/aistudioAppsTurnGate';
+import {
+  getCurrentConversationSessionId,
+  isFirstTurnIdMigration,
+  isSameConversationContext,
+} from '../../render_prescript/src/provenance/conversationRoute';
 
 export { isAistudioAppsRoute };
 
@@ -223,7 +227,8 @@ export const waitForAistudioAppsIdle = (
   if (!input) return Promise.resolve(false);
   if (canProceed && !canProceed()) return Promise.resolve(false);
 
-  const startPath = normalizeAistudioAppsPath(window.location.pathname);
+  let startHref = window.location.href;
+  const startSessionId = getCurrentConversationSessionId();
   const initialDraft = normalizeAppsDraft(readAistudioAppsEditableText(input));
   const getScope = (el: HTMLElement): ParentNode =>
     el.closest(APPS_COMPOSER_ROOT_SELECTOR) ?? el.closest('.input-container') ?? document;
@@ -243,7 +248,16 @@ export const waitForAistudioAppsIdle = (
         resolve(false);
         return;
       }
-      if (normalizeAistudioAppsPath(window.location.pathname) !== startPath) {
+      const curHref = window.location.href;
+      if (curHref !== startHref) {
+        if (isFirstTurnIdMigration(startHref, curHref)) {
+          startHref = curHref;
+        } else {
+          clearInterval(intervalId);
+          resolve(false);
+          return;
+        }
+      } else if (!isSameConversationContext(startHref, curHref, startSessionId)) {
         clearInterval(intervalId);
         resolve(false);
         return;
@@ -276,14 +290,24 @@ export const submitAistudioAppsInput = (
   if (!input) return Promise.resolve(false);
   if (canProceed && !canProceed()) return Promise.resolve(false);
 
-  const startPath = normalizeAistudioAppsPath(window.location.pathname);
+  let startHref = window.location.href;
+  const startSessionId = getCurrentConversationSessionId();
   const expectedDraft = normalizeAppsDraft(readAistudioAppsEditableText(input));
   const getScope = (): ParentNode =>
     input.closest(APPS_COMPOSER_ROOT_SELECTOR) ?? input.closest('.input-container') ?? document;
 
   const isContextIntact = (): boolean => {
     if (canProceed && !canProceed()) return false;
-    if (normalizeAistudioAppsPath(window.location.pathname) !== startPath) return false;
+    const curHref = window.location.href;
+    if (curHref !== startHref) {
+      if (isFirstTurnIdMigration(startHref, curHref)) {
+        startHref = curHref;
+      } else {
+        return false;
+      }
+    } else if (!isSameConversationContext(startHref, curHref, startSessionId)) {
+      return false;
+    }
     if (!input.isConnected) return false;
     return normalizeAppsDraft(readAistudioAppsEditableText(input)) === expectedDraft;
   };

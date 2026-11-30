@@ -53,6 +53,21 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.3（2026-11-30）
+
+- **多工具合批等待、防抢跑串行提交与多结果折叠展示：**
+  - `pages/content/src/render_prescript/src/observer/mutationObserver.ts`：在 `renderFunctionCall()` 返回 `true` 后回读 `element.getAttribute('data-block-id')` 传入 `monitorNode()`，确保同代码块后续 `-s1`/`-s2` 分段卡片共享同一 `baseId` 的流式监听状态。
+  - `pages/content/src/render_prescript/src/renderer/functionBlock.ts`：通过 `scheduledAutoExecBlocks` 与 `window.__mcpAutoExecScheduled` 覆盖 `autoExecuteDelay + 500` ms 的定时器空窗期，并在 `cleanupBlock()`、`clearBlockCache()` 与 `performanceCleanup` 时清理。
+  - `pages/content/src/services/automation.service.ts` 与 `pages/content/src/plugins/adapters/gemini.adapter.ts`：新增 `submitBatchGeneration` 世代抢占、`activeSubmitPromise` 串行提交锁、`isGenerating()` 延迟与 `activeToolWork`（`running || pending || scheduled || inserting`）不受 60 秒被动 UI 超时旁路的硬门控；`GeminiAdapter.submitForm()` 在等待循环每次迭代校验 `canProceed()` 避免双双退出。
+  - `pages/content/src/render_prescript/src/renderer/functionResult.ts`：对单条消息内多个 `<function_result>` 标签按回传顺序分段渲染并附带 `.call-id` 标签，展开卡片可完整查看全部工具输出。
+- **全链路草稿保护：**
+  - `pages/content/src/plugins/plugin-types.ts`、`pages/content/src/plugins/adapters/gemini.adapter.ts` 与 `pages/content/src/services/automation.service.ts`：新增 `ComposerSnapshot`、`captureComposerSnapshot()`、`getComposerChange()` 与一次性 `onFlushSnapshot`，在结果到达时捕获 `submitBatchComposerSnapshot`（且仅在 `autoSubmit` 开启时捕获并在 `finally` 清理孤立快照），并在 Stop 等待期、芯片 `flushBeforeSubmit` 的 300ms 稳定窗口及首轮 ID 迁移期间持续校验；检测到用户编辑后通过 `abortedEditedComposer` 锁定当前输入框，直至用户手动发送或清空草稿。
+- **跨会话隔离、SPA 导航归因与首轮正式 ID 迁移：**
+  - `pages/content/src/render_prescript/src/provenance/spaNavigation.ts` 与 `conversationRoute.ts`：跟踪 `history.pushState`/`replaceState`、`currententrychange`、Navigation API `traverse` 及 `onClickCapture` 宏观任务兜底，精准区分真实用户会话切换（含 `event.stopPropagation()`、可信点击微任务检查点、`A → B → A` `pushState` 往返、标题含 `Options`/`Settings` 的行内主按钮）与非导航操作（侧栏展开/收起开关、行内 `More options`/`Options`/`Actions menu` 菜单、被取消的链接、`target="_blank"` 链接与平台首轮正式 ID 分配）。
+  - `pages/content/src/render_prescript/src/provenance/geminiTurnGate.ts`、`aistudioTurnGate.ts`、`aistudioAppsTurnGate.ts`、`chatgptTurnGate.ts` 及 `aistudio-apps.ts`、`chatgpt.adapter.ts`、`components.ts`、`functionHistory.ts`、`input-chips.ts`：在调用 `mcpClient.callTool()` 前即刻锁定 `executionOriginHref` 与 `executionSessionId`（`sessionGeneration`），跨会话/跨模式切换（含 Gemini、AI Studio Playground ↔ Apps、ChatGPT）时跳过自动交付、不写错历史记录并清理过期 `tool-result` 芯片；`aistudioAppsTurnGate.ts` 通过完整规范化提示变体匹配（支持 `<br>` 换行、字面 `<system>` 与折叠提醒卡片）保留本轮提示气泡并拒绝双向长度前缀误匹配。
+- **单测与无头 Chrome DOM 回归覆盖：**
+  - `package.json`、`pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts`、`scripts/dom-tests/*`：新增 `spaNavigation.test.ts`（总单测 50 → 63）、新增 `gemini-navigation.test.ts`（2 项）与 `chatgpt.test.ts`（10 项）、扩展 `gemini.test.ts`（至 30 项）、`aistudio-apps.test.ts`（至 15 项）、`aistudio.test.ts`（至 12 项）与 `run.mjs`（代理 `history.pushState`/`replaceState` 与 `120000ms` 单套件超时），DOM 回归总计 69/69 通过。
+
 ### v0.2.2（2026-11-28）
 
 - **未知/幻觉工具名本地快速拦截与错误原文保留：**

@@ -15,6 +15,13 @@
  */
 
 import { useUserPreferences } from '../hooks/useStores';
+import type { ComposerSnapshot } from '../plugins/plugin-types';
+import { inputChips } from './input-chips';
+import {
+  getCurrentConversationSessionId,
+  isFirstTurnIdMigration,
+  isSameConversationContext,
+} from '../render_prescript/src/provenance/conversationRoute';
 import { useCurrentAdapter } from '../hooks/useAdapter';
 import { eventBus } from '../events/event-bus';
 import {
@@ -107,6 +114,10 @@ export interface ToolExecutionCompleteDetail {
   provenance?: AistudioProvenance | null;
   /** AI Studio: stable identity of the actual tool invocation that produced this result. */
   invocationId?: string | null;
+  /** Page URL when tool execution started (used to reject stale results after chat switches). */
+  originHref?: string;
+  /** Turn-gate session id captured when tool execution started. */
+  turnSessionId?: number | null;
   manual?: boolean;
 }
 
@@ -154,6 +165,14 @@ export class AutomationService {
   // We submit ONCE after the whole batch settles instead of once per result.
   private pendingSubmitTimer: number | null = null;
   private submitDeferStart = 0;
+  private submitBatchGeneration = 0;
+  private pendingInserts = new Set<ToolExecutionCompleteDetail>();
+  private activeSubmitPromise: Promise<unknown> | null = null;
+  private submitBatchComposerSnapshot: ComposerSnapshot | null = null;
+  private submitBatchOriginHref: string | null = null;
+  private submitBatchSessionId: number | null = null;
+  private submitBatchStartedOnPlayground = false;
+  private abortedEditedComposer: { href: string; input: HTMLElement; sessionId: number | null } | null = null;
   // Exact card IDs that produced a result in this batch. Sibling segments retain their own state.
   private submitBatchCardIds = new Set<string>();
   // Store subscriptions keep renderer-visible enablement/automation state synchronous with the UI.
@@ -261,12 +280,10 @@ export class AutomationService {
     }
 
     // Drop any delayed submit so a torn-down page cannot submit into a later conversation.
-    if (this.pendingSubmitTimer !== null) {
-      window.clearTimeout(this.pendingSubmitTimer);
-      this.pendingSubmitTimer = null;
-    }
-    this.submitDeferStart = 0;
-    this.submitBatchCardIds.clear();
+    this.resetCoalescedSubmitState(true);
+    this.pendingInserts.clear();
+    this.activeSubmitPromise = null;
+    this.abortedEditedComposer = null;
     this.storeUnsubscribers.forEach(unsubscribe => unsubscribe());
     this.storeUnsubscribers = [];
     this.activeEffects.clear();
@@ -736,6 +753,28 @@ export class AutomationService {
     // events cannot both pass the context check and insert twice.
     if (!this.claimInvocationDelivery(detail.invocationId)) return;
 
+    const arrivalHref = typeof window !== 'undefined' ? window.location.href : '';
+    const originHref = detail.originHref || arrivalHref;
+    const originSessionId =
+      detail.turnSessionId !== undefined ? detail.turnSessionId : getCurrentConversationSessionId();
+    if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) {
+      logger.debug('[AutomationService] Dropping AI Studio Playground result after leaving Playground');
+      return;
+    }
+    if (
+      !detail.provenance &&
+      detail.originHref &&
+      arrivalHref &&
+      !isSameConversationContext(detail.originHref, arrivalHref, originSessionId)
+    ) {
+      logger.debug('[AutomationService] Dropping tool result from abandoned conversation', {
+        originHref: detail.originHref,
+        currentHref: arrivalHref,
+      });
+      return;
+    }
+
+    this.pendingInserts.add(detail);
     try {
       // Get current automation state from user preferences
       const automationState = await this.getAutomationState();
@@ -765,7 +804,50 @@ export class AutomationService {
       const shouldAutoInsert = automationState.autoInsert && !detail.skipAutoInsertCheck;
       
       if (shouldAutoInsert) {
-        const insertSuccess = await this.handleAutoInsert(detail);
+        const currentHref = typeof window !== 'undefined' ? window.location.href : arrivalHref;
+        if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) {
+          logger.debug('[AutomationService] Conversation left AI Studio Playground before auto-insert; dropping result');
+          return;
+        }
+        if (
+          !detail.provenance &&
+          originHref &&
+          currentHref &&
+          !isSameConversationContext(originHref, currentHref, originSessionId)
+        ) {
+          logger.debug('[AutomationService] Conversation changed before auto-insert; dropping result');
+          return;
+        }
+
+        // Reconcile any active batch against the current URL: migrate first-turn formal ID
+        // allocations (/app -> /app/<id>, /app/apps -> /apps/<uuid>, /prompts/new_chat -> /prompts/<id>)
+        // while discarding stale state and tool-result chips from a genuinely different conversation.
+        this.reconcileActiveBatchForCurrentHref(currentHref);
+        if (currentHref) {
+          inputChips.migrateFirstTurnToolResultChips(currentHref);
+          inputChips.pruneChipsNotForHref(currentHref, ['tool-result']);
+        }
+
+        // Only capture a baseline composer snapshot when auto-submit is actually enabled.
+        // Saving a snapshot while automation is disabled would leave stale draft state behind
+        // and falsely cancel auto-submit on the next turn after automation is re-enabled.
+        if (
+          automationState.autoSubmit &&
+          !this.submitBatchComposerSnapshot &&
+          !this.isComposerHeldByUserEdit() &&
+          storeRefs.getCurrentAdapterState
+        ) {
+          const preState = await storeRefs.getCurrentAdapterState();
+          if (
+            !this.submitBatchComposerSnapshot &&
+            preState?.isReady &&
+            typeof preState.plugin?.captureComposerSnapshot === 'function'
+          ) {
+            this.submitBatchComposerSnapshot = preState.plugin.captureComposerSnapshot();
+          }
+        }
+
+        const insertSuccess = await this.handleAutoInsert(detail, originHref, originSessionId);
         if (insertSuccess) {
           this.markInvocationDelivered(detail.invocationId);
           this.captureInsertedComposer(detail);
@@ -774,7 +856,12 @@ export class AutomationService {
         // Only proceed with auto submit if auto insert was successful
         // and auto submit is enabled. Coalesce so a multi-call batch submits once.
         if (insertSuccess && automationState.autoSubmit && (await this.isEffectContextValid(detail, 'submit'))) {
-          this.scheduleCoalescedSubmit(detail, automationState.autoSubmitDelay);
+          const adapterState = storeRefs.getCurrentAdapterState
+            ? await storeRefs.getCurrentAdapterState()
+            : null;
+          if (!this.checkAndHandleComposerChange(adapterState?.plugin)) {
+            this.scheduleCoalescedSubmit(detail, automationState.autoSubmitDelay);
+          }
         }
       } else {
         logger.debug('[AutomationService] Auto Insert disabled, skipping insert and submit actions');
@@ -782,6 +869,18 @@ export class AutomationService {
 
     } catch (error) {
       logger.error('[AutomationService] Error handling tool execution complete:', error);
+    } finally {
+      this.pendingInserts.delete(detail);
+      // Never leave an orphaned composer snapshot behind when no auto-submit batch is active
+      // (e.g. insert failed, autoSubmit was turned off during delay, or context invalidated).
+      if (
+        this.pendingInserts.size === 0 &&
+        this.pendingSubmitTimer === null &&
+        this.submitBatchDetails.size === 0 &&
+        !this.activeSubmitPromise
+      ) {
+        this.submitBatchComposerSnapshot = null;
+      }
     }
   }
 
@@ -826,6 +925,9 @@ export class AutomationService {
       if (!effect || activeEffect === effect) affected.add(detail);
     }
     for (const detail of affected) this.markContextCancelled(detail);
+    if (!effect || effect === 'submit') {
+      this.resetCoalescedSubmitState(true);
+    }
     if (this.deferredSubmit) this.cancelDeferredSubmit('automation cancelled');
   }
 
@@ -857,7 +959,18 @@ export class AutomationService {
       return false;
     }
 
-    if (!isAistudioHost()) return true;
+    if (!isAistudioHost()) {
+      if (detail.provenance?.host === 'aistudio') {
+        this.markContextCancelled(detail);
+        return false;
+      }
+      const curHref = typeof window !== 'undefined' ? window.location.href : '';
+      if (detail.originHref && curHref && !isSameConversationContext(detail.originHref, curHref, detail.turnSessionId)) {
+        this.markContextCancelled(detail);
+        return false;
+      }
+      return true;
+    }
     if (!isAistudioDeliveryAuthorized(detail.provenance, detail.invocationId, detail.callId)) {
       this.markContextCancelled(detail);
       return false;
@@ -902,7 +1015,18 @@ export class AutomationService {
       return false;
     }
 
-    if (!isAistudioHost()) return true;
+    if (!isAistudioHost()) {
+      if (detail.provenance?.host === 'aistudio') {
+        this.markContextCancelled(detail);
+        return false;
+      }
+      const curHref = typeof window !== 'undefined' ? window.location.href : '';
+      if (detail.originHref && curHref && !isSameConversationContext(detail.originHref, curHref, detail.turnSessionId)) {
+        this.markContextCancelled(detail);
+        return false;
+      }
+      return true;
+    }
     if (!isAistudioDeliveryAuthorized(detail.provenance, detail.invocationId, detail.callId)) {
       this.markContextCancelled(detail);
       return false;
@@ -966,7 +1090,11 @@ export class AutomationService {
    * Handle Auto Insert functionality
    * Inserts text or attaches files based on the execution result
    */
-  private async handleAutoInsert(detail: ToolExecutionCompleteDetail): Promise<boolean> {
+  private async handleAutoInsert(
+    detail: ToolExecutionCompleteDetail,
+    originHref = '',
+    originSessionId: number | null = null,
+  ): Promise<boolean> {
     this.activeEffects.set(detail, 'insert');
     try {
     const preferences = await storeRefs.getUserPreferences?.();
@@ -984,8 +1112,26 @@ export class AutomationService {
       return false;
     }
     if (!(await this.isEffectContextValid(detail, 'insert'))) {
+      // A cancelled insert caused by leaving the conversation must not leave its tool-result
+      // chips in the destination composer: the next send there would flush the stale payload.
+      const leftHref = typeof window !== 'undefined' ? window.location.href : '';
+      if (detail.originHref && leftHref && !isSameConversationContext(detail.originHref, leftHref, originSessionId)) {
+        inputChips.pruneChipsNotForHref(leftHref, ['tool-result']);
+      }
       logger.debug('[AutomationService] Auto insert cancelled: context is no longer current');
       return false;
+    }
+    const nowHref = typeof window !== 'undefined' ? window.location.href : '';
+    if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) {
+      logger.debug('[AutomationService] Auto insert cancelled: left AI Studio Playground');
+      return false;
+    }
+    if (!detail.provenance && originHref && nowHref && !isSameConversationContext(originHref, nowHref, originSessionId)) {
+      logger.debug('[AutomationService] Auto insert cancelled: conversation changed before insertion');
+      return false;
+    }
+    if (nowHref) {
+      this.migrateBatchForFirstTurnId(nowHref);
     }
 
     logger.debug('[AutomationService] Handling auto insert', { appliedDelay: delay });
@@ -1060,9 +1206,32 @@ export class AutomationService {
         logger.debug('[AutomationService] Auto inserting text result');
         
         try {
+          const beforeWrite = typeof activePlugin.captureComposerSnapshot === 'function'
+            ? activePlugin.captureComposerSnapshot()
+            : null;
+          const cleanBeforeWrite = !this.submitBatchComposerSnapshot
+            || typeof activePlugin.getComposerChange !== 'function'
+            || activePlugin.getComposerChange(this.submitBatchComposerSnapshot) === null;
           const success = await insertText(detail.result, { source: 'tool-result' });
           
           if (success) {
+            const afterWrite = typeof activePlugin.captureComposerSnapshot === 'function'
+              ? activePlugin.captureComposerSnapshot()
+              : null;
+            if (currentPreferences.autoSubmit && !this.submitBatchComposerSnapshot && !this.isComposerHeldByUserEdit()) {
+              this.submitBatchComposerSnapshot = afterWrite;
+            } else if (
+              currentPreferences.autoSubmit &&
+              cleanBeforeWrite &&
+              beforeWrite &&
+              afterWrite &&
+              afterWrite.input === beforeWrite.input &&
+              afterWrite.href === beforeWrite.href &&
+              afterWrite.draft !== beforeWrite.draft
+            ) {
+              // Raw insert fallback wrote directly into the editor; adopt only our own write.
+              this.submitBatchComposerSnapshot = afterWrite;
+            }
             logger.debug('[AutomationService] Text inserted successfully via auto insert');
             return true;
           } else {
@@ -1117,15 +1286,283 @@ export class AutomationService {
    *    source (a paused token gap is fine), or it was created/updated during this batch;
    *  - pre-existing, abruptly-ended and completed blocks are historical/abandoned.
    */
-  private scheduleCoalescedSubmit(detail: ToolExecutionCompleteDetail, autoSubmitDelay: number): void {
+  private resetCoalescedSubmitState(bumpGeneration = true): void {
+    if (bumpGeneration) {
+      this.submitBatchGeneration++;
+    }
     if (this.pendingSubmitTimer !== null) {
       window.clearTimeout(this.pendingSubmitTimer);
       this.pendingSubmitTimer = null;
-    } else {
+    }
+    this.submitDeferStart = 0;
+    this.submitBatchCardIds.clear();
+    this.submitBatchDetails.clear();
+    this.submitBatchComposerSnapshot = null;
+    this.submitBatchOriginHref = null;
+    this.submitBatchSessionId = null;
+    this.submitBatchStartedOnPlayground = false;
+  }
+
+  private migrateBatchForFirstTurnId(currentHref: string): void {
+    if (!currentHref) return;
+    if (this.submitBatchComposerSnapshot && isFirstTurnIdMigration(this.submitBatchComposerSnapshot.href, currentHref)) {
+      inputChips.migrateChipsHref(this.submitBatchComposerSnapshot.href, currentHref, ['tool-result']);
+      this.submitBatchComposerSnapshot = { ...this.submitBatchComposerSnapshot, href: currentHref };
+    }
+    if (this.submitBatchOriginHref && isFirstTurnIdMigration(this.submitBatchOriginHref, currentHref)) {
+      inputChips.migrateChipsHref(this.submitBatchOriginHref, currentHref, ['tool-result']);
+      this.submitBatchOriginHref = currentHref;
+    }
+  }
+
+  private isBatchInSameConversation(currentHref: string): boolean {
+    if (!currentHref) return true;
+    if (this.submitBatchDetails.size === 0 && !this.submitBatchOriginHref && !this.submitBatchComposerSnapshot) {
+      return true;
+    }
+    this.migrateBatchForFirstTurnId(currentHref);
+    const batchHref = this.submitBatchComposerSnapshot?.href ?? this.submitBatchOriginHref;
+    if (this.submitBatchStartedOnPlayground) {
+      if (!isAistudioHost()) return false;
+      const sample = this.submitBatchDetails.values().next().value as ToolExecutionCompleteDetail | undefined;
+      if (sample && !isAistudioDeliveryAuthorized(sample.provenance, sample.invocationId, sample.callId)) {
+        return false;
+      }
+      return !batchHref || isSameConversationContext(batchHref, currentHref, this.submitBatchSessionId);
+    }
+    if (isAistudioHost()) return false;
+    return !batchHref || isSameConversationContext(batchHref, currentHref, this.submitBatchSessionId);
+  }
+
+  private reconcileActiveBatchForCurrentHref(currentHref: string): void {
+    if (!currentHref) return;
+    if (!this.isBatchInSameConversation(currentHref)) {
+      const batchHref = this.submitBatchComposerSnapshot?.href ?? this.submitBatchOriginHref;
+      if (batchHref) inputChips.pruneChipsForHref(batchHref, ['tool-result']);
+      this.resetCoalescedSubmitState(true);
+    }
+  }
+
+  private isComposerHeldByUserEdit(): boolean {
+    if (!this.abortedEditedComposer) return false;
+    const currentHref = typeof window !== 'undefined' ? window.location.href : '';
+    const { href, input, sessionId } = this.abortedEditedComposer;
+    if (!input.isConnected) {
+      this.abortedEditedComposer = null;
+      return false;
+    }
+    if (currentHref !== href) {
+      if (isFirstTurnIdMigration(href, currentHref)) {
+        this.abortedEditedComposer.href = currentHref;
+      } else {
+        this.abortedEditedComposer = null;
+        return false;
+      }
+    }
+    if (!isSameConversationContext(this.abortedEditedComposer.href, currentHref, sessionId)) {
+      this.abortedEditedComposer = null;
+      return false;
+    }
+    const currentDraft = this.composerValue(input).replace(/\s+/g, ' ').trim();
+    if (!currentDraft) {
+      this.abortedEditedComposer = null;
+      return false;
+    }
+    return true;
+  }
+
+  private checkAndHandleComposerChange(
+    plugin?: {
+      getComposerChange?: (snapshot: ComposerSnapshot) => string | null;
+    } | null,
+    generation?: number,
+  ): boolean {
+    if (this.isComposerHeldByUserEdit()) {
+      if (generation === undefined || generation === this.submitBatchGeneration) {
+        logger.debug('[AutomationService] Auto submit cancelled: composer holds user-edited draft');
+        this.resetCoalescedSubmitState(true);
+      }
+      return true;
+    }
+    const currentHref = typeof window !== 'undefined' ? window.location.href : '';
+    if (currentHref && !this.isBatchInSameConversation(currentHref)) {
+      const batchHref = this.submitBatchComposerSnapshot?.href ?? this.submitBatchOriginHref;
+      if (batchHref) inputChips.pruneChipsForHref(batchHref, ['tool-result']);
+      if (generation === undefined || generation === this.submitBatchGeneration) {
+        logger.debug('[AutomationService] Auto submit cancelled: conversation changed while waiting (navigation)');
+        this.resetCoalescedSubmitState(true);
+      }
+      return true;
+    }
+    if (!this.submitBatchComposerSnapshot || typeof plugin?.getComposerChange !== 'function') {
+      return false;
+    }
+    const change = plugin.getComposerChange(this.submitBatchComposerSnapshot);
+    if (!change) return false;
+
+    const snapshot = this.submitBatchComposerSnapshot;
+    if (change === 'navigation') {
+      // Discard tool-result chips captured in the abandoned conversation so they cannot be
+      // flushed alongside a subsequent conversation's tool results or manual send.
+      inputChips.pruneChipsForHref(snapshot.href, ['tool-result']);
+    } else if (change === 'draft text changed' && snapshot.input.isConnected) {
+      const currentDraft = this.composerValue(snapshot.input).replace(/\s+/g, ' ').trim();
+      if (currentDraft) {
+        this.abortedEditedComposer = {
+          href: typeof window !== 'undefined' ? window.location.href : snapshot.href,
+          input: snapshot.input,
+          sessionId: this.submitBatchSessionId ?? getCurrentConversationSessionId(),
+        };
+      }
+    }
+    if (generation === undefined || generation === this.submitBatchGeneration) {
+      logger.debug(`[AutomationService] Auto submit cancelled: composer changed while waiting (${change})`);
+      this.resetCoalescedSubmitState(true);
+    }
+    return true;
+  }
+
+  private isSubmitDeferredTooLong(): boolean {
+    return this.submitDeferStart > 0 && Date.now() - this.submitDeferStart > 60000;
+  }
+
+  private isAdapterGenerating(plugin?: { isGenerating?: () => boolean } | null): boolean {
+    if (typeof plugin?.isGenerating === 'function') {
+      try {
+        return plugin.isGenerating();
+      } catch (error) {
+        logger.debug('[AutomationService] Adapter isGenerating() check failed:', error);
+      }
+    }
+    return false;
+  }
+
+  private hasPendingResults(): boolean {
+    // Expected-vs-done: a card is "done" once its result body is rendered.
+    // Only count a panel toward "expected" if its block actually ENTERED execution
+    // (exec-running/success/error or a *current* loading block). A deduped, never-run
+    // card renders a panel that stays empty forever and carries none of those
+    // classes; stale loading cards are filtered the same way. Historical cards with
+    // bodies still count on both sides and cancel out, so no-skip is preserved.
+    const panels = document.querySelectorAll('.function-results-panel[data-call-id]');
+    let expected = 0;
+    let done = 0;
+    panels.forEach(p => {
+      const hasBody = !!p.querySelector('.function-result-success, .function-result-error');
+      const block = p.closest('.function-block');
+      const currentLoading = !!block
+        && block.classList.contains('function-loading')
+        && this.isLoadingBlockCurrent(block);
+      const active = !!block && (
+        block.classList.contains('exec-running') ||
+        block.classList.contains('exec-success') ||
+        block.classList.contains('exec-error')
+      );
+      if (hasBody) done++;
+      if (active || currentLoading || hasBody) expected++; // || hasBody keeps done <= expected invariant
+    });
+    return done < expected;
+  }
+
+  private getSubmitBatchBusyReasons(plugin?: { isGenerating?: () => boolean } | null): {
+    running: boolean;
+    pending: boolean;
+    scheduled: boolean;
+    inserting: boolean;
+    activeToolWork: boolean;
+    streaming: boolean;
+    resultsPending: boolean;
+    generating: boolean;
+    busy: boolean;
+  } {
+    const running = !!document.querySelector('.function-block.exec-running');
+    const pending = ((window as any).__mcpExecPending || 0) > 0;
+    const scheduled = ((window as any).__mcpAutoExecScheduled || 0) > 0;
+    const inserting = this.pendingInserts.size > 0;
+    const activeToolWork = running || pending || scheduled || inserting;
+    // Only loading blocks with positive current-lifecycle evidence count. Historical/abandoned
+    // loaders (pre-existing, abruptly ended, completed, or no live incomplete source) are ignored.
+    const streaming = this.hasCurrentLoadingBlocks();
+    const resultsPending = this.hasPendingResults();
+    const generating = this.isAdapterGenerating(plugin);
+    return {
+      running,
+      pending,
+      scheduled,
+      inserting,
+      activeToolWork,
+      streaming,
+      resultsPending,
+      generating,
+      busy: activeToolWork || streaming || resultsPending || generating,
+    };
+  }
+
+  private rescheduleCoalescedCheck(detail: ToolExecutionCompleteDetail, generation: number): void {
+    if (generation !== this.submitBatchGeneration) return;
+    if (this.pendingSubmitTimer !== null) {
+      window.clearTimeout(this.pendingSubmitTimer);
+    }
+    this.pendingSubmitTimer = window.setTimeout(() => {
+      void this.runCoalescedSubmitCheck(detail, generation);
+    }, 500);
+  }
+
+  private async runCoalescedSubmitCheck(detail: ToolExecutionCompleteDetail, generation: number): Promise<void> {
+    if (generation !== this.submitBatchGeneration) return;
+    this.pendingSubmitTimer = null;
+
+    const currentPreferences = await this.getAutomationState();
+    if (generation !== this.submitBatchGeneration) return;
+    if (!currentPreferences?.autoSubmit) {
+      logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
+      this.resetCoalescedSubmitState(true);
+      return;
+    }
+    if (!(await this.isEffectContextValid(detail, 'submit'))) {
+      if (generation === this.submitBatchGeneration) {
+        logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
+        this.resetCoalescedSubmitState(true);
+      }
+      return;
+    }
+    if (generation !== this.submitBatchGeneration) return;
+
+    const adapterState = storeRefs.getCurrentAdapterState
+      ? await storeRefs.getCurrentAdapterState()
+      : null;
+    if (generation !== this.submitBatchGeneration) return;
+    if (this.checkAndHandleComposerChange(adapterState?.plugin, generation)) return;
+
+    const busyState = this.getSubmitBatchBusyReasons(adapterState?.plugin);
+    // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage.
+    // Active tool execution/scheduling/insertion is real in-flight work and must never be
+    // bypassed by the 60s cap (which only breaks out of stuck passive UI indicators).
+    const deferredTooLong = this.isSubmitDeferredTooLong();
+
+    if (busyState.activeToolWork || (busyState.busy && !deferredTooLong)) {
+      this.rescheduleCoalescedCheck(detail, generation);
+      return;
+    }
+
+    const batchDetails = Array.from(this.submitBatchDetails);
+    void this.handleAutoSubmit(detail, batchDetails, generation, deferredTooLong);
+  }
+
+  private scheduleCoalescedSubmit(detail: ToolExecutionCompleteDetail, autoSubmitDelay: number): void {
+    const generation = ++this.submitBatchGeneration;
+    if (this.pendingSubmitTimer !== null) {
+      window.clearTimeout(this.pendingSubmitTimer);
+      this.pendingSubmitTimer = null;
+    }
+    if (this.submitDeferStart === 0) {
       // First result of a new batch — start the hard-cap clock.
       this.submitDeferStart = Date.now();
       this.submitBatchCardIds.clear();
       this.submitBatchDetails.clear();
+      this.submitBatchOriginHref = typeof window !== 'undefined' ? window.location.href : null;
+      this.submitBatchSessionId = getCurrentConversationSessionId();
+      this.submitBatchStartedOnPlayground = isAistudioHost();
     }
     this.submitBatchDetails.add(detail);
 
@@ -1135,71 +1572,9 @@ export class AutomationService {
     if (resultCardId) this.submitBatchCardIds.add(resultCardId);
 
     const baseDelay = 1000 + (autoSubmitDelay || 0) * 1000;
-
-    const check = async () => {
-      const currentPreferences = await this.getAutomationState();
-      if (!currentPreferences?.autoSubmit) {
-        logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
-        this.pendingSubmitTimer = null;
-        this.submitBatchCardIds.clear();
-        this.submitBatchDetails.clear();
-        return;
-      }
-      if (!(await this.isEffectContextValid(detail, 'submit'))) {
-        logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
-        this.pendingSubmitTimer = null;
-        this.submitBatchCardIds.clear();
-        this.submitBatchDetails.clear();
-        return;
-      }
-
-      const running = !!document.querySelector('.function-block.exec-running');
-      const pending = ((window as any).__mcpExecPending || 0) > 0;
-      // Only loading blocks with positive current-lifecycle evidence count. Historical/abandoned
-      // loaders (pre-existing, abruptly ended, completed, or no live incomplete source) are ignored.
-      const streaming = this.hasCurrentLoadingBlocks();
-
-      // Expected-vs-done: a card is "done" once its result body is rendered.
-      // Only count a panel toward "expected" if its block actually ENTERED execution
-      // (exec-running/success/error or a *current* loading block). A deduped, never-run
-      // card renders a panel that stays empty forever and carries none of those
-      // classes; stale loading cards are filtered the same way. Historical cards with
-      // bodies still count on both sides and cancel out, so no-skip is preserved.
-      const panels = document.querySelectorAll('.function-results-panel[data-call-id]');
-      let expected = 0;
-      let done = 0;
-      panels.forEach(p => {
-        const hasBody = !!p.querySelector('.function-result-success, .function-result-error');
-        const block = p.closest('.function-block');
-        const currentLoading = !!block
-          && block.classList.contains('function-loading')
-          && this.isLoadingBlockCurrent(block);
-        const active = !!block && (
-          block.classList.contains('exec-running') ||
-          block.classList.contains('exec-success') ||
-          block.classList.contains('exec-error')
-        );
-        if (hasBody) done++;
-        if (active || currentLoading || hasBody) expected++; // || hasBody keeps done <= expected invariant
-      });
-      const resultsPending = done < expected;
-
-      // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage
-      const deferredTooLong = Date.now() - this.submitDeferStart > 60000;
-
-      if ((running || pending || streaming || resultsPending) && !deferredTooLong) {
-        this.pendingSubmitTimer = window.setTimeout(check, 500);
-        return;
-      }
-
-      this.pendingSubmitTimer = null;
-      this.submitBatchCardIds.clear();
-      const batchDetails = Array.from(this.submitBatchDetails);
-      this.submitBatchDetails.clear();
-      void this.handleAutoSubmit(detail, batchDetails);
-    };
-
-    this.pendingSubmitTimer = window.setTimeout(check, baseDelay);
+    this.pendingSubmitTimer = window.setTimeout(() => {
+      void this.runCoalescedSubmitCheck(detail, generation);
+    }, baseDelay);
   }
 
   /** Base renderer block id for a card/segment id (`block-s1` -> `block`). */
@@ -1312,16 +1687,29 @@ export class AutomationService {
   private async handleAutoSubmit(
     detail: ToolExecutionCompleteDetail,
     batchDetails: ToolExecutionCompleteDetail[] = [],
+    generation: number = this.submitBatchGeneration,
+    deferredTooLong = false,
   ): Promise<boolean> {
+    if (generation !== this.submitBatchGeneration) {
+      logger.debug('[AutomationService] Auto submit preempted before start');
+      return false;
+    }
     this.activeEffects.set(detail, 'submit');
     try {
     if (!(await this.isEffectContextValid(detail, 'submit'))) {
-      logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
+      if (generation === this.submitBatchGeneration) {
+        logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
+        this.resetCoalescedSubmitState(true);
+      }
       return false;
     }
+    if (generation !== this.submitBatchGeneration) return false;
+
     const currentPreferences = await this.getAutomationState();
+    if (generation !== this.submitBatchGeneration) return false;
     if (!currentPreferences?.autoSubmit) {
       logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
+      this.resetCoalescedSubmitState(true);
       return false;
     }
 
@@ -1333,54 +1721,150 @@ export class AutomationService {
       // Get current adapter from the adapter hook
       if (!storeRefs.getCurrentAdapterState) {
         logger.error('[AutomationService] Adapter store access not initialized');
+        if (generation === this.submitBatchGeneration) this.resetCoalescedSubmitState(true);
         return false;
       }
 
       const { plugin: activePlugin, submitForm, isReady } = await storeRefs.getCurrentAdapterState();
+      if (generation !== this.submitBatchGeneration) return false;
 
       if (!isReady || !activePlugin || !submitForm) {
         logger.warn('[AutomationService] No active adapter or submit capability available for auto submit');
+        this.resetCoalescedSubmitState(true);
         return false;
       }
+      if (this.checkAndHandleComposerChange(activePlugin, generation)) return false;
 
       logger.debug('[AutomationService] Using adapter for auto submit:', activePlugin.name);
 
       // Add a small delay to ensure any prior insertion/attachment has settled in the UI
       await new Promise(resolve => setTimeout(resolve, settleDelayMs));
-
-      if (!(await this.isEffectContextValid(detail, 'submit'))) {
-        logger.debug('[AutomationService] Auto submit cancelled after settle delay');
+      if (generation !== this.submitBatchGeneration) {
+        logger.debug('[AutomationService] Auto submit preempted during settle delay');
         return false;
       }
+
+      // Serialize behind any superseded in-flight submitForm so a newer generation never collides
+      // with adapter.submitInFlight and causes both old and new submits to exit.
+      while (this.activeSubmitPromise) {
+        try {
+          await this.activeSubmitPromise;
+        } catch {
+          // Prior submit handles and logs its own errors.
+        }
+        if (generation !== this.submitBatchGeneration) {
+          logger.debug('[AutomationService] Auto submit preempted while awaiting prior submit');
+          return false;
+        }
+      }
+
+      if (!(await this.isEffectContextValid(detail, 'submit'))) {
+        if (generation === this.submitBatchGeneration) {
+          logger.debug('[AutomationService] Auto submit cancelled after settle delay');
+          this.resetCoalescedSubmitState(true);
+        }
+        return false;
+      }
+      if (generation !== this.submitBatchGeneration) return false;
+
       const prefsBeforeClick = await this.getAutomationState();
+      if (generation !== this.submitBatchGeneration) return false;
       if (!prefsBeforeClick?.autoSubmit) {
         logger.debug('[AutomationService] Auto submit cancelled after settle delay: setting off');
+        this.resetCoalescedSubmitState(true);
+        return false;
+      }
+      if (this.checkAndHandleComposerChange(activePlugin, generation)) return false;
+
+      const busyAfterSettle = this.getSubmitBatchBusyReasons(activePlugin);
+      if (busyAfterSettle.activeToolWork || (!deferredTooLong && !this.isSubmitDeferredTooLong() && busyAfterSettle.busy)) {
+        logger.debug('[AutomationService] Auto submit deferred after settle delay: batch busy', busyAfterSettle);
+        this.rescheduleCoalescedCheck(detail, generation);
         return false;
       }
 
       try {
         let busy = false;
-        const success = await submitForm({
-          canProceed: () =>
-            this.isEffectContextValidSync(detail, 'submit') && this.isComposerStillInserted(detail),
+        let preemptedByBusyWork = false;
+        let preemptedByActiveWork = false;
+        const submitPromise = submitForm({
+          canProceed: () => {
+            if (generation !== this.submitBatchGeneration) return false;
+            if (!this.isEffectContextValidSync(detail, 'submit') || !this.isComposerStillInserted(detail)) {
+              return false;
+            }
+            const curHref = typeof window !== 'undefined' ? window.location.href : '';
+            if (curHref && !this.isBatchInSameConversation(curHref)) {
+              const batchHref = this.submitBatchComposerSnapshot?.href ?? this.submitBatchOriginHref;
+              if (batchHref) inputChips.pruneChipsForHref(batchHref, ['tool-result']);
+              return false;
+            }
+            const busyNow = this.getSubmitBatchBusyReasons(activePlugin);
+            if (busyNow.activeToolWork) {
+              preemptedByActiveWork = true;
+              return false;
+            }
+            if (!deferredTooLong && !this.isSubmitDeferredTooLong() && busyNow.busy) {
+              preemptedByBusyWork = true;
+              return false;
+            }
+            return true;
+          },
+          composerSnapshot: this.submitBatchComposerSnapshot ?? undefined,
+          onChipsFlushed: (flushedSnapshot: ComposerSnapshot | null) => {
+            if (
+              flushedSnapshot &&
+              this.submitBatchComposerSnapshot &&
+              flushedSnapshot.href === this.submitBatchComposerSnapshot.href &&
+              flushedSnapshot.input === this.submitBatchComposerSnapshot.input
+            ) {
+              this.submitBatchComposerSnapshot = flushedSnapshot;
+            }
+          },
           deferWhenBusy: isAistudioHost(),
           onBusy: () => {
             busy = true;
           },
         });
+        this.activeSubmitPromise = submitPromise;
+        let success = false;
+        try {
+          success = await submitPromise;
+        } finally {
+          if (this.activeSubmitPromise === submitPromise) {
+            this.activeSubmitPromise = null;
+          }
+        }
 
         if (success) {
           logger.debug('[AutomationService] Form submitted successfully via auto submit');
+          if (generation === this.submitBatchGeneration) {
+            this.resetCoalescedSubmitState(true);
+          }
           this.finishDeferredAsSentByDirect(detail);
           if (detail.invocationId) this.insertedSnapshots.delete(detail.invocationId);
           completeAistudioInvocation(detail.invocationId);
           return true;
         }
+        if (generation !== this.submitBatchGeneration) {
+          logger.debug('[AutomationService] Stale in-flight auto submit preempted by newer batch');
+          return false;
+        }
+        if (this.checkAndHandleComposerChange(activePlugin, generation)) {
+          return false;
+        }
+        if (preemptedByActiveWork || (preemptedByBusyWork && !this.isSubmitDeferredTooLong())) {
+          logger.debug('[AutomationService] Auto submit preempted before flush by active work; rescheduling');
+          this.rescheduleCoalescedCheck(detail, generation);
+          return false;
+        }
         if (busy) {
+          this.resetCoalescedSubmitState(true);
           this.queueDeferredSubmit(detail, batchDetails);
           return false;
         }
         logger.warn('[AutomationService] Form submission failed');
+        this.resetCoalescedSubmitState(true);
         this.cancelDeferredSubmit('direct submit failed');
         return false;
       } catch (submitError) {
@@ -1390,11 +1874,13 @@ export class AutomationService {
           submitFormType: typeof submitForm,
           activePluginName: activePlugin?.name
         });
+        if (generation === this.submitBatchGeneration) this.resetCoalescedSubmitState(true);
         return false;
       }
 
     } catch (error) {
       logger.error('[AutomationService] Error during auto submit:', error);
+      if (generation === this.submitBatchGeneration) this.resetCoalescedSubmitState(true);
       return false;
     }
     } finally {

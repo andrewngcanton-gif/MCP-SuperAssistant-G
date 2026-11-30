@@ -1,5 +1,5 @@
 import { BaseAdapterPlugin } from './base.adapter';
-import type { AdapterCapability, PluginContext, ChipAnchors } from '../plugin-types';
+import type { AdapterCapability, PluginContext, ChipAnchors, ComposerSnapshot } from '../plugin-types';
 import { adapterConfigManager, type AdapterConfig } from './defaultConfigs';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
@@ -13,6 +13,7 @@ import {
   isGeminiNonSendControl,
   looksLikeGeminiSendControl,
 } from '../../render_prescript/src/provenance/geminiControls';
+import { isFirstTurnIdMigration, isSameConversationHref } from '../../render_prescript/src/provenance/conversationRoute';
 
 /**
  * Gemini Adapter for Google Gemini (gemini.google.com)
@@ -33,20 +34,13 @@ const STOP_CLEAR_TIMEOUT_MS = 15000;
 /** Re-evaluation cadence while waiting for the composer to settle. */
 const SUBMIT_POLL_INTERVAL_MS = 120;
 
-const isGeminiNewChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(path);
-const isGeminiConcreteChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/[^/?#]+/i.test(path);
-
 interface GeminiComposerContext {
   input: HTMLElement;
   /** Nearest composer wrapper; send controls are only ever searched inside this node. */
   root: Element;
 }
 
-interface GeminiComposerSnapshot {
-  href: string;
-  input: HTMLElement;
-  draft: string;
-}
+type GeminiComposerSnapshot = ComposerSnapshot;
 
 export class GeminiAdapter extends BaseAdapterPlugin {
   readonly name = 'GeminiAdapter';
@@ -91,6 +85,8 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   
   // Instance tracking for debugging
   private static instanceCount = 0;
+  // Active callback invoked synchronously when flushBeforeSubmit writes chips into the editor.
+  private onFlushSnapshot: ((snapshot: ComposerSnapshot | null) => void) | null = null;
   private instanceId: number;
   
   // Styling state tracking
@@ -263,6 +259,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       targetElement.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
       targetElement.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
 
+      // Notify submitForm / AutomationService once when our own chip flush writes to the editor
+      // so post-flush checks compare against the exact flushed draft (and never re-trigger on a
+      // concurrent raw insert during the 300ms settle window after a user edit).
+      if (this.onFlushSnapshot) {
+        const callback = this.onFlushSnapshot;
+        this.onFlushSnapshot = null;
+        callback(this.captureComposerSnapshot());
+      }
+
       // Emit success event to the new event system
       this.emitExecutionCompleted('insertText', { text }, {
         success: true,
@@ -315,6 +320,24 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return !this.isControlDisabled(control);
   }
 
+  /** True while Gemini's active composer displays a visible Stop/Pause control. */
+  isGenerating(): boolean {
+    const composer = this.resolveComposerContext();
+    if (!composer) return false;
+    return this.findVisibleStopControl(composer.root) !== null;
+  }
+
+  /** Capture URL, connected editor node, and draft text for edit/navigation detection. */
+  captureComposerSnapshot(): ComposerSnapshot | null {
+    const composer = this.resolveComposerContext();
+    if (!composer) return null;
+    return {
+      href: window.location.href,
+      input: composer.input,
+      draft: this.readDraft(composer.input),
+    };
+  }
+
   /**
    * Submit the current text in the Gemini chat input.
    *
@@ -331,6 +354,8 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     formElement?: HTMLFormElement;
     readinessTimeoutMs?: number;
     canProceed?: () => boolean;
+    composerSnapshot?: ComposerSnapshot;
+    onChipsFlushed?: (snapshot: ComposerSnapshot | null) => void;
   }): Promise<boolean> {
     if (this.submitInFlight) {
       this.context.logger.debug('Gemini submit already in flight; ignoring re-entrant call');
@@ -340,12 +365,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     try {
       if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Original composer is unavailable');
+      if (options?.composerSnapshot) {
+        const preChange = this.getComposerChange(options.composerSnapshot);
+        if (preChange) return this.abortSubmit(`Composer changed before submit (${preChange})`);
+      }
 
       // Wait for an active Stop control to clear *before* flushing chips so a tool result that
       // finishes while Gemini is still closing its turn does not get expanded and abandoned.
       const preFlushComposer = this.resolveComposerContext();
       if (preFlushComposer && this.findVisibleStopControl(preFlushComposer.root)) {
-        const preSnapshot: GeminiComposerSnapshot = {
+        const preSnapshot: GeminiComposerSnapshot = options?.composerSnapshot ?? {
           href: window.location.href,
           input: preFlushComposer.input,
           draft: this.readDraft(preFlushComposer.input),
@@ -369,10 +398,27 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         }
       }
 
+      if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Submit preempted before chip flush');
+      if (options?.composerSnapshot) {
+        const preFlushChange = this.getComposerChange(options.composerSnapshot);
+        if (preFlushChange) return this.abortSubmit(`Composer changed before chip flush (${preFlushChange})`);
+      }
+
       const preFlushReadiness = preFlushComposer
         ? captureComposerButtonReadiness(this.resolveComposerRoot(preFlushComposer.input))
         : undefined;
-      const flushed = await inputChips.flushBeforeSubmit(this);
+
+      let flushedSnapshot: GeminiComposerSnapshot | null = null;
+      this.onFlushSnapshot = (snap) => {
+        flushedSnapshot = snap;
+        options?.onChipsFlushed?.(snap);
+      };
+      let flushed = false;
+      try {
+        flushed = await inputChips.flushBeforeSubmit(this);
+      } finally {
+        this.onFlushSnapshot = null;
+      }
       if (!flushed) {
         // flushBeforeSubmit restores the chips on failure. Sending now could submit a partial draft.
         return this.abortSubmit('Chip flush failed');
@@ -383,16 +429,40 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Original composer changed during chip flush');
       const composer = this.resolveComposerContext();
       if (!composer) return this.abortSubmit('Chat composer not found');
+      if (options?.composerSnapshot) {
+        if (!isSameConversationHref(options.composerSnapshot.href, window.location.href)) {
+          return this.abortSubmit('Composer changed during chip flush (navigation)');
+        }
+        if (isFirstTurnIdMigration(options.composerSnapshot.href, window.location.href)) {
+          options.composerSnapshot.href = window.location.href;
+        }
+        if (!options.composerSnapshot.input.isConnected) {
+          return this.abortSubmit('Composer changed during chip flush (editor node replaced)');
+        }
+      }
 
-      const snapshot: GeminiComposerSnapshot = {
-        href: window.location.href,
-        input: composer.input,
-        draft: this.readDraft(composer.input),
-      };
+      // Preserve the snapshot captured synchronously at chip flush (before the 300ms settle)
+      // instead of re-reading the editor, so user edits during those 300ms abort instead of sending.
+      const expectedSnapshot: GeminiComposerSnapshot = flushedSnapshot
+        ?? options?.composerSnapshot
+        ?? {
+          href: window.location.href,
+          input: composer.input,
+          draft: this.readDraft(composer.input),
+        };
+      const postFlushChange = this.getComposerChange(expectedSnapshot);
+      if (postFlushChange) {
+        return this.abortSubmit(`Composer changed during chip flush (${postFlushChange})`);
+      }
+
+      const snapshot: GeminiComposerSnapshot = expectedSnapshot;
       const deadline = Date.now() + Math.max(0, options?.readinessTimeoutMs ?? SUBMIT_READY_TIMEOUT_MS);
       let sawStopControl = false;
 
       while (true) {
+        if (options?.canProceed && !options.canProceed()) {
+          return this.abortSubmit('Submit preempted while waiting to submit');
+        }
         const changed = this.getComposerChange(snapshot);
         if (changed) return this.abortSubmit(`Composer changed while waiting to submit (${changed})`);
 
@@ -551,20 +621,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return text.replace(/\s+/g, ' ').trim();
   }
 
-  private isSameGeminiConversation(fromHref: string, toHref: string): boolean {
-    if (fromHref === toHref) return true;
-    try {
-      const from = new URL(fromHref);
-      const to = new URL(toHref);
-      if (from.origin !== to.origin) return false;
-      return isGeminiNewChatPath(from.pathname + from.search) && isGeminiConcreteChatPath(to.pathname + to.search);
-    } catch {
-      return false;
+  getComposerChange(snapshot: GeminiComposerSnapshot): string | null {
+    if (window.location.href !== snapshot.href) {
+      if (isFirstTurnIdMigration(snapshot.href, window.location.href)) {
+        snapshot.href = window.location.href;
+      } else {
+        return 'navigation';
+      }
     }
-  }
-
-  private getComposerChange(snapshot: GeminiComposerSnapshot): string | null {
-    if (!this.isSameGeminiConversation(snapshot.href, window.location.href)) return 'navigation';
     if (!snapshot.input.isConnected) return 'editor node replaced';
     if (this.normalizeDraft(this.readDraft(snapshot.input)) !== this.normalizeDraft(snapshot.draft)) {
       return 'draft text changed';

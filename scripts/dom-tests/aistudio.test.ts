@@ -684,6 +684,151 @@ async function main() {
     assert(page.sentMessages[1].includes('list_projects_schema'), 'Submitted message should contain tool result');
   });
 
+  // Test 10 (Round-4): Playground cross-page A -> B -> A link round trip & chip pruning across conversations
+  await runTest('AI Studio Playground detects A -> B -> A link navigation and prunes stale tool-result chips across chats', async () => {
+    // Subcase A: In-page link A -> B -> A without popstate invalidates active Playground turn & delivery
+    {
+      timeOffset = 0;
+      window.__setMockPath('/prompts/pg-aba-a');
+      const page = mountAistudioDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+      await automationService.initialize();
+
+      page.ta.value = 'Run tool in Playground A';
+      page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+      page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      page.appendUserTurn('turn-U-ABA', 'Run tool in Playground A');
+      await sleep(20);
+      const { block } = page.appendModelTurn('turn-M-ABA', 'list_projects');
+      const prov = getAistudioProvenance(block)!;
+      const inv = claimAistudioAutomaticInvocation(prov, '1')!;
+      registerAistudioInvocation(prov, '1', inv);
+
+      const toB = document.createElement('a');
+      toB.href = '/prompts/pg-aba-b';
+      toB.addEventListener('click', e => {
+        e.preventDefault();
+        window.__setMockPath('/prompts/pg-aba-b');
+      });
+      const toA = document.createElement('a');
+      toA.href = '/prompts/pg-aba-a';
+      toA.addEventListener('click', e => {
+        e.preventDefault();
+        window.__setMockPath('/prompts/pg-aba-a');
+      });
+      document.body.append(toB, toA);
+      toB.click();
+      toA.click();
+
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', {
+        detail: {
+          result: '<function_result call_id="1">PG_ABA_LEAK</function_result>',
+          callId: '1',
+          functionName: 'list_projects',
+          skipAutoInsertCheck: false,
+          provenance: prov,
+          invocationId: inv,
+        },
+      }));
+      await sleep(1600);
+      assert(page.sentMessages.length === 1, `Playground A -> B -> A must cancel delivery, got ${page.sentMessages.length} sends`);
+      assert(!page.ta.value.includes('PG_ABA_LEAK'), 'Stale result must not be inserted into textarea after A -> B -> A');
+    }
+
+    // Subcase B: Tool-result chip captured in Playground chat A must not flush into Playground chat B
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      window.__setMockPath('/prompts/pg-chip-a');
+      const page = mountAistudioDom();
+      const adapter = setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+
+      await adapter.insertText('<function_result call_id="9">PG_CHAT_A_CHIP</function_result>', { source: 'tool-result' });
+      window.__setMockPath('/prompts/pg-chip-b');
+      window.dispatchEvent(new Event('popstate'));
+
+      page.ta.value = 'Fresh prompt in chat B';
+      page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+      page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      await sleep(450);
+      assert(page.sentMessages.length === 1, 'Prompt in chat B should send once');
+      assert(!page.sentMessages[0].includes('PG_CHAT_A_CHIP'), `Chat A chip leaked into Chat B: ${page.sentMessages[0]}`);
+    }
+  });
+
+  await runTest('A fast and a slow tool return once in one AI Studio message and both outputs are visible when expanded', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/prompts/result-pair');
+    const page = mountAistudioDom();
+    setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    page.ta.value = 'Run two tools in one response';
+    page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    page.appendUserTurn('tool-pair-user', page.sentMessages[0]);
+
+    let releaseSlow!: () => void;
+    const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        calls.push(name);
+        if (name === 'list_projects') return 'MCP-FAST';
+        await slow;
+        return 'MCP-SLOW';
+      },
+    };
+    const { block } = page.appendModelTurn('tool-pair-model', '');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type":"function_call_start","name":"list_projects","call_id":81}',
+      '{"type":"parameter","key":"filter","value":"fast"}',
+      '{"type":"function_call_end","call_id":81}',
+      '{"type":"function_call_start","name":"work_on_project","call_id":82}',
+      '{"type":"parameter","key":"project","value":"slow"}',
+      '{"type":"function_call_end","call_id":82}',
+    ].join('\n');
+    block.replaceWith(pre);
+    assert(renderFunctionCall(pre, { current: false }), 'Both tool cards should render');
+    try {
+      const deadline = Date.now() + 4000;
+      while (calls.length < 2 && Date.now() < deadline) await sleep(40);
+      assert(calls.join(',') === 'list_projects,work_on_project', 'Both tools must execute once: ' + calls);
+      await sleep(2000);
+      assert(page.sentMessages.length === 1, 'No partial result message while slow tool is pending');
+    } finally {
+      releaseSlow();
+    }
+
+    const deadline = Date.now() + 6000;
+    while (page.sentMessages.length < 2 && Date.now() < deadline) await sleep(40);
+    assert(page.sentMessages.length === 2, 'Expected the prompt and one result reply');
+    const sent = page.sentMessages[1];
+    const tags = [...sent.matchAll(/<function_result call_id="(\d+)">\s*(MCP-\w+)\s*<\/function_result>/g)];
+    assert(tags.map(m => m[1] + '=' + m[2]).join(',') === '81=MCP-FAST,82=MCP-SLOW', 'Unexpected sent payload: ' + sent);
+    const turn = page.appendUserTurn('tool-pair-result', sent);
+    const chunk = turn.querySelector<HTMLElement>('ms-text-chunk')!;
+    assert(renderFunctionResult(chunk, { current: false }), 'Result message should fold');
+    const toggle = chunk.querySelector<HTMLButtonElement>('.expand-button');
+    assert(toggle, 'Missing result expander');
+    toggle!.click();
+    const panel = chunk.querySelector<HTMLElement>('.expanded .expandable-content')!;
+    assert(panel, 'Card must expand on click');
+    const animationDeadline = performance.now() + 1500;
+    while (getComputedStyle(panel).opacity !== '1' && performance.now() < animationDeadline) await sleep(30);
+    assert(getComputedStyle(panel).opacity === '1' && panel.clientHeight > 0, 'Expanded output must be visible');
+    const markers = panel.innerText.match(/MCP-(?:FAST|SLOW)/g) || [];
+    assert(markers.join(',') === 'MCP-FAST,MCP-SLOW', 'Raw message contained both results; expanded card shows: ' + panel.innerText);
+    assert(page.sentMessages.length === 2, 'Expanding must not send a second result message');
+  });
+
   Date.now = realDateNow;
   window.__testResults = results;
   window.__testsDone = true;

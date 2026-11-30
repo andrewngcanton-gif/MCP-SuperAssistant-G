@@ -173,7 +173,8 @@ export const checkForUnprocessedFunctionCalls = (): number => {
       const result = renderFunctionCall(element as HTMLPreElement, { current: false });
       if (result) {
         processedCount++;
-        monitorNode(element, blockId);
+        const actualBlockId = element.getAttribute('data-block-id') || blockId;
+        monitorNode(element, actualBlockId);
       } else if (!processedElements.has(element)) {
         nonToolText.set(element, text);
       }
