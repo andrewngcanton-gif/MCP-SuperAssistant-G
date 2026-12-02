@@ -50,6 +50,8 @@
 
 ## 新功能与改进
 
+- 在 Gemini 的 MCP 侧栏打开 **Codex**，可以查看本机任务、切换子代理、跟随最新消息，并向运行中的线程追加指令。[连接方法与演示](docs/codex-panel.md)
+
 - **WebCodex 深度适配、RTK 省流开关与一键启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex** 压缩长终端输出（实测可省 **77%–97%** token，见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 跨平台一键启动脚本与独立接入指南。
 - **支持 Google AI Studio Build / Apps。** 新增 `/app/apps` 与 `/apps/<id>` 工作区支持，可在左侧对话栏完成多轮自动工具闭环与结果折叠，不影响右侧代码编辑器。
 - **简体中文 / 英文双语界面。** 默认跟随浏览器语言自动切换，也可在侧栏设置或扩展选项页随时手动切换并跨标签页实时生效（发给 AI 的工具说明仍保持英文）。

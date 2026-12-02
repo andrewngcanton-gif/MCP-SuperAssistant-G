@@ -50,6 +50,8 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ## New features and improvements
 
+- Open **Codex** in Gemini's MCP sidebar to follow a local job, switch between its agents, and send a follow-up to a running thread. [Setup and demo](docs/codex-panel.md)
+
 - **Deep WebCodex integration, RTK output compression & one-click launcher.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle compresses verbose CLI output (**77%–97%** token savings measured—see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and cross-platform Windows/macOS one-click startup scripts with dedicated setup guides.
 - **Support for Google AI Studio Build / Apps.** Added `/app/apps` and `/apps/<id>` workspace support with multi-turn automatic tool loops and collapsible result bubbles in the left chat pane without touching the code editor.
 - **Simplified Chinese & English UI.** Automatically follows your browser language by default and can be switched anytime in Sidebar **Settings** or Options with instant cross-tab sync (tool instructions sent to AI stay in English).

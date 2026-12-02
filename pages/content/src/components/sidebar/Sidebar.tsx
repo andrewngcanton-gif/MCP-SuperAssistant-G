@@ -278,7 +278,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   }, [sidebarVisible, isMinimized, isPushMode, sidebarWidth]);
 
   // Local UI state that doesn't need to be in the store
-  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings'>('availableTools');
+  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings' | 'codex'>('availableTools');
+  const showCodexTab = window.location.origin === 'https://gemini.google.com';
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
   const [isInputMinimized, setIsInputMinimized] = useState(false);
@@ -813,12 +814,26 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   <button className={tabClass(activeTab === 'settings')} onClick={() => setActiveTab('settings')}>
                     {t('sidebar.tabSettings')}
                   </button>
+                  {showCodexTab && (
+                    <button className={tabClass(activeTab === 'codex')} onClick={() => setActiveTab('codex')}>
+                      Codex
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
 
             {/* Tab Content Area - scrollable area with flex-grow to fill available space */}
             <div className="flex-1 min-h-0 px-3 pb-3 overflow-hidden">
+              {activeTab === 'codex' && showCodexTab && sidebarVisible && !isMinimized && (
+                <iframe
+                  className="h-full w-full border-0"
+                  src={chrome.runtime.getURL('codex-panel/index.html')}
+                  title="Codex"
+                  referrerPolicy="no-referrer"
+                  style={{ colorScheme: theme === 'system' ? 'light dark' : theme }}
+                />
+              )}
               {/* AvailableTools */}
               <div
                 className={cn(

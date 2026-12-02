@@ -32,6 +32,7 @@ const manifest = {
   version_name: 'v0.2.5',
   description: 'MCP SuperAssistant G',
   host_permissions: [
+    'http://127.0.0.1/*',
     '*://*.perplexity.ai/*',
     '*://*.chat.openai.com/*',
     '*://*.chatgpt.com/*',
@@ -185,6 +186,10 @@ const manifest = {
   ],
   // devtools_page: 'devtools/index.html',
   web_accessible_resources: [
+    {
+      resources: ['codex-panel/index.html'],
+      matches: ['https://gemini.google.com/*'],
+    },
     {
       resources: ['*.js', '*.css', 'content/*.css', '*.svg', 'icon-128.png', 'icon-34.png', 'icon-16.png'],
       matches: ['*://*/*'],

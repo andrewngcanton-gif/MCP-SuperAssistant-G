@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Codex 实时面板</title>
+  <link rel="stylesheet" href="live.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="masthead">
+      <div class="title-row">
+        <h1>Codex 实时面板</h1>
+        <span id="connection" class="tag" role="status">连接中</span>
+      </div>
+      <div class="job-picker">
+        <label for="job-picker">任务</label>
+        <select id="job-picker">
+          <option value="">跟随最新</option>
+        </select>
+      </div>
+      <p id="connection-note" class="small" hidden></p>
+      <details id="next-settings" class="next-settings">
+        <summary>下一单设置<span id="next-indicator"></span></summary>
+        <p id="next-current" class="small">正在读取当前设置…</p>
+        <p class="small">Gemini 派单时指定的模型或推理等级优先。</p>
+        <form id="next-form" hidden>
+          <label class="small">模型
+            <select id="next-model"></select>
+          </label>
+          <label class="small">推理等级
+            <select id="next-effort"></select>
+          </label>
+          <div class="next-actions">
+            <button id="next-save" type="submit">保存下一单</button>
+            <button id="next-reset" type="button">恢复沿用本机</button>
+          </div>
+        </form>
+        <button id="next-retry" type="button" hidden>重试读取模型</button>
+        <p id="next-feedback" class="small" role="status" hidden></p>
+      </details>
+    </header>
+
+    <div class="workspace">
+      <aside id="thread-sidebar" class="thread-sidebar" aria-labelledby="threads-heading" hidden>
+        <nav aria-labelledby="threads-heading">
+            <div class="section-heading">
+              <h2 id="threads-heading">线程</h2>
+              <button type="button" id="toggle-threads" aria-controls="thread-picker" aria-expanded="true">收起线程</button>
+            </div>
+            <div id="thread-picker">
+              <ul id="threads" class="thread-tree"></ul>
+              <details id="requested-team" class="requested-team" hidden>
+                <summary>Gemini 指定的子代理</summary>
+                <ul id="team-members" class="thread-tree"></ul>
+              </details>
+            </div>
+        </nav>
+      </aside>
+
+      <div class="chat-column">
+      <div class="reader-frame">
+      <main id="reader" tabindex="0" aria-label="Codex 对话">
+        <div class="stack">
+          <p id="empty" class="panel" role="status">正在读取任务…</p>
+          <div id="details" class="stack" hidden>
+            <section id="conversation" class="panel conversation" aria-labelledby="conversation-heading">
+              <div>
+                <div class="section-heading"><h2 id="conversation-heading">主线程</h2><span id="job-status" class="tag" role="status"></span></div>
+                <p id="thread-context" class="thread-context small" hidden></p>
+                <details class="thread-info">
+                  <summary>线程信息</summary>
+                  <dl class="metadata">
+                    <div><dt>模型</dt><dd id="model"></dd></div>
+                    <div><dt>推理等级</dt><dd id="effort"></dd></div>
+                    <div><dt>开始时间</dt><dd id="started"></dd></div>
+                    <div><dt>结束时间</dt><dd id="finished"></dd></div>
+                  </dl>
+                </details>
+              </div>
+              <section class="assignment" aria-labelledby="task-heading">
+                <h3 id="task-heading">Gemini 派单</h3>
+                <p id="task" class="task"></p>
+              </section>
+              <section aria-labelledby="messages-heading">
+                <h3 id="messages-heading">对话</h3>
+                <p id="no-messages" class="message"></p>
+                <ol id="messages" class="stream" role="list" aria-labelledby="messages-heading"></ol>
+              </section>
+              <p id="failure" class="message error-text" hidden></p>
+            </section>
+          </div>
+        </div>
+      </main>
+      <button type="button" id="follow-latest" class="follow-latest" aria-controls="reader" hidden>回到最新</button>
+      </div>
+      <form id="steer-form" class="composer" hidden>
+        <div class="composer-inner">
+          <label id="steer-target" class="small" for="steer-input">给当前线程追加指令</label>
+          <div class="composer-controls">
+            <textarea id="steer-input" rows="2" maxlength="2000" placeholder="追加指令…"></textarea>
+            <button id="steer-send" type="submit">发送</button>
+          </div>
+          <p id="steer-feedback" class="small" role="status" hidden></p>
+        </div>
+      </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="live.js"></script>
+</body>
+</html>
