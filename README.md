@@ -171,3 +171,5 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 上游基线代码来自 [MCP SuperAssistant](https://github.com/srbhptl39/MCP-SuperAssistant)（原版提交 `30bb204`），其原始 MIT 许可证与版权声明完整保留在 [LICENSE-UPSTREAM-MIT](LICENSE-UPSTREAM-MIT) 中。感谢原作者和社区贡献者。
 
 [`main` 保存原版源码快照，`custom` 是本项目的默认分支](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/compare/main...custom)。
+
+欢迎通过 [GitHub Issues](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/issues) 反馈 Bug 或提出建议；本项目暂不合并外部代码 PR，详情见 [CONTRIBUTING.md](CONTRIBUTING.md)。
