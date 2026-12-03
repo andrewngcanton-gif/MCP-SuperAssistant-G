@@ -20,7 +20,7 @@
 
 本项目采用 **「源码开放，暂不开放外部代码合入（Open Source, Not Open Contribution）」** 的维护模式：
 
-- 为了保持开发路线聚焦、维护节奏可控以及代码版权权属清晰，**本项目目前暂不审核或合并外部 Pull Request**。
+- 为了保持开发路线聚焦、代码质量一致以及维护节奏可控，**本项目目前暂不审核或合并外部 Pull Request**。
 - 请勿花费宝贵时间基于「希望合并回主仓库」的前提准备大型 PR；如果你希望先讨论某个 Bug 或方案，欢迎直接开 Issue 交流。
 
 ### 欢迎 Fork 定制
@@ -45,7 +45,7 @@ If you run into a bug, notice a site compatibility issue, or have a feature idea
 
 This project follows an **open-source, not open-contribution** model:
 
-- To keep maintenance focused and code ownership/licensing clear, **this repository does not currently review or merge external pull requests**.
+- To keep maintenance focused and quality consistent, **this repository does not currently review or merge external pull requests**.
 - Please avoid spending time preparing PRs expecting an upstream merge; if you would like to report an issue or discuss an idea, please open an Issue instead.
 
 ### Forks Welcome
