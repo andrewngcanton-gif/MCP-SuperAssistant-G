@@ -1,10 +1,16 @@
 import type React from 'react';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useI18n } from '@extension/shared';
 // import { generateInstructions } from './instructionGenerator';
 import { generateInstructionsForPreferences } from './instructionPipeline';
 import { useUserPreferences, useToolEnablement } from '../../../hooks';
 import { useToolStore } from '../../../stores/tool.store';
+import {
+  CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME,
+  createCustomInstructionsExportFile,
+  parseCustomInstructionsImport,
+  preflightCustomInstructionsImportFile,
+} from '../../../stores/customInstructionsStorage';
 import { cn } from '@src/lib/utils';
 import { logMessage } from '@src/utils/helpers';
 import { createLogger } from '@extension/shared/lib/logger';
@@ -15,6 +21,17 @@ import { instructionsState } from './instructionsState';
 export { instructionsState } from './instructionsState';
 
 const logger = createLogger('InstructionManager');
+
+const IMPORT_ERROR_MESSAGE_KEYS = {
+  too_large: 'instructions.importErrorTooLarge',
+  invalid_json: 'instructions.importErrorInvalidJson',
+  missing_field: 'instructions.importErrorMissingField',
+} as const;
+
+interface StorageFeedback {
+  kind: 'success' | 'error';
+  message: string;
+}
 
 interface InstructionManagerProps {
   adapter: any;
@@ -71,6 +88,9 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
   const [customInstructions, setCustomInstructions] = useState(preferences.customInstructions || '');
   const [customInstructionsEnabled, setCustomInstructionsEnabled] = useState(preferences.customInstructionsEnabled || false);
   const [isEditingCustom, setIsEditingCustom] = useState(false);
+  const [storageFeedback, setStorageFeedback] = useState<StorageFeedback | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Memoize tools to prevent unnecessary regeneration - use deep comparison of tool data
   const toolsSignature = useMemo(() => {
@@ -97,11 +117,15 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     return `${customInstructionsEnabled}:${customInstructions}`;
   }, [customInstructions, customInstructionsEnabled]);
 
-  // Update local state when preferences change
+  // Sync local state when preferences change, but never clobber an in-progress
+  // draft while the user is editing custom instructions. The enabled flag is
+  // always synced so cross-tab toggles and startup hydration are reflected.
   useEffect(() => {
-    setCustomInstructions(preferences.customInstructions || '');
     setCustomInstructionsEnabled(preferences.customInstructionsEnabled || false);
-  }, [preferences]);
+    if (!isEditingCustom) {
+      setCustomInstructions(preferences.customInstructions || '');
+    }
+  }, [preferences.customInstructions, preferences.customInstructionsEnabled, isEditingCustom]);
 
   // Generate instructions with custom instructions - memoized to prevent excessive calls
   const generateCurrentInstructions = useCallback(() => {
@@ -323,6 +347,94 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     setIsEditingCustom(false);
   }, [preferences]);
 
+  const showStorageFeedback = useCallback((feedback: StorageFeedback) => {
+    setStorageFeedback(feedback);
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = setTimeout(
+      () => {
+        setStorageFeedback(null);
+        feedbackTimerRef.current = null;
+      },
+      feedback.kind === 'success' ? 2000 : 4000,
+    );
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (feedbackTimerRef.current !== null) {
+        clearTimeout(feedbackTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleExportCustomInstructions = useCallback(() => {
+    if (!customInstructions.trim()) return;
+
+    try {
+      const exportResult = createCustomInstructionsExportFile({ customInstructions, customInstructionsEnabled });
+      if (!exportResult.ok) {
+        showStorageFeedback({ kind: 'error', message: t('instructions.exportErrorTooLarge') });
+        return;
+      }
+
+      const blob = new Blob([exportResult.json], { type: 'application/json' });
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      showStorageFeedback({ kind: 'success', message: t('instructions.exported') });
+      logMessage('Custom instructions exported');
+    } catch (error) {
+      logger.error('Error exporting custom instructions:', error);
+    }
+  }, [customInstructions, customInstructionsEnabled, showStorageFeedback, t]);
+
+  const handleImportFileChange = useCallback(
+    async (event: React.ChangeEvent<HTMLInputElement>) => {
+      const input = event.target;
+      const file = input.files?.[0];
+      // Reset so re-selecting the same file fires onChange again.
+      input.value = '';
+      if (!file) return;
+
+      const preflight = preflightCustomInstructionsImportFile(file);
+      if (!preflight.ok) {
+        showStorageFeedback({ kind: 'error', message: t(IMPORT_ERROR_MESSAGE_KEYS[preflight.error]) });
+        return;
+      }
+
+      try {
+        const rawText = await file.text();
+        const result = parseCustomInstructionsImport(rawText, file.name);
+        if (!result.ok) {
+          showStorageFeedback({ kind: 'error', message: t(IMPORT_ERROR_MESSAGE_KEYS[result.error]) });
+          return;
+        }
+
+        setCustomInstructions(result.value.customInstructions);
+        setCustomInstructionsEnabled(result.value.customInstructionsEnabled);
+        setIsEditingCustom(false);
+        updatePreferences({
+          customInstructions: result.value.customInstructions,
+          customInstructionsEnabled: result.value.customInstructionsEnabled,
+        });
+        showStorageFeedback({ kind: 'success', message: t('instructions.imported') });
+        logMessage('Custom instructions imported');
+      } catch (error) {
+        logger.error('Error importing custom instructions:', error);
+        showStorageFeedback({ kind: 'error', message: t('instructions.importErrorRead') });
+      }
+    },
+    [showStorageFeedback, t, updatePreferences],
+  );
+
   return (
     <div className="space-y-3 pt-1">
       {/* RTK / WebCodex opt-in */}
@@ -398,6 +510,40 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
                   {customInstructionsEnabled ? t('instructions.customEmpty') : t('instructions.customDisabled')}
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <ActionButton
+              onClick={() => fileInputRef.current?.click()}
+              color="blue"
+              label={t('instructions.import')}
+            />
+            <ActionButton
+              onClick={handleExportCustomInstructions}
+              color="blue"
+              label={t('instructions.export')}
+              disabled={!customInstructions.trim()}
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.txt,.md,application/json,text/plain,text/markdown"
+              className="hidden"
+              onChange={handleImportFileChange}
+            />
+          </div>
+          {storageFeedback && (
+            <div
+              className={cn(
+                'text-[11px] leading-relaxed',
+                storageFeedback.kind === 'success'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400',
+              )}>
+              {storageFeedback.message}
             </div>
           )}
         </div>

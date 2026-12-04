@@ -4,6 +4,11 @@ import { useToolStore } from './tool.store';
 import { useUIStore } from './ui.store';
 import { useAdapterStore } from './adapter.store';
 import { useConfigStore } from './config.store';
+import {
+  initializeCustomInstructionsStorage,
+  setCustomInstructionsStorageApplier,
+} from './customInstructionsStorage';
+import { eventBus } from '../events';
 import { createLogger } from '@extension/shared/lib/logger';
 
 const logger = createLogger('Stores');
@@ -47,6 +52,31 @@ export const useRootStoreState = () => {
 };
 */
 
+// Chrome-local custom instructions are applied with a plain setState + event so
+// they never flow back through updatePreferences (which would write back to
+// chrome.storage.local and loop across tabs).
+setCustomInstructionsStorageApplier(update => {
+  const currentPreferences = useUIStore.getState().preferences;
+  if (
+    currentPreferences.customInstructions === update.customInstructions &&
+    currentPreferences.customInstructionsEnabled === update.customInstructionsEnabled
+  ) {
+    return;
+  }
+
+  useUIStore.setState({
+    preferences: {
+      ...currentPreferences,
+      customInstructions: update.customInstructions,
+      customInstructionsEnabled: update.customInstructionsEnabled,
+    },
+  });
+
+  const preferences = useUIStore.getState().preferences;
+  logger.debug(`[Stores] Applied custom instructions from ${update.source}`);
+  eventBus.emit('ui:preferences-updated', { preferences });
+});
+
 // Function to initialize all stores or trigger their internal initializers if needed.
 // This could be part of a larger application initialization sequence.
 export async function initializeAllStores(): Promise<void> {
@@ -60,6 +90,10 @@ export async function initializeAllStores(): Promise<void> {
   useToolStore.getState();
   useUIStore.getState();
   useAdapterStore.getState();
+
+  // Hydrate custom instructions from chrome.storage.local (migrating legacy
+  // localStorage once) and register the cross-tab listener.
+  await initializeCustomInstructionsStorage();
   
   // Initialize config store with current user properties
   const configStore = useConfigStore.getState();

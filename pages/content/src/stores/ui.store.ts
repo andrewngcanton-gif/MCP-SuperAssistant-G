@@ -7,6 +7,7 @@ import type { RemoteNotification, NotificationAction } from './config.store';
 import { useAppStore, type AppState } from './app.store'; // Assuming AppState includes theme
 import { createLogger } from '@extension/shared/lib/logger';
 import { telemetry } from '../utils/telemetry';
+import { saveCustomInstructionsToChromeStorage, writeCustomInstructionsFilteredPageBlob } from './customInstructionsStorage';
 
 
 const logger = createLogger('useUIStore');
@@ -43,6 +44,16 @@ const initialSidebarState: SidebarState = {
   isMinimized: false,
   position: 'left',
   width: 320, // Default width from app.store, could be synced or independent
+};
+
+// Synchronous localStorage adapter (SidebarManager reads the blob directly),
+// but writes never persist the two custom-instruction fields. While an origin
+// still holds the pre-chrome legacy copy, those old values are kept in place
+// until chrome.storage.local is confirmed authoritative.
+const customInstructionsSafePageStorage = {
+  getItem: (name: string) => localStorage.getItem(name),
+  setItem: (name: string, value: string) => writeCustomInstructionsFilteredPageBlob(localStorage, name, value),
+  removeItem: (name: string) => localStorage.removeItem(name),
 };
 
 export const initialUserPreferences: UserPreferences = {
@@ -120,6 +131,20 @@ export const useUIStore = create<UIState>()(
           set({ preferences: newPrefs });
           logger.debug('[UIStore] Preferences updated:', newPrefs);
           eventBus.emit('ui:preferences-updated', { preferences: newPrefs });
+
+          // Mirror custom instructions into chrome.storage.local so they are shared
+          // across chat sites. localWriteRevision inside the helper ensures an
+          // in-flight startup hydration read cannot clobber this newer value.
+          const customInstructionsChanged =
+            newPrefs.customInstructions !== oldPrefs.customInstructions ||
+            newPrefs.customInstructionsEnabled !== oldPrefs.customInstructionsEnabled;
+          if (customInstructionsChanged) {
+            void saveCustomInstructionsToChromeStorage({
+              customInstructions: newPrefs.customInstructions,
+              customInstructionsEnabled: newPrefs.customInstructionsEnabled,
+            });
+          }
+
           // If theme is part of preferences and changes, also update the global theme
           if (prefs.theme && prefs.theme !== oldPrefs.theme) {
             get().setTheme(prefs.theme);
@@ -282,19 +307,30 @@ export const useUIStore = create<UIState>()(
       }),
       {
         name: 'mcp-super-assistant-ui-store',
-        storage: createJSONStorage(() => localStorage),
-        partialize: (state) => ({
-          // Persist sidebar state and user preferences
-          sidebar: { 
-            width: state.sidebar.width, 
-            position: state.sidebar.position,
-            isVisible: state.sidebar.isVisible,
-            isMinimized: state.sidebar.isMinimized
-          },
-          preferences: state.preferences,
-          theme: state.theme, // Persist theme
-          mcpEnabled: state.mcpEnabled, // Persist MCP toggle state across page refreshes
-        }),
+        storage: createJSONStorage(() => customInstructionsSafePageStorage),
+        partialize: (state) => {
+          // Custom instructions are persisted only in chrome.storage.local.
+          // Omitting them here is defense in depth; the storage adapter also
+          // strips them and preserves a pre-chrome legacy copy until cleanup.
+          const {
+            customInstructions: _customInstructions,
+            customInstructionsEnabled: _customInstructionsEnabled,
+            ...persistedPreferences
+          } = state.preferences;
+
+          return {
+            // Persist sidebar state and user preferences
+            sidebar: {
+              width: state.sidebar.width,
+              position: state.sidebar.position,
+              isVisible: state.sidebar.isVisible,
+              isMinimized: state.sidebar.isMinimized,
+            },
+            preferences: persistedPreferences,
+            theme: state.theme, // Persist theme
+            mcpEnabled: state.mcpEnabled, // Persist MCP toggle state across page refreshes
+          };
+        },
         // Deep-merge preferences so newly-added keys (e.g. promptMode, autoDiscovery)
         // fall back to their defaults for users whose persisted blob predates them.
         // Zustand's default merge is shallow and would replace the whole preferences
