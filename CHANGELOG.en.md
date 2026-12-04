@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.2.7 (2026-12-04)
+
+- **Custom Instructions now persist in extension local storage across sites and reloads.** `customInstructions` and its enabled flag are now serialized through the background service worker into `chrome.storage.local` (`mcp_custom_instructions`), automatically migrating legacy page `localStorage` entries once on startup, cleaning up old page copies, and syncing live across open tabs (such as Gemini and AI Studio).
+- **Added Custom Instructions Import / Export.** The sidebar **Instructions** card now includes **Import** and **Export** buttons to save a versioned JSON backup and import `.json`, `.txt`, or `.md` files even while Custom Instructions are disabled, with upfront file-size/format validation that preserves existing content on error.
+
 ### v0.2.6 (2026-12-03)
 
 - **Open-source compliance and upstream cleanup.** The package now bundles the GPL-3.0 license, the upstream MIT notice, and the copyright and full license texts of every bundled runtime dependency, with a new **About & Open-Source Notices** card on the Options page. Upstream cover images were removed, the uninstall page URL is actively cleared, and the Google Analytics host permission is requested only when GA keys are configured at build time.

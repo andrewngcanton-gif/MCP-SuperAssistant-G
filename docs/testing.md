@@ -66,6 +66,7 @@ pnpm test:dom
 | v0.2.5 · 流式工具卡恢复后的告警 | 同一调用恢复闭合时撤下告警、显示「运行」。全自动模式下执行一次，回传一条含一个结果块的消息。两张卡各自按闭合时机恢复，后出现的调用也能独立提示中断。 | [Gemini DOM] 中的 `Live single-call stream warns once while paused`、`Truly truncated single-call stream keeps its warning`、`Multi-call late segment clears only its own warning`、`Two paused calls recover independently`（两种出现顺序）、`XML function call clears the abrupt warning` |
 | v0.2.5 · Gemini 历史气泡展开重复 | 读屏标题和可见段落各含同一条消息时只展示一份。正文真的有两条时，即使 ID 与输出相同也保留两条，顺序和换行不变。 | [Gemini DOM] 中的 `Gemini screen-reader heading and visible query lines`、`Gemini keeps other result nodes`、`Gemini auto execution and submit then expanding` |
 | v0.2.6 · 开源合规、权限门控与清除卸载链接 | 产物包含 GPL/MIT/第三方声明（覆盖直接/传递 JS 依赖与 Tailwind 3.4.19 原文）且无 `Cover*`；GA 权限与统计卡片按密钥门控；Chrome 省略 `gecko`、Firefox 保留自有 ID；启动与更新主动清除旧卸载链接。 | [许可证单测]、[Manifest 单测]、[遥测单测] 中的 `clearUninstallUrl` |
+| v0.2.7 · 自定义指令持久化与导入导出 | 自定义指令改由后台串行写入 chrome.storage.local，旧 localStorage 一次性迁移并清理页面副本，跨标签实时同步；导入/导出支持 JSON/纯文本及大小/格式校验，禁用态也可一键导入。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测] |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
@@ -79,10 +80,22 @@ pnpm test:dom
 [许可证单测]: ../scripts/licenses/generate-third-party-notices.test.ts
 [Manifest 单测]: ../chrome-extension/manifest.test.ts
 [遥测单测]: ../chrome-extension/utils/telemetry-core.test.ts
+[自定义指令存储单测]: ../pages/content/src/stores/customInstructionsStorage.test.ts
+[自定义指令持久化单测]: ../pages/content/src/stores/customInstructionsStorePersistence.test.ts
+[自定义指令跨上下文单测]: ../pages/content/src/stores/customInstructionsCrossContext.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.2.7（2026-12-04）
+
+- 变更与验证记录：
+  - 构建：`pnpm build` 通过（`dist/manifest.json` 版本 `0.2.7` / `v0.2.7`，`dist/THIRD_PARTY_NOTICES.txt` 包含 `.../tree/v0.2.7`）；`pnpm type-check` 11/11 通过。
+  - 测试：`pnpm test:unit` 122/122 通过（包含 `customInstructionsStorage.test.ts`、`customInstructionsStorePersistence.test.ts`、`customInstructionsCrossContext.test.ts`、`i18n.test.ts`、`manifest.test.ts`、`generate-third-party-notices.test.ts`）；代码提交 `54f3d89` 上 `pnpm test:dom` 110/110 通过（本发布提交仅含版本号与文档更新，未改动运行时代码）。
+- 用户实机 Chrome 验证（Windows 11 Chrome）：
+  - 验证 Gemini 与 AI Studio 跨站点/跨标签实时同步、网页刷新与原地重载扩展后持久保留、JSON/纯文本导入导出（含未勾选启用状态导入与错误格式提示），以及 `Insert` 指令生成生效。
+- 尚未实测范围：macOS Chrome 本版人工手测（由 GitHub Actions `macos-latest` CI 覆盖构建、单测与 DOM 测试）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.6（2026-12-03）
 

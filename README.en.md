@@ -125,6 +125,7 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 - **Deep WebCodex integration, RTK output compression & one-click launcher.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle trims verbose CLI output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and cross-platform Windows/macOS one-click startup scripts with dedicated setup guides.
 - **Support for Google AI Studio Build / Apps.** Added `/app/apps` and `/apps/<id>` workspace support with multi-turn automatic tool loops and collapsible result bubbles in the left chat pane without touching the code editor.
+- **Cross-site Custom Instructions persistence & Import/Export.** Custom Instructions are serialized through the background service worker into extension local storage (`chrome.storage.local`), automatically migrating legacy per-site entries once on startup, syncing live across tabs (such as Gemini and AI Studio), and surviving site-data clears or in-place extension reloads; the sidebar **Instructions** card also adds JSON export and `.json`/`.txt`/`.md` import.
 - **Simplified Chinese & English UI.** Automatically follows your browser language by default and can be switched anytime in Sidebar **Settings** or Options with instant cross-tab sync (tool instructions sent to AI stay in English).
 - **Lightweight `Remind` action in the hover menu.** When long chats cause formatting drift, insert a compact reminder chip that merges with your draft instead of re-sending full instructions (and removed the rarely used Tabs button).
 - **Leaner Compact tool instructions & local self-correction.** Sends only core tools and required arguments upfront with on-demand discovery for the rest; normalizes prefixed meta-tools, intercepts hallucinated tool names locally with valid alternatives, and blocks meta-tool automation when all tools are disabled.
@@ -146,15 +147,14 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## Changelog
 
+### v0.2.7 (2026-12-04)
+
+- **Custom Instructions now persist in extension local storage across sites and reloads.** `customInstructions` and its enabled flag are now serialized through the background service worker into `chrome.storage.local` (`mcp_custom_instructions`), automatically migrating legacy page `localStorage` entries once on startup, cleaning up old page copies, and syncing live across open tabs (such as Gemini and AI Studio).
+- **Added Custom Instructions Import / Export.** The sidebar **Instructions** card now includes **Import** and **Export** buttons to save a versioned JSON backup and import `.json`, `.txt`, or `.md` files even while Custom Instructions are disabled, with upfront file-size/format validation that preserves existing content on error.
+
 ### v0.2.6 (2026-12-03)
 
 - **Open-source compliance and upstream cleanup.** The package now bundles the GPL-3.0 license, the upstream MIT notice, and the copyright and full license texts of every bundled runtime dependency, with a new **About & Open-Source Notices** card on the Options page. Upstream cover images were removed, the uninstall page URL is actively cleared, and the Google Analytics host permission is requested only when GA keys are configured at build time.
-
-### v0.2.5 (2026-12-02)
-
-- **Gemini repeated calls across turns and identical follow-ups no longer stall at "Run".** Reusing the same command and `call_id` across turns, sending repeated prompts (such as "Continue"), clicking **Redo**, or mounting a tool card before its user bubble all auto-execute and return the new round's result once while continuing to block historical replays and remounted old cards.
-- **AI Studio Playground tool cards no longer occasionally stall at "Run".** When a tool card renders before its user-turn text finishes mounting, the extension resumes and executes it once after turn confirmation, and avoids running twice if you clicked **Run** manually while waiting.
-- **Fixed duplicated Gemini expanded results and lingering abrupt-stream banners.** Expanding a Gemini history or newly sent **Tool result** card no longer shows the same output twice, and the orange `Stream ended abruptly` banner automatically clears once a paused long-command stream recovers and closes.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

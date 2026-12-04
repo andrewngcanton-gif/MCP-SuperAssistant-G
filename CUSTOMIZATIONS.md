@@ -53,6 +53,11 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.7（2026-12-04）
+
+- **自定义指令扩展级持久化与跨标签同步：** 新增共享契约 `packages/shared/lib/custom-instructions.ts` 与后台串行持有者 `chrome-extension/src/background/custom-instructions.ts`（在 `chrome-extension/src/background/index.ts` 注册 `custom-instructions:mutate` 消息路由），通过单一 `mutationQueue` 串行执行 `migrate` 与 `edit`，防止延迟到达的旧迁移覆盖其他标签页已确认的保存；内容侧 `pages/content/src/stores/customInstructionsStorage.ts` 改为先订阅 `chrome.storage.onChanged` 再发起启动迁移，并用 `localWriteRevision` 与 `remoteApplyRevision` 防止旧回包覆盖新写入；`useUIStore` 保留同步 `localStorage` 适配器以兼容 `SidebarManager.tsx`，但在写入页面 blob 时过滤自定义指令字段（未确认迁移前保留旧字段兜底，确认后只清理这两项）。
+- **导入 / 导出与测试覆盖：** `InstructionManager.tsx` 底部新增导入/导出操作栏与中英文文案，导入前通过 `preflightCustomInstructionsImportFile` 在读取文件前拦截超限文件（纯文本 512 KiB、JSON 转义感知上限），导出使用 `createCustomInstructionsExportFile` 校验往返上限并将 Blob URL 释放延时设为 1000 ms；新增 `customInstructionsStorage.test.ts`、`customInstructionsStorePersistence.test.ts` 与基于 `esbuild` 双独立内容上下文的 `customInstructionsCrossContext.test.ts`。
+
 ### v0.2.6（2026-12-03）
 
 - **开源合规打包与页内查看：** 新增 `packages/vite-config/lib/bundledModulesPlugin.ts`（在 `writeBundle` 阶段收集实际打入产物的直接/传递 JS 模块与 Tailwind Preflight CSS 资产并写入 `.turbo/bundled-modules/{background,content,options}.json`）与 `scripts/licenses/generate-third-party-notices.mjs`，在 `pnpm build`、`base-build` 及 `pnpm dev` 首轮种子构建（`CEB_DEV_SEED=true` / `IS_DEV_SEED`）的 `turbo build` 之后，将根目录 `LICENSE`、`LICENSE-UPSTREAM-MIT` 与生成的 `THIRD_PARTY_NOTICES.txt` 直接输出到 `dist/`（覆盖全部 22 个打包依赖，含 `tailwindcss@3.4.19` 完整 MIT 原文、`scripts/licenses/upstream-licenses/cfworker__json-schema@4.1.6.LICENSE` 原文及 `webextension-polyfill@0.12.0` 的 MPL-2.0 §3.2 源码链接）；选项页新增「关于与开源声明」卡片并支持页内展开 `<pre>` 阅读，避免无后缀许可证文件触发下载。
