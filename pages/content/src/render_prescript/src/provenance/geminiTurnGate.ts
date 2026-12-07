@@ -8,6 +8,9 @@ import {
   wasUserInitiatedRouteChange,
 } from "./spaNavigation";
 import { analyzeJSONSegment, extractJSONParameters, splitJSONFunctionSegments } from "../parser/jsonFunctionParser";
+import { noteGeminiNewUserTask } from "../recovery/geminiRecoveryBudget";
+
+export type GeminiSubmissionKind = "user" | "tool-result" | "recovery";
 
 const GEMINI_HOST = "gemini.google.com";
 
@@ -96,6 +99,48 @@ const autoClaims = new Map<string, GeminiAutoClaim>();
 let landingOrigin: LandingTurnOrigin | null = null;
 let migratedTurnOrigin: MigratedTurnOrigin | null = null;
 let unsubSpaRoute: (() => void) | null = null;
+/** Ignore the synthetic click echo of an extension-driven send so it cannot reset recovery budget. */
+let suppressUserTaskResetUntil = 0;
+
+/**
+ * Proof that this extension successfully submitted a tool result into the current conversation.
+ * The shorthand-format recovery uses it instead of inferring from page text. It is page-session
+ * scoped and only written on a real, completed send.
+ */
+interface GeminiToolResultSent {
+  href: string;
+  sessionId: number | null;
+  at: number;
+  invocationId?: string | null;
+  callId?: string | null;
+  token: number;
+  /** User bubbles present when the extension sent; a later user message must block auto recovery. */
+  userQueryCountAtSend: number;
+}
+let lastToolResultSent: GeminiToolResultSent | null = null;
+let toolResultSentSequence = 0;
+
+export const markGeminiToolResultSent = (detail: {
+  href?: string;
+  sessionId?: number | null;
+  invocationId?: string | null;
+  callId?: string | null;
+  userQueryCountAtSend?: number;
+}): void => {
+  if (!isGeminiHost()) return;
+  lastToolResultSent = {
+    href: detail.href || `${location.origin}${location.pathname}${location.search}`,
+    sessionId: detail.sessionId ?? (isBrowser() ? sessionGeneration : null),
+    at: Date.now(),
+    invocationId: detail.invocationId ?? null,
+    callId: detail.callId ?? null,
+    token: ++toolResultSentSequence,
+    userQueryCountAtSend:
+      detail.userQueryCountAtSend ?? (isBrowser() ? document.querySelectorAll('user-query').length : 0),
+  };
+};
+
+export const getGeminiToolResultSent = (): Readonly<GeminiToolResultSent> | null => lastToolResultSent;
 
 export const isGeminiNewChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(path);
 export const isGeminiConcreteChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/[^/?#]+/i.test(path);
@@ -609,7 +654,7 @@ const isElementVisible = (el: HTMLElement): boolean => {
   return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse";
 };
 
-const hasVisibleGeminiStopControl = (): boolean => {
+export const hasVisibleGeminiStopControl = (): boolean => {
   if (!isBrowser()) return false;
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button"))) {
     if (!isElementVisible(btn)) continue;
@@ -655,7 +700,10 @@ const resolveGeminiComposerElement = (hint?: Element | null): Element | null => 
   return isBrowser() ? document.querySelector(".ql-editor, [contenteditable=true], textarea") : null;
 };
 
-export const notifyGeminiSubmission = (composerHint?: Element | null): void => {
+export const notifyGeminiSubmission = (
+  composerHint?: Element | null,
+  submissionKind: GeminiSubmissionKind = "user",
+): void => {
   if (!isGeminiHost()) return;
   ensureGeminiRouteListener();
   ensureGeminiGateDomObserver();
@@ -664,6 +712,11 @@ export const notifyGeminiSubmission = (composerHint?: Element | null): void => {
     currentPath = location.pathname + location.search;
   }
   syncGeminiUrl();
+  if (submissionKind !== "user") {
+    suppressUserTaskResetUntil = Date.now() + 1500;
+  }
+  const isSyntheticUserEcho = submissionKind === "user" && Date.now() < suppressUserTaskResetUntil;
+  if (submissionKind === "user" && !isSyntheticUserEcho) noteGeminiNewUserTask(sessionGeneration);
   const shouldStartNewTurn =
     !armed ||
     !activeSubmissionTurnId ||
@@ -1006,6 +1059,18 @@ export const getGeminiTurnIdentity = (element: HTMLElement | null): GeminiTurnId
   return null;
 };
 
+/**
+ * A historical reply (present before this page session/submission or with a later user query)
+ * must never receive current-turn recovery affordances.
+ */
+export const isGeminiResponseHistorical = (element: HTMLElement | null): boolean => {
+  if (!isGeminiHost() || !element) return true;
+  const modelResponse = element.closest("model-response") || element;
+  if (hasSubsequentUserQuery(modelResponse)) return true;
+  if (historicalBlocks.has(element) || historicalBlocks.has(modelResponse)) return true;
+  return historicalResponses.has(modelResponse);
+};
+
 export const isGeminiTurnDeferred = (element: HTMLElement | null): boolean => {
   if (!isGeminiHost() || !armed || !element) return false;
   syncGeminiUrl();
@@ -1130,6 +1195,9 @@ export const resetGeminiTurnGateForTests = (): void => {
   blockTurnIds = new WeakMap<Element, string>();
   autoClaims.clear();
   resetSpaNavigationForTests();
+  lastToolResultSent = null;
+  toolResultSentSequence = 0;
+  suppressUserTaskResetUntil = 0;
   if (isGeminiHost()) {
     snapshotExistingDomAsHistorical();
     snapshotSubmissionBaselineResponses();

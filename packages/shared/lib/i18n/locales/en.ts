@@ -291,6 +291,11 @@ export const en = {
   'chips.removeTooltip': 'Remove {label}',
   'chips.closePreviewTooltip': 'Close preview',
 
+  'shorthand.detected': 'Tool call is not in MCP format.',
+  'shorthand.retry': 'Retry in MCP format',
+  'recovery.manualHint': 'Automatic recovery is unavailable.',
+  'recovery.manualFullInstructions': 'Re-insert MCP instructions',
+
   'options.subtitle': 'Settings · v{version}',
   'options.browserAccessTitle': 'Browser access',
   'options.browserAccessDesc': 'Lets SuperAssistant read your open tabs when you attach them or allow the AI to.',

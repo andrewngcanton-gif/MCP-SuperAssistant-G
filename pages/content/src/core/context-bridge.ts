@@ -10,6 +10,7 @@
  * and automatic message validation.
  */
 
+import { isRecoverableToolErrorMeta } from '@extension/shared';
 import { eventBus } from '../events/event-bus';
 import type { EventMap } from '../events/event-types';
 import type { 
@@ -424,7 +425,9 @@ class ContextBridge {
             // Handle successful response
             if (response) {
               if (response.error) {
-                reject(new Error(response.error));
+                const error = new Error(response.error);
+                if (response.errorMeta) (error as any).toolErrorMeta = response.errorMeta;
+                reject(error);
               } else {
                 resolve(response.payload !== undefined ? response.payload : response);
               }
@@ -451,7 +454,9 @@ class ContextBridge {
 
             if (response) {
               if (response.error) {
-                reject(new Error(response.error));
+                const error = new Error(response.error);
+                if (response.errorMeta) (error as any).toolErrorMeta = response.errorMeta;
+                reject(error);
               } else {
                 resolve(response.payload !== undefined ? response.payload : response);
               }
@@ -486,6 +491,8 @@ class ContextBridge {
    * Check if an error should not be retried
    */
   private isNonRetryableError(error: Error): boolean {
+    const meta = (error as Error & { toolErrorMeta?: any }).toolErrorMeta;
+    if (isRecoverableToolErrorMeta(meta)) return true;
     const message = error.message.toLowerCase();
     return (
       message.includes('extension context invalidated') ||

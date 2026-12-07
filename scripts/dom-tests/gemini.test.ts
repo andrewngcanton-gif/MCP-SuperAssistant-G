@@ -20,12 +20,18 @@ import { checkForUnprocessedFunctionCalls, startDirectMonitoring, stopDirectMoni
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
+import { useConnectionStore } from '@src/stores/connection.store';
 import { generateInstructionReminder } from '@src/components/sidebar/Instructions/instructionGeneratorCompact';
 import { renderFunctionCall, renderedFunctionBlocks, processedElements, performanceCleanup } from '@src/render_prescript/src/renderer/functionBlock';
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
 import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDetector';
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
 import { initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
+import { resetGeminiShorthandRecoveryForTests } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
+import { resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
+import { GEMINI_RECOVERY_INSTRUCTIONS_KEY, GEMINI_RECOVERY_NOTE_TEXT, resolveGeminiRecoveryInstructions } from '@src/services/gemini-shorthand-recovery.service';
+import { buildUnknownToolError } from '@src/core/metaTools';
+import { buildLocalUnknownToolErrorMeta, classifyThrownToolError } from '@extension/shared';
 import { getPreviousExecution, generateContentSignature } from '@src/render_prescript/src/mcpexecute/storage';
 
 declare global {
@@ -180,6 +186,114 @@ function setupGeminiAdapter(): GeminiAdapter {
   return adapter;
 }
 
+const installRecoveryTools = (): void => {
+  useToolStore.setState(state => ({
+    ...state,
+    availableTools: [
+      {
+        name: 'webcodex.run_shell',
+        description: 'Run shell',
+        schema: JSON.stringify({
+          type: 'object',
+          properties: { project: { type: 'string' }, command: { type: 'string' } },
+          required: ['project', 'command'],
+        }),
+        input_schema: {
+          type: 'object',
+          properties: { project: { type: 'string' }, command: { type: 'string' } },
+          required: ['project', 'command'],
+        },
+      },
+      {
+        name: 'webcodex.read_files',
+        description: 'Read files',
+        schema: JSON.stringify({
+          type: 'object',
+          properties: { project: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } },
+          required: ['project', 'paths'],
+        }),
+        input_schema: {
+          type: 'object',
+          properties: { project: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } },
+          required: ['project', 'paths'],
+        },
+      },
+    ] as any,
+    enabledTools: new Set(['webcodex.run_shell', 'webcodex.read_files']),
+  }));
+};
+
+const makeLocalUnknownToolError = (toolName: string): Error => {
+  const { availableTools, enabledTools, isLoadingEnablement } = useToolStore.getState();
+  const message = buildUnknownToolError(toolName, availableTools, enabledTools, isLoadingEnablement);
+  if (!message) throw new Error(`test setup: ${toolName} was not rejected by the local preflight`);
+  const error = new Error(message);
+  (error as Error & { toolErrorMeta?: unknown }).toolErrorMeta = buildLocalUnknownToolErrorMeta(toolName);
+  return error;
+};
+
+const makeInvalidParamsToolError = (): Error => {
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    error: {
+      code: -32602,
+      message: 'Input validation error: expected project, received project_id',
+      data: { expected: { project: 'string' } },
+    },
+  });
+  const raw = new Error(`Streamable HTTP error: Error POSTing to endpoint: ${body}`) as Error & { code?: number };
+  raw.code = 400;
+  const meta = classifyThrownToolError(raw);
+  if (meta?.kind !== 'invalid_params') throw new Error('test setup: SDK-shaped 400 was not classified');
+  const schema = JSON.stringify({
+    type: 'object',
+    properties: { project: { type: 'string' }, command: { type: 'string' } },
+    required: ['project', 'command'],
+  });
+  const error = new Error(
+    `${raw.message}\n\nExpected input_schema for webcodex.run_shell:\n${schema}`,
+  );
+  (error as Error & { toolErrorMeta?: unknown }).toolErrorMeta = meta;
+  return error;
+};
+
+const appendSentUserBubble = (payload: string): void => {
+  const uq = document.createElement('user-query');
+  const qc = document.createElement('div');
+  qc.className = 'query-content';
+  qc.textContent = payload;
+  uq.appendChild(qc);
+  document.body.appendChild(uq);
+  renderFunctionResult(qc, { current: false });
+};
+
+/** Recovery buttons require a real user gesture; the harness exposes __simTrusted for this. */
+const clickTrusted = (element: HTMLElement): void => {
+  const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+  (event as any).__simTrusted = true;
+  element.dispatchEvent(event);
+};
+
+const appendJsonlCard = (
+  blockId: string,
+  toolName: string,
+  callId: number,
+  params: Record<string, string | string[]>,
+): { response: HTMLElement; pre: HTMLPreElement } => {
+  const response = document.createElement('model-response');
+  const pre = document.createElement('pre');
+  pre.setAttribute('data-block-id', blockId);
+  pre.textContent = [
+    JSON.stringify({ type: 'function_call_start', name: toolName, call_id: callId }),
+    ...Object.entries(params).map(([key, value]) => JSON.stringify({ type: 'parameter', key, value })),
+    JSON.stringify({ type: 'function_call_end', call_id: callId }),
+  ].join('\n');
+  response.appendChild(pre);
+  document.body.appendChild(response);
+  return { response, pre };
+};
+
 async function runTest(name: string, fn: () => Promise<void>) {
   try {
     localStorage.clear();
@@ -197,6 +311,8 @@ async function runTest(name: string, fn: () => Promise<void>) {
     streamingObservers.clear();
     streamingLastUpdated.clear();
     resetGeminiTurnGateForTests();
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
     await fn();
     results.push({ name, pass: true });
   } catch (err: any) {
@@ -212,6 +328,8 @@ async function runTest(name: string, fn: () => Promise<void>) {
     stopDirectMonitoring();
     stopStalledStreamDetection();
     resetGeminiTurnGateForTests();
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
   }
 }
 
@@ -4945,6 +5063,1194 @@ async function main() {
     assert(content.split('second line').length - 1 === 1, `multi-line output must be preserved once, got ${JSON.stringify(content)}`);
     assert(qc.querySelectorAll('.call-id').length === 1, `expanded card must show one call label, got ${qc.querySelectorAll('.call-id').length}`);
     assert(qc.querySelector('.query-text') === null, 'hidden mirror branch must not survive the fold');
+  });
+
+  // Test: bare {"tool","args"} reply after a real tool result gets exactly one format retry;
+  // the raw JSON never executes, repeated scans do not duplicate, and a correct resend runs once.
+  await runTest('Gemini shorthand reply gets one format retry, never executes raw JSON, and a correct resend runs once', async () => {
+    window.__setMockPath('/app/fg-shorthand-auto');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        promptMode: 'compact',
+        customInstructions: 'RECOVERY_CUSTOM_TOKEN',
+        customInstructionsEnabled: true,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(
+      !!expectedInstructions && expectedInstructions.includes('RECOVERY_CUSTOM_TOKEN'),
+      'recovery must use the same non-empty Insert instructions including custom configuration',
+    );
+    assert(expectedInstructions!.includes('webcodex.read_files'), 'full Insert instructions must list the real file tool');
+    assert(!expectedInstructions!.includes('webcodex.read_file,'), 'recovery must not invent a read_file alias');
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? ''));
+        return `REAL_${calls.length}:${String(args?.command ?? '')}`;
+      },
+    };
+
+    const appendSentResult = (payload: string) => {
+      const uq = document.createElement('user-query');
+      const qc = document.createElement('div');
+      qc.className = 'query-content';
+      qc.textContent = payload;
+      uq.appendChild(qc);
+      document.body.appendChild(uq);
+      renderFunctionResult(qc, { current: false });
+    };
+
+    page.editor.textContent = 'Run the first tool';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const first = document.createElement('model-response');
+    const firstPre = document.createElement('pre');
+    firstPre.setAttribute('data-block-id', 'shorthand-first-card');
+    firstPre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'first-real' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    first.appendChild(firstPre);
+    document.body.appendChild(first);
+    assert(renderFunctionCall(firstPre, { current: false }) === true, 'first card must render');
+
+    await waitFor(() => page.sentMessages.length >= 1, 7000, 'first tool result was not auto-submitted');
+    assert(calls.length === 1 && calls[0] === 'first-real', `first tool must run once, got ${JSON.stringify(calls)}`);
+    assert(page.sentMessages[0].includes('REAL_1:first-real'), 'first result body must be returned to the model');
+    appendSentResult(page.sentMessages[0]);
+
+    const bad = document.createElement('model-response');
+    const badOne = document.createElement('pre');
+    badOne.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'must-not-run-1' },
+    });
+    const badTwo = document.createElement('pre');
+    badTwo.textContent = JSON.stringify({
+      tool: 'webcodex.read_file',
+      args: { project: '~p1', paths: ['missing.txt'] },
+    });
+    // Partial JSON first: no hint may appear until the block is complete.
+    badOne.textContent = '{"tool":"webcodex.run_shell","args":{';
+    bad.append(badOne);
+    document.body.appendChild(bad);
+    checkForUnprocessedFunctionCalls();
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'incomplete JSON must not show a hint');
+
+    badOne.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'must-not-run-1' },
+    });
+    bad.appendChild(badTwo);
+    checkForUnprocessedFunctionCalls();
+    await waitFor(
+      () => document.querySelector('[data-mcp-shorthand-hint]') !== null,
+      2000,
+      'shorthand reply did not show the retry hint',
+    );
+    assert(
+      document.querySelectorAll('[data-mcp-shorthand-hint]').length === 1,
+      'two shorthand blocks must produce exactly one hint',
+    );
+
+    await waitFor(() => page.sentMessages.length >= 2, 6000, 'format reminder was not auto-submitted');
+    await sleep(300);
+    assert(calls.length === 1, `raw shorthand JSON must never execute, got ${JSON.stringify(calls)}`);
+    assert(!page.sentMessages[1].includes('[MCP SuperAssistant format correction]'), 'second send must not be the old short reminder');
+    assert(page.sentMessages[1].includes(expectedInstructions!), 'second send must contain the full Insert instructions');
+    assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'second send must include the short recovery note');
+    assert(
+      page.sentMessages[1].indexOf(expectedInstructions!) < page.sentMessages[1].indexOf(GEMINI_RECOVERY_NOTE_TEXT),
+      'full instructions must precede the recovery note',
+    );
+
+    // Repeated scans / a remount of the same reply must not send another reminder.
+    checkForUnprocessedFunctionCalls();
+    checkForUnprocessedFunctionCalls();
+    checkForUnprocessedFunctionCalls();
+    await sleep(400);
+    assert(page.sentMessages.length === 2, `repeated scans must not resend, got ${page.sentMessages.length}`);
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'successful recovery must retire the hint');
+    appendSentResult(page.sentMessages[1]);
+
+    // A second bad-format reply must not trigger another automatic repair without a new real result.
+    const repeatedBad = document.createElement('model-response');
+    const repeatedPre = document.createElement('pre');
+    repeatedPre.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'still-bare' },
+    });
+    repeatedBad.appendChild(repeatedPre);
+    document.body.appendChild(repeatedBad);
+    checkForUnprocessedFunctionCalls();
+    await waitFor(
+      () => repeatedBad.querySelector('[data-mcp-shorthand-hint]') !== null,
+      2000,
+      'repeated bad reply must keep a manual hint',
+    );
+    await sleep(1600);
+    assert(
+      page.sentMessages.length === 2,
+      `a repeated bad format must not auto-retry, got ${page.sentMessages.length}`,
+    );
+    assert(calls.length === 1, 'repeated bare JSON must never execute');
+
+    const good = document.createElement('model-response');
+    const goodPre = document.createElement('pre');
+    goodPre.setAttribute('data-block-id', 'shorthand-good-card');
+    goodPre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'retry-real' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    good.appendChild(goodPre);
+    document.body.appendChild(good);
+    assert(renderFunctionCall(goodPre, { current: false }) === true, 'corrected card must render');
+
+    await waitFor(() => page.sentMessages.length >= 3, 7000, 'corrected call result was not auto-submitted');
+    assert(
+      calls.length === 2 && calls[1] === 'retry-real',
+      `corrected call must run exactly once, got ${JSON.stringify(calls)}`,
+    );
+    assert(page.sentMessages[2].includes('REAL_2:retry-real'), 'corrected result must be returned once');
+  });
+
+  // Test: automation off keeps a manual, clickable hint; a non-empty draft is never overwritten;
+  // a second bad-format reply must not auto-retry without a new real tool result.
+  await runTest('Gemini shorthand manual recovery protects drafts and stops automatic retries after one attempt', async () => {
+    window.__setMockPath('/app/fg-shorthand-manual');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: false,
+        autoInsert: false,
+        autoSubmit: false,
+        autoExecuteDelay: 0,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'manual recovery requires a non-empty full Insert instruction text');
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? ''));
+        return 'REAL_MANUAL';
+      },
+    };
+
+    const appendShorthand = (command: string) => {
+      const response = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = JSON.stringify({ tool: 'webcodex.run_shell', args: { project: '~p1', command } });
+      response.appendChild(pre);
+      document.body.appendChild(response);
+      return { response, pre };
+    };
+
+    appendShorthand('manual-no-auto');
+    checkForUnprocessedFunctionCalls();
+    const hint = document.querySelector<HTMLElement>('[data-mcp-shorthand-hint]');
+    assert(hint !== null, 'manual recovery hint must be visible when automation is off');
+    await sleep(1200);
+    assert(page.sentMessages.length === 0 && calls.length === 0, 'automation off must not auto-send or execute');
+
+    // A pending user draft must never be overwritten or sent by the recovery button.
+    page.editor.textContent = 'user draft stays';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    clickTrusted(hint!.querySelector<HTMLButtonElement>('[data-mcp-shorthand-retry]')!);
+    await sleep(400);
+    assert(page.sentMessages.length === 0, 'manual recovery must not send while a user draft exists');
+    assert((page.editor.textContent || '').includes('user draft stays'), 'manual recovery must preserve the user draft');
+
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    clickTrusted(hint!.querySelector<HTMLButtonElement>('[data-mcp-shorthand-retry]')!);
+    await waitFor(() => page.sentMessages.length >= 1, 4000, 'manual recovery click did not send the full instructions');
+    assert(page.sentMessages[0].includes(expectedInstructions!), 'manual click must send the full Insert instructions');
+    assert(page.sentMessages[0].includes(GEMINI_RECOVERY_NOTE_TEXT), 'manual click must include the short recovery note');
+
+    // The model repeats the bad format. The single repair token is already spent, so no auto send.
+    const second = appendShorthand('second-still-bare');
+    checkForUnprocessedFunctionCalls();
+    await sleep(1600);
+    assert(page.sentMessages.length === 1, `a repeated bad format must not auto-retry, got ${page.sentMessages.length}`);
+    assert(calls.length === 0, 'bare JSON must never execute');
+    assert(second.response.querySelector('[data-mcp-shorthand-hint]') !== null, 'manual hint must remain for the repeated bad reply');
+  });
+
+  // Test: history, user bubbles, unknown tools, explanatory examples and navigation must not send.
+  await runTest('Gemini shorthand recovery ignores history, user text, unknown tools, explanatory replies and navigation', async () => {
+    window.__setMockPath('/app/fg-shorthand-false-positive');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    // Historical reply mounted before the gate starts is never eligible.
+    const historical = document.createElement('model-response');
+    const historicalPre = document.createElement('pre');
+    historicalPre.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'historical' },
+    });
+    historical.appendChild(historicalPre);
+    document.body.appendChild(historical);
+    resetGeminiTurnGateForTests();
+    resetGeminiShorthandRecoveryForTests();
+    initializeGeminiTurnGate();
+    checkForUnprocessedFunctionCalls();
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'historical reply must not show a hint');
+
+    // User-quoted bare JSON never matches (no assistant response).
+    const userTurn = document.createElement('user-query');
+    const userPre = document.createElement('pre');
+    userPre.textContent = JSON.stringify({ tool: 'webcodex.run_shell', args: { project: '~p1', command: 'user' } });
+    userTurn.appendChild(userPre);
+    document.body.appendChild(userTurn);
+    checkForUnprocessedFunctionCalls();
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'user bubble must not show a hint');
+
+    // Unknown tool names are treated as unrelated examples.
+    const unknown = document.createElement('model-response');
+    const unknownPre = document.createElement('pre');
+    unknownPre.textContent = JSON.stringify({ tool: 'not_a_real_tool', args: { x: 1 } });
+    unknown.appendChild(unknownPre);
+    document.body.appendChild(unknown);
+    checkForUnprocessedFunctionCalls();
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'unknown tool must not show a hint');
+
+    // Explanation + shorthand: a manual hint is fine, but the full-automatic path must not fire.
+    const explained = document.createElement('model-response');
+    const explanation = document.createElement('p');
+    explanation.textContent = 'Here is an example of the call:';
+    const explainedPre = document.createElement('pre');
+    explainedPre.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'explained' },
+    });
+    explained.append(explanation, explainedPre);
+    document.body.appendChild(explained);
+    checkForUnprocessedFunctionCalls();
+    assert(document.querySelector('[data-mcp-shorthand-hint]') !== null, 'standalone block with prose may show a manual hint');
+    await sleep(1600);
+    assert(page.sentMessages.length === 0, 'a reply with explanatory text must not auto-send');
+
+    // Navigating away between detection and click must not send into another conversation.
+    const hint = document.querySelector<HTMLElement>('[data-mcp-shorthand-hint]')!;
+    window.__setMockPath('/app/fg-shorthand-elsewhere');
+    clickTrusted(hint.querySelector<HTMLButtonElement>('[data-mcp-shorthand-retry]')!);
+    await sleep(500);
+    assert(page.sentMessages.length === 0, 'navigation must cancel manual shorthand recovery');
+  });
+
+  // Test: the hint must not appear while Gemini is still generating; once Stop clears, the
+  // bounded idle rescan surfaces it without a new DOM mutation.
+  await runTest('Gemini shorthand hint waits for the assistant to stop generating', async () => {
+    window.__setMockPath('/app/fg-shorthand-stop');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const response = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'after-stop' },
+    });
+    response.appendChild(pre);
+    document.body.appendChild(response);
+
+    page.setStop(true);
+    checkForUnprocessedFunctionCalls();
+    await sleep(700);
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'hint must wait while Stop is visible');
+
+    page.setStop(false);
+    await waitFor(
+      () => document.querySelector('[data-mcp-shorthand-hint]') !== null,
+      3000,
+      'hint did not appear after the assistant stopped generating',
+    );
+    assert(page.sentMessages.length === 0, 'no automatic send is allowed without a trusted prior result');
+  });
+
+  // Test: two canonical-but-missing tool names are rejected locally, so nothing reaches transport;
+  // one message carries both native errors and exactly one full Insert instructions payload.
+  await runTest('Gemini unknown-tool batch merges one full instruction message with zero transport', async () => {
+    window.__setMockPath('/app/fg-recovery-unknown-batch');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        promptMode: 'compact',
+        customInstructions: 'RECOVERY_CUSTOM_TOKEN',
+        customInstructionsEnabled: true,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    const transportCalls: string[] = [];
+    const known = new Set(['webcodex.run_shell', 'webcodex.read_files']);
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string, args: any) => {
+        if (!known.has(name)) throw makeLocalUnknownToolError(name);
+        transportCalls.push(`${name}:${String(args?.command ?? '')}`);
+        return `OK:${name}`;
+      },
+    };
+
+    page.editor.textContent = 'Recover a failed project task';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const response = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-block-id', 'recovery-unknown-batch');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.read_file', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'paths', value: ['missing.txt'] }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.read_dir', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    response.appendChild(pre);
+    document.body.appendChild(response);
+    assert(renderFunctionCall(pre, { current: false }) === true, 'unknown-tool cards must render');
+
+    await waitFor(() => page.sentMessages.length >= 1, 9000, 'merged unknown-tool recovery was not sent');
+    await sleep(400);
+    assert(transportCalls.length === 0, `unknown tools must not reach transport, got ${JSON.stringify(transportCalls)}`);
+    assert(page.sentMessages.length === 1, `unknown errors must merge into one message, got ${page.sentMessages.length}`);
+    const sent = page.sentMessages[0];
+    assert(sent.includes(expectedInstructions!), 'merged message must carry the full Insert instructions');
+    assert(sent.includes(GEMINI_RECOVERY_NOTE_TEXT), 'merged message must carry the short recovery note');
+    assert((sent.match(/<function_result call_id=/g) || []).length === 2, 'both native error results must be preserved');
+    assert((sent.split(expectedInstructions!).length - 1) === 1, 'instructions must appear exactly once');
+    assert(sent.indexOf(expectedInstructions!) < sent.indexOf('<function_result call_id='), 'instructions must precede the results');
+    assert(document.querySelector('[data-mcp-recovery-manual]') === null, 'automatic recovery must not show a manual fallback');
+  });
+
+  // Test: a real Streamable-HTTP 400/-32602 boundary result is delivered with its native message and
+  // schema plus one full instructions payload; the corrected next turn runs and returns exactly once.
+  await runTest('Gemini invalid-params result merges full instructions with native schema, then the corrected call runs once', async () => {
+    window.__setMockPath('/app/fg-recovery-invalid-params');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        promptMode: 'compact',
+        customInstructions: 'RECOVERY_CUSTOM_TOKEN',
+        customInstructionsEnabled: true,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? ''));
+        if (args?.project_id !== undefined) throw makeInvalidParamsToolError();
+        return 'REAL_GOOD';
+      },
+    };
+
+    page.editor.textContent = 'Recover invalid arguments';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const first = appendJsonlCard('recovery-invalid-first', 'webcodex.run_shell', 1, {
+      project_id: '~p1',
+      command: 'bad-param',
+    });
+    assert(renderFunctionCall(first.pre, { current: false }) === true, 'invalid-params card must render');
+
+    await waitFor(() => page.sentMessages.length >= 1, 9000, 'invalid-params recovery was not sent');
+    const sent = page.sentMessages[0];
+    assert(sent.includes(expectedInstructions!), 'invalid-params message must include full instructions');
+    assert(sent.includes(GEMINI_RECOVERY_NOTE_TEXT), 'invalid-params message must include the recovery note');
+    assert(sent.includes('-32602'), 'native JSON-RPC error code must be preserved');
+    assert(sent.includes('Expected input_schema'), 'native schema hint must be preserved');
+    assert((sent.match(/<function_result call_id=/g) || []).length === 1, 'only the original failed result belongs in the message');
+    assert((sent.split(expectedInstructions!).length - 1) === 1, 'instructions must appear exactly once');
+    assert(document.querySelector('[data-mcp-recovery-manual]') === null, 'successful auto recovery needs no manual fallback');
+
+    appendSentUserBubble(sent);
+    const second = appendJsonlCard('recovery-invalid-second', 'webcodex.run_shell', 2, {
+      project: '~p1',
+      command: 'good',
+    });
+    assert(renderFunctionCall(second.pre, { current: false }) === true, 'corrected card must render');
+
+    await waitFor(() => page.sentMessages.length >= 2, 9000, 'corrected call result was not sent');
+    assert(calls.filter(call => call === 'bad-param').length === 1, 'the failed call must not be replayed automatically');
+    assert(calls.filter(call => call === 'good').length === 1, 'the corrected call must execute exactly once');
+    assert(page.sentMessages[1].includes('REAL_GOOD'), 'corrected result must be returned');
+    assert(!page.sentMessages[1].includes(expectedInstructions!), 'the corrected message must not repeat full instructions');
+  });
+
+  // Test: real background-shaped response travels through the Chrome carrier, production
+  // ContextBridge, production mcpClient.callTool and the private authority into one full recovery.
+  await runTest('Gemini background-to-mcpClient metadata reaches authoritative full-instruction recovery', async () => {
+    window.__setMockPath('/app/fg-real-bridge-recovery');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    useConnectionStore.getState().setStatus('connected');
+    const { mcpClient: realMcpClient } = await import('@src/core/mcp-client');
+    (window as any).mcpClient = realMcpClient;
+
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32602, message: 'invalid arguments; expected project, received project_id' },
+    });
+    const raw = new Error(`Streamable HTTP error: Error POSTing to endpoint: ${body}`) as Error & { code?: number };
+    raw.code = 400;
+    const meta = classifyThrownToolError(raw);
+    assert(meta?.kind === 'invalid_params', 'the production classifier must classify the SDK-shaped 400');
+
+    const runtime = (window as any).chrome.runtime;
+    const originalSendMessage = runtime.sendMessage;
+    let toolCallMessages = 0;
+    runtime.sendMessage = (message: any, callback: (response: any) => void) => {
+      if (message?.type !== 'mcp:call-tool') {
+        callback({ success: true, payload: {} });
+        return;
+      }
+      toolCallMessages++;
+      callback({
+        type: 'mcp:call-tool:response',
+        error: raw.message,
+        errorMeta: meta,
+        success: false,
+        origin: 'background',
+        timestamp: Date.now(),
+      });
+    };
+
+    try {
+      page.editor.textContent = 'Real bridge recovery';
+      page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      page.editor.textContent = '';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const card = appendJsonlCard('real-bridge-recovery', 'webcodex.run_shell', 1, {
+        project_id: '~p1',
+        command: 'bad-param',
+      });
+      assert(renderFunctionCall(card.pre, { current: false }) === true, 'card must render');
+
+      await waitFor(() => page.sentMessages.length >= 1, 9000, 'real bridge recovery was not sent');
+      assert(toolCallMessages === 1, `invalid_params must not be retried, got ${toolCallMessages} calls`);
+      const sent = page.sentMessages[0];
+      assert(sent.includes(expectedInstructions!), 'full instructions must come from the Insert source');
+      assert(sent.includes(GEMINI_RECOVERY_NOTE_TEXT), 'recovery note must be present');
+      assert(sent.includes('-32602'), 'native JSON-RPC code must survive the real bridge');
+      assert(sent.includes('Expected input_schema'), 'schema hint must survive the bridge');
+      assert((sent.match(/<function_result call_id=/g) || []).length === 1, 'only one native result belongs in the message');
+    } finally {
+      runtime.sendMessage = originalSendMessage;
+      realMcpClient.cleanup();
+    }
+  });
+
+  // Test: one automatic full-instructions insertion per failure chain; later errors only get the
+  // result plus a manual entry, and that entry respects a user draft.
+  await runTest('Gemini repeated recovery-chain failures keep one automatic insertion and then offer a draft-safe manual retry', async () => {
+    window.__setMockPath('/app/fg-recovery-budget');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string, args: any) => {
+        calls.push(String(args?.command ?? args?.project_id ?? name));
+        if (name === 'webcodex.read_file') throw makeLocalUnknownToolError(name);
+        throw makeInvalidParamsToolError();
+      },
+    };
+
+    page.editor.textContent = 'First failing task';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const first = appendJsonlCard('recovery-chain-first', 'webcodex.run_shell', 1, {
+      project: '~p1',
+      command: 'first-fail',
+    });
+    assert(renderFunctionCall(first.pre, { current: false }) === true, 'first failing card must render');
+    await waitFor(() => page.sentMessages.length >= 1, 9000, 'first recovery message was not sent');
+    assert(page.sentMessages[0].includes(expectedInstructions!), 'first failure must carry full instructions');
+
+    appendSentUserBubble(page.sentMessages[0]);
+    const second = appendJsonlCard('recovery-chain-second', 'webcodex.run_shell', 2, {
+      project: '~p1',
+      command: 'second-fail',
+    });
+    assert(renderFunctionCall(second.pre, { current: false }) === true, 'second failing card must render');
+    await waitFor(() => page.sentMessages.length >= 2, 9000, 'second failure result was not sent');
+    assert(!page.sentMessages[1].includes(expectedInstructions!), 'a continuous failure must not reinsert full instructions');
+
+    appendSentUserBubble(page.sentMessages[1]);
+    const third = appendJsonlCard('recovery-chain-third', 'webcodex.read_file', 3, {
+      project: '~p1',
+      paths: ['still-missing.txt'],
+    });
+    assert(renderFunctionCall(third.pre, { current: false }) === true, 'third failing card must render');
+    await waitFor(() => page.sentMessages.length >= 3, 9000, 'third failure result was not sent');
+    assert(!page.sentMessages[2].includes(expectedInstructions!), 'a third failure must still not reinsert instructions');
+    assert(
+      page.sentMessages.filter(message => message.includes(expectedInstructions!)).length === 1,
+      'the whole failure chain must carry exactly one full instruction copy',
+    );
+    await waitFor(
+      () => document.querySelector('[data-mcp-recovery-manual]') !== null,
+      2000,
+      'the exhausted chain must offer a manual full-instructions entry',
+    );
+
+    // Draft protection for the manual entry.
+    page.editor.textContent = 'keep this draft';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    clickTrusted(document.querySelector<HTMLButtonElement>('[data-mcp-recovery-manual] button')!);
+    await sleep(500);
+    assert(page.sentMessages.length === 3, 'manual recovery must not send while a draft exists');
+    assert((page.editor.textContent || '').includes('keep this draft'), 'manual recovery must preserve the draft');
+
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    clickTrusted(document.querySelector<HTMLButtonElement>('[data-mcp-recovery-manual] button')!);
+    await waitFor(() => page.sentMessages.length >= 4, 5000, 'manual full-instructions retry was not sent');
+    assert(page.sentMessages[3].includes(expectedInstructions!), 'manual retry must send the full Insert instructions');
+    assert(page.sentMessages[3].includes(GEMINI_RECOVERY_NOTE_TEXT), 'manual retry must send the recovery note');
+    assert((page.sentMessages[3].match(/<function_result call_id=/g) || []).length === 0, 'manual retry must not replay old results');
+
+    // A genuine new user task starts a fresh recovery chain.
+    await sleep(1700);
+    page.editor.textContent = 'A new user task';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    appendSentUserBubble('A new user task');
+    const fourth = appendJsonlCard('recovery-chain-fourth', 'webcodex.run_shell', 4, {
+      project_id: '~p1',
+      command: 'new-task-fail',
+    });
+    assert(renderFunctionCall(fourth.pre, { current: false }) === true, 'new-task failing card must render');
+    await waitFor(() => page.sentMessages.length >= 5, 9000, 'new user task did not get a fresh auto recovery');
+    assert(page.sentMessages[4].includes(expectedInstructions!), 'a new user task must reset the recovery budget');
+  });
+
+  // Test: unrelated HTTP 400 / successful output that mentions errors must keep the plain result
+  // path and must never trigger full instructions.
+  await runTest('Gemini unrelated 400 and success text mentioning errors do not trigger full instructions', async () => {
+    window.__setMockPath('/app/fg-recovery-unrelated');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        if (args?.command === 'plain-400') throw new Error('HTTP 400 Bad Request');
+        if (args?.command === 'business-error') {
+          return { content: [{ type: 'text', text: 'business failure 400 Unknown tool' }], isError: true };
+        }
+        return 'Unknown tool 400 invalid arguments';
+      },
+    };
+
+    page.editor.textContent = 'Unrelated failure shapes';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const first = appendJsonlCard('recovery-unrelated-first', 'webcodex.run_shell', 1, {
+      project: '~p1',
+      command: 'plain-400',
+    });
+    assert(renderFunctionCall(first.pre, { current: false }) === true, 'plain 400 card must render');
+    await waitFor(() => page.sentMessages.length >= 1, 9000, 'plain 400 result was not sent');
+    assert(page.sentMessages[0].includes('HTTP 400'), 'native plain 400 text must be returned');
+    assert(!page.sentMessages[0].includes(expectedInstructions!), 'plain 400 must not trigger full instructions');
+    assert(document.querySelector('[data-mcp-recovery-manual]') === null, 'plain 400 must not offer recovery');
+
+    appendSentUserBubble(page.sentMessages[0]);
+    const second = appendJsonlCard('recovery-unrelated-second', 'webcodex.run_shell', 2, {
+      project: '~p1',
+      command: 'business-error',
+    });
+    assert(renderFunctionCall(second.pre, { current: false }) === true, 'business-error card must render');
+    await waitFor(() => page.sentMessages.length >= 2, 9000, 'business error result was not sent');
+    assert(page.sentMessages[1].includes('business failure 400 Unknown tool'), 'business failure text must be preserved');
+    assert(!page.sentMessages[1].includes(expectedInstructions!), 'isError results must not trigger full instructions');
+
+    appendSentUserBubble(page.sentMessages[1]);
+    const third = appendJsonlCard('recovery-unrelated-third', 'webcodex.run_shell', 3, {
+      project: '~p1',
+      command: 'success-text',
+    });
+    assert(renderFunctionCall(third.pre, { current: false }) === true, 'success-text card must render');
+    await waitFor(() => page.sentMessages.length >= 3, 9000, 'success-text result was not sent');
+    assert(page.sentMessages[2].includes('Unknown tool 400 invalid arguments'), 'success text must be preserved');
+    assert(!page.sentMessages[2].includes(expectedInstructions!), 'success text must not trigger full instructions');
+  });
+
+  // Test: a mixed success + invalid-arguments batch preserves the successful result, corrects only
+  // the failed call, and does not replay the success.
+  await runTest('Gemini mixed success and invalid-params results correct only the failed call', async () => {
+    window.__setMockPath('/app/fg-recovery-mixed');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? args?.project_id ?? ''));
+        if (args?.project_id !== undefined) throw makeInvalidParamsToolError();
+        return 'MIXED_OK';
+      },
+    };
+
+    page.editor.textContent = 'Mixed batch';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const response = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-block-id', 'recovery-mixed-batch');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'ok' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project_id', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'bad' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    response.appendChild(pre);
+    document.body.appendChild(response);
+    assert(renderFunctionCall(pre, { current: false }) === true, 'mixed batch cards must render');
+
+    await waitFor(() => page.sentMessages.length >= 1, 9000, 'mixed batch recovery was not sent');
+    await sleep(300);
+    const sent = page.sentMessages[0];
+    assert(sent.includes(expectedInstructions!), 'mixed batch message must include full instructions');
+    assert(sent.includes('MIXED_OK'), 'successful result must be preserved');
+    assert(sent.includes('Expected input_schema'), 'failed result must keep its native schema');
+    assert((sent.match(/<function_result call_id=/g) || []).length === 2, 'both results must be preserved');
+    assert(calls.filter(call => call === 'ok').length === 1, 'the successful call must execute once');
+    assert(calls.filter(call => call === 'bad').length === 1, 'the failed call must not be replayed by recovery');
+  });
+
+  // Test: Auto Submit off must not insert/consume full instructions automatically. The ordinary
+  // error result follows Auto Insert policy, and a trusted manual recovery can send both together.
+  await runTest('Gemini Auto Submit off keeps only the normal error result until manual recovery', async () => {
+    window.__setMockPath('/app/fg-recovery-auto-submit-off');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: false,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        throw makeLocalUnknownToolError(name);
+      },
+    };
+
+    page.editor.textContent = 'Auto submit is off';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const card = appendJsonlCard('recovery-auto-submit-off', 'webcodex.read_file', 1, {
+      project: '~p1',
+      paths: ['missing.txt'],
+    });
+    assert(renderFunctionCall(card.pre, { current: false }) === true, 'error card must render');
+
+    await waitFor(
+      () => inputChips.pendingChipSources().filter(source => source === 'tool-result').length >= 1,
+      4000,
+      'normal error result was not inserted',
+    );
+    await sleep(300);
+    assert(page.sentMessages.length === 0, 'Auto Submit off must not send automatically');
+    assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'Auto Submit off must not insert full instructions');
+    const manual = document.querySelector<HTMLElement>('[data-mcp-recovery-manual]');
+    assert(!!manual, 'manual full-instructions entry must be offered');
+
+    clickTrusted(manual!.querySelector<HTMLButtonElement>('button')!);
+    await waitFor(() => page.sentMessages.length >= 1, 5000, 'manual recovery did not send');
+    assert(page.sentMessages[0].includes(expectedInstructions!), 'manual recovery must carry full instructions');
+    assert(page.sentMessages[0].includes('Unknown tool'), 'manual recovery must preserve the normal error result');
+    assert((page.sentMessages[0].match(/<function_result call_id=/g) || []).length === 1, 'one normal result must be returned');
+  });
+
+  // Test: turning Auto Submit off while the shorthand recovery is waiting must abort before send.
+  await runTest('Gemini Auto Submit off during shorthand recovery wait aborts and cleans the recovery chip', async () => {
+    window.__setMockPath('/app/fg-recovery-auto-off-wait');
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+    installRecoveryTools();
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? ''));
+        return 'REAL_FIRST';
+      },
+    };
+
+    page.editor.textContent = 'First real task';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const first = appendJsonlCard('recovery-auto-off-first', 'webcodex.run_shell', 1, {
+      project: '~p1',
+      command: 'first',
+    });
+    assert(renderFunctionCall(first.pre, { current: false }) === true, 'first card must render');
+    await waitFor(() => page.sentMessages.length >= 1, 7000, 'first result was not sent');
+    appendSentUserBubble(page.sentMessages[0]);
+
+    const bad = document.createElement('model-response');
+    const badPre = document.createElement('pre');
+    badPre.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'must-not-run' },
+    });
+    bad.appendChild(badPre);
+    document.body.appendChild(bad);
+
+    const originalSubmit = adapter.submitForm.bind(adapter);
+    let releaseSubmit!: () => void;
+    const submitGate = new Promise<void>(resolve => { releaseSubmit = resolve; });
+    (adapter as any).submitForm = async (options: any) => {
+      await submitGate;
+      return originalSubmit(options);
+    };
+    try {
+      checkForUnprocessedFunctionCalls();
+      await waitFor(
+        () => inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY),
+        2500,
+        'automatic shorthand recovery did not stage instructions',
+      );
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoSubmit: false },
+      }));
+      await waitFor(
+        () => (window as any).__mcpAutomationState?.autoSubmit === false,
+        1500,
+        'automation state did not publish Auto Submit off',
+      );
+      releaseSubmit();
+      await sleep(1200);
+    } finally {
+      (adapter as any).submitForm = originalSubmit;
+    }
+
+    assert(page.sentMessages.length === 1, `Auto Submit off during wait must not send, got ${page.sentMessages.length}`);
+    assert(calls.length === 1 && calls[0] === 'first', 'raw shorthand must never execute');
+    assert(document.querySelector('[data-mcp-shorthand-hint]') !== null, 'hint must remain retryable after abort');
+    assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'aborted recovery must remove its chip');
+  });
+
+  // Test: manual recovery is anchored to the exact failing card even when callId is reused, offers
+  // one entry for a multi-error turn, and rechecks that no later reply/new task superseded it.
+  await runTest('Gemini manual recovery targets the exact failing turn across callId reuse and invalidates during submit', async () => {
+    window.__setMockPath('/app/fg-recovery-manual-turn');
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: false,
+      },
+    }));
+
+    // Historical card with the same callId that will be reused by the current failure.
+    const oldResponse = document.createElement('model-response');
+    const oldPre = document.createElement('pre');
+    oldPre.setAttribute('data-block-id', 'recovery-old-callid-1');
+    oldPre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.read_file', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~old' }),
+      JSON.stringify({ type: 'parameter', key: 'paths', value: ['old.txt'] }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    oldResponse.appendChild(oldPre);
+    document.body.appendChild(oldResponse);
+    renderFunctionCall(oldPre, { current: false });
+
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        throw makeLocalUnknownToolError(name);
+      },
+    };
+
+    page.editor.textContent = 'New failing task';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    appendSentUserBubble('New failing task');
+
+    const response = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-block-id', 'recovery-new-callid-1');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.read_file', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'paths', value: ['new.txt'] }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.read_dir', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    response.appendChild(pre);
+    document.body.appendChild(response);
+    assert(renderFunctionCall(pre, { current: false }) === true, 'new failing cards must render');
+
+    await waitFor(
+      () => document.querySelector('[data-mcp-recovery-manual]') !== null,
+      5000,
+      'manual recovery entry was not created',
+    );
+    assert(
+      oldResponse.querySelector('[data-mcp-recovery-manual]') === null,
+      'manual entry must not attach to the historical card with the same callId',
+    );
+    assert(
+      response.querySelectorAll('[data-mcp-recovery-manual]').length === 1,
+      'a two-error turn must expose exactly one manual entry',
+    );
+    await waitFor(
+      () => inputChips.pendingChipSources().filter(source => source === 'tool-result').length >= 2,
+      3000,
+      'both normal error results were not inserted',
+    );
+
+    const originalSubmit = adapter.submitForm.bind(adapter);
+    let releaseSubmit!: () => void;
+    const submitGate = new Promise<void>(resolve => { releaseSubmit = resolve; });
+    (adapter as any).submitForm = async (options: any) => {
+      await submitGate;
+      return originalSubmit(options);
+    };
+
+    clickTrusted(document.querySelector<HTMLButtonElement>('[data-mcp-recovery-manual] button')!);
+    await waitFor(
+      () => inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY),
+      2000,
+      'manual recovery did not stage full instructions',
+    );
+
+    appendSentUserBubble('A later user task');
+    const later = document.createElement('model-response');
+    document.body.appendChild(later);
+    releaseSubmit();
+    await sleep(1200);
+    (adapter as any).submitForm = originalSubmit;
+
+    assert(page.sentMessages.length === 0, 'manual recovery must abort after a later reply/new task');
+    assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'aborted manual recovery must remove its chip');
+    assert(
+      inputChips.pendingChipSources().filter(source => source === 'tool-result').length >= 2,
+      `normal error results must remain available; pending=${JSON.stringify(inputChips.pendingChipSources())} editor=${JSON.stringify(page.editor.textContent)} sent=${page.sentMessages.length}`,
+    );
+
+    const retry = document.querySelector<HTMLButtonElement>('[data-mcp-recovery-manual] button');
+    if (retry) {
+      clickTrusted(retry);
+      await sleep(500);
+      assert(page.sentMessages.length === 0, 'stale manual entry must not send after a later reply');
+    }
+  });
+
+  // Test: an insert exception after the recovery chip was captured must clean that chip and still
+  // return the normal error result.
+  await runTest('Gemini recovery insert exception cleans its chip and preserves the normal result', async () => {
+    window.__setMockPath('/app/fg-recovery-insert-throws');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const expectedInstructions = resolveGeminiRecoveryInstructions();
+    assert(!!expectedInstructions, 'full instructions must be available before recovery');
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        throw makeLocalUnknownToolError(name);
+      },
+    };
+
+    const originalTryCapture = inputChips.tryCapture.bind(inputChips);
+    (inputChips as any).tryCapture = (adapter: any, text: string, options: any) => {
+      const captured = originalTryCapture(adapter, text, options);
+      if (String(text).includes(GEMINI_RECOVERY_NOTE_TEXT)) throw new Error('simulated insert failure');
+      return captured;
+    };
+
+    try {
+      page.editor.textContent = 'Insert failure task';
+      page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      page.editor.textContent = '';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const card = appendJsonlCard('recovery-insert-throws', 'webcodex.read_file', 1, {
+        project: '~p1',
+        paths: ['missing.txt'],
+      });
+      assert(renderFunctionCall(card.pre, { current: false }) === true, 'error card must render');
+
+      await waitFor(() => page.sentMessages.length >= 1, 7000, 'normal result was not sent after recovery insert failure');
+      await sleep(300);
+      assert(page.sentMessages[0].includes('Unknown tool'), 'normal error result must survive recovery failure');
+      assert(!page.sentMessages[0].includes(expectedInstructions!), 'recovery failure must not send partial instructions');
+      assert(document.querySelector('[data-mcp-recovery-manual]') !== null, 'manual recovery must remain available');
+    } finally {
+      (inputChips as any).tryCapture = originalTryCapture;
+    }
+  });
+
+  for (const scenario of ['existing draft', 'result insert throws'] as const) {
+    await runTest(`Gemini recovery preserves the composer when handling an error with ${scenario}`, async () => {
+      const caseId = scenario === 'existing draft' ? 61 : 62;
+      window.__setMockPath(`/app/fg-recovery-composer-${caseId}`);
+      const page = mountGeminiDom();
+      setupGeminiAdapter();
+      installRecoveryTools();
+      initializeGeminiTurnGate();
+      await automationService.initialize();
+      startDirectMonitoring();
+      const draft = 'unfinished follow-up';
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async (name: string) => {
+          if (scenario === 'existing draft') {
+            page.editor.textContent = draft;
+            page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          throw makeLocalUnknownToolError(name);
+        },
+      };
+      const capture = inputChips.tryCapture.bind(inputChips);
+      let resultWriteAttempted = false;
+      inputChips.tryCapture = (adapter, text, options) => {
+        if (options?.source === 'tool-result') {
+          resultWriteAttempted = true;
+          if (scenario === 'result insert throws') throw new Error('Unable to insert native result');
+        }
+        return capture(adapter, text, options);
+      };
+      try {
+        page.editor.textContent = `Start MCP task ${caseId}`;
+        page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        page.editor.textContent = '';
+        page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+        const card = appendJsonlCard(`recovery-composer-${caseId}`, 'webcodex.read_file', caseId, { project: `test-${caseId}` });
+        assert(renderFunctionCall(card.pre, { current: false }) === true, 'failed call must render');
+        await waitFor(() => resultWriteAttempted, 5000, 'native result insertion was not attempted');
+        await waitFor(() => !!document.querySelector('[data-mcp-recovery-manual]'), 5000, 'the current error must offer a manual retry');
+        await sleep(2200);
+        assert(page.sentMessages.length === 0, 'neither an unfinished draft nor orphan instructions may be sent');
+        assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'no orphan recovery chip may remain');
+        if (scenario === 'existing draft') {
+          assert(page.editor.textContent === draft, 'the original draft must remain intact');
+          assert(inputChips.pendingChipSources().includes('tool-result'), 'the native result must remain available');
+        }
+      } finally {
+        inputChips.tryCapture = capture;
+      }
+    });
+  }
+
+  // Test: a manual entry from one conversation must not send after navigation.
+  await runTest('Gemini manual recovery entry is invalid after conversation navigation', async () => {
+    window.__setMockPath('/app/fg-recovery-manual-nav');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    installRecoveryTools();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoSubmit: false },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        throw makeLocalUnknownToolError(name);
+      },
+    };
+
+    page.editor.textContent = 'Navigation recovery';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const card = appendJsonlCard('recovery-manual-nav', 'webcodex.read_file', 1, {
+      project: '~p1',
+      paths: ['missing.txt'],
+    });
+    assert(renderFunctionCall(card.pre, { current: false }) === true, 'error card must render');
+    await waitFor(
+      () => document.querySelector('[data-mcp-recovery-manual]') !== null,
+      4000,
+      'manual recovery entry was not created',
+    );
+
+    window.__setMockPath('/app/fg-recovery-manual-nav-other');
+    clickTrusted(document.querySelector<HTMLButtonElement>('[data-mcp-recovery-manual] button')!);
+    await sleep(500);
+    assert(page.sentMessages.length === 0, 'manual recovery must not send into another conversation');
+    assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'navigation must not stage instructions');
   });
 
   window.__testResults = results;

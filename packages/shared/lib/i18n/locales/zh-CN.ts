@@ -293,6 +293,11 @@ export const zhCN: Record<MessageKey, string> = {
   'chips.removeTooltip': '移除{label}',
   'chips.closePreviewTooltip': '关闭预览',
 
+  'shorthand.detected': '工具调用未使用MCP格式。',
+  'shorthand.retry': '按MCP格式重试',
+  'recovery.manualHint': '自动恢复不可用。',
+  'recovery.manualFullInstructions': '重新插入MCP指令',
+
   'options.subtitle': '设置 · v{version}',
   'options.browserAccessTitle': '浏览器访问权限',
   'options.browserAccessDesc': '允许SuperAssistant在你引用标签页或授权AI时读取已打开的标签页。',

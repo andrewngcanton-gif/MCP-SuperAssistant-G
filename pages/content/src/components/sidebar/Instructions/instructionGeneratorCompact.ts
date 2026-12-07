@@ -462,9 +462,9 @@ export const generateInstructionsCompact = (
     core.find(t => /(?:^|\.|__)run_shell$/.test(t.name))?.name ?? core[0]?.name ?? tools[0]?.name ?? 'TOOL_NAME';
 
   const mechanics = `HOW TO CALL
-- Emit a \`\`\`jsonl block as plain text, then STOP for <function_result> (never fabricate or use Python/tool_code).
+- Emit a \`\`\`jsonl block, then STOP for <function_result> (never fabricate or use Python/tool_code).
 - Independent calls share one message (incrementing call_id from 1); dependent calls wait for the next message.
-- Call only listed or tool_lookup tools (plus bare get_tool_schema / tool_lookup). Pass required params verbatim; ask if missing. Describe actions, not tool names.
+- Call only listed or tool_lookup tools (plus get_tool_schema). Pass required params; ask if missing. Describe actions, not tool names.
 
 ${CALL_FORMAT}
 

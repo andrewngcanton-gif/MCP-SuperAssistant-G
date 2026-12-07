@@ -9,12 +9,14 @@ How you work as SuperAssistant:
   1. PRINT the function calls in your reply. The extension runs that printed
      text.
   2. Give each call the correct function name, parameters and call_id.
-  3. Results come back in a <function_result> block.
-  4. Do NOT generate python tool code like
+  3. Task follow-ups after a <function_result> must still use this same call
+     format. Never send a bare {"tool": "...", "args": {...}} code block.
+  4. Results come back in a <function_result> block.
+  5. Do NOT generate python tool code like
      'print(notion.notion_retrieve_block_children(...))' for these tools. It
      fails with 'NameError: name 'notion' is not defined'. Python is still fine
      for other tool sets, not for the tools below.
-  5. ONLY THE SCHEMA BELOW WORKS FOR THESE TOOL CALLS.
+  6. ONLY THE SCHEMA BELOW WORKS FOR THESE TOOL CALLS.
 
 Example of a properly formatted tool call for Gemini:
 
@@ -32,4 +34,4 @@ Example of a properly formatted tool call for Gemini:
 
 // Minimal Gemini-specific note for compact mode (avoids duplicating call format/rules)
 export const geminiCompactInstructions =
-  "Gemini note: Never use Python/tool_code/print(...) to call tools; emit raw ```jsonl. Avoid long/nested-quote inline commands (especially on Windows); use heredoc/stdin or small edits.";
+  "Gemini note: Never use Python/tool_code/print(...) to call tools; emit raw ```jsonl. Follow-ups: jsonl, no bare tool/args. Avoid long/nested-quote inline commands (especially on Windows); use heredoc/stdin or small edits.";

@@ -23,6 +23,19 @@ import {
   isSameConversationContext,
 } from '../render_prescript/src/provenance/conversationRoute';
 import { getKnownAdvertisedToolNames, isLocalMetaTool } from '../render_prescript/src/utils/metaToolNames';
+import { isGeminiHost, markGeminiToolResultSent } from '../render_prescript/src/provenance/geminiTurnGate';
+import { canAutoRecover, consumeAutoRecovery } from '../render_prescript/src/recovery/geminiRecoveryBudget';
+import { showGeminiRecoveryManualEntry } from '../render_prescript/src/recovery/geminiShorthandRecovery';
+import { takeGeminiRecoveryAuthority, type GeminiRecoveryAuthority } from '../render_prescript/src/recovery/geminiRecoveryAuthority';
+import {
+  GEMINI_RECOVERY_INSTRUCTIONS_KEY,
+  buildGeminiRecoveryPrompt,
+  initializeGeminiShorthandRecovery,
+  cleanupGeminiShorthandRecovery,
+  isGeminiRecoveryErrorMeta,
+  resolveGeminiRecoveryInstructions,
+} from './gemini-shorthand-recovery.service';
+import { t } from '@extension/shared';
 import { useCurrentAdapter } from '../hooks/useAdapter';
 import { eventBus } from '../events/event-bus';
 import {
@@ -250,6 +263,7 @@ export class AutomationService {
 
     // Set up event listener for tool execution completion
     this.setupToolExecutionListener();
+    initializeGeminiShorthandRecovery();
 
     // Listen for MCP state changes to update automation availability
     this.setupMCPStateListener();
@@ -305,6 +319,7 @@ export class AutomationService {
     this.loggedDuplicateInvocations.clear();
 
     this.isInitialized = false;
+    cleanupGeminiShorthandRecovery();
     logger.debug('[AutomationService] Automation service cleaned up');
   }
 
@@ -702,6 +717,7 @@ export class AutomationService {
             this.isDeferredScopeValid(record) &&
             Array.from(record.details).every(item => this.isEffectContextValidSync(item, 'submit')),
           deferWhenBusy: true,
+          submissionKind: 'tool-result',
           onBusy: () => {
             busy = true;
           },
@@ -761,6 +777,9 @@ export class AutomationService {
     // One logical delivery per actual invocation. This runs before any await so two duplicate
     // events cannot both pass the context check and insert twice.
     if (!this.claimInvocationDelivery(detail.invocationId)) return;
+
+    // Recovery authorization is private: the renderer recorded it against this exact event object.
+    const recoveryAuthority = takeGeminiRecoveryAuthority(detail);
 
     const arrivalHref = typeof window !== 'undefined' ? window.location.href : '';
     const originHref = detail.originHref || arrivalHref;
@@ -856,10 +875,22 @@ export class AutomationService {
           }
         }
 
-        const insertSuccess = await this.handleAutoInsert(detail, originHref, originSessionId);
+        const insertSuccess = await this.handleAutoInsert(detail, originHref, originSessionId, recoveryAuthority);
         if (insertSuccess) {
           this.markInvocationDelivered(detail.invocationId);
           this.captureInsertedComposer(detail);
+        }
+        if (
+          isGeminiHost() &&
+          recoveryAuthority &&
+          isGeminiRecoveryErrorMeta(recoveryAuthority.meta) &&
+          !recoveryAuthority.instructionsInserted
+        ) {
+          showGeminiRecoveryManualEntry(
+            recoveryAuthority.anchor,
+            recoveryAuthority.errorMarker,
+            recoveryAuthority.userQueryCountAtFailure,
+          );
         }
 
         // Only proceed with auto submit if auto insert was successful
@@ -874,6 +905,13 @@ export class AutomationService {
         }
       } else {
         logger.debug('[AutomationService] Auto Insert disabled, skipping insert and submit actions');
+        if (isGeminiHost() && recoveryAuthority && isGeminiRecoveryErrorMeta(recoveryAuthority.meta)) {
+          showGeminiRecoveryManualEntry(
+            recoveryAuthority.anchor,
+            recoveryAuthority.errorMarker,
+            recoveryAuthority.userQueryCountAtFailure,
+          );
+        }
       }
 
     } catch (error) {
@@ -1115,6 +1153,55 @@ export class AutomationService {
   }
 
   /**
+   * Put the current Insert instructions into the pending Gemini message before the error result.
+   * This is the recovery payload; it is added exactly once per failure chain and never replaces
+   * the native error/schema text that follows it.
+   */
+  private async maybeInsertGeminiRecoveryInstructions(
+    adapter: { captureComposerSnapshot?: () => ComposerSnapshot | null },
+    recoveryAuthority: GeminiRecoveryAuthority | null,
+    insertText: (text: string, options?: any) => Promise<boolean>,
+    currentPreferences: AutomationState,
+  ): Promise<void> {
+    if (!isGeminiHost() || !recoveryAuthority || !isGeminiRecoveryErrorMeta(recoveryAuthority.meta)) return;
+    if (!currentPreferences.autoExecute || !currentPreferences.autoSubmit) return;
+    const sessionId = getCurrentConversationSessionId();
+    const editor = adapter.captureComposerSnapshot?.();
+    if (!editor) return;
+    if (editor.draft.trim()) {
+      // A draft typed before the error arrived already belongs to the user. Comparing two
+      // snapshots taken after the error would otherwise authorize sending that same draft.
+      this.abortedEditedComposer = { input: editor.input, href: editor.href, sessionId };
+      inputChips.removeChipsByKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY);
+      return;
+    }
+    if (inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY)) {
+      recoveryAuthority.instructionsInserted = true;
+      return;
+    }
+    const instructions = resolveGeminiRecoveryInstructions();
+    if (!instructions) return;
+    if (!canAutoRecover(sessionId)) return;
+
+    consumeAutoRecovery(sessionId);
+    try {
+      const inserted = await insertText(buildGeminiRecoveryPrompt(instructions), {
+        source: 'instructions',
+        label: t('chips.mcpInstructions'),
+        chipKey: GEMINI_RECOVERY_INSTRUCTIONS_KEY,
+      });
+      if (inserted) {
+        recoveryAuthority.instructionsInserted = true;
+        return;
+      }
+    } catch (error) {
+      logger.warn('[AutomationService] Failed to insert Gemini recovery instructions:', error);
+    }
+    // Capture may throw after adding the chip; never let a partial recovery chip survive.
+    inputChips.removeChipsByKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY);
+  }
+
+  /**
    * Handle Auto Insert functionality
    * Inserts text or attaches files based on the execution result
    */
@@ -1122,6 +1209,7 @@ export class AutomationService {
     detail: ToolExecutionCompleteDetail,
     originHref = '',
     originSessionId: number | null = null,
+    recoveryAuthority: GeminiRecoveryAuthority | null = null,
   ): Promise<boolean> {
     this.activeEffects.set(detail, 'insert');
     try {
@@ -1232,6 +1320,8 @@ export class AutomationService {
       // Handle text insertion
       else if (detail.result && insertText) {
         logger.debug('[AutomationService] Auto inserting text result');
+
+        await this.maybeInsertGeminiRecoveryInstructions(activePlugin, recoveryAuthority, insertText, currentPreferences);
         
         try {
           const beforeWrite = typeof activePlugin.captureComposerSnapshot === 'function'
@@ -1264,7 +1354,6 @@ export class AutomationService {
             return true;
           } else {
             logger.warn('[AutomationService] Text insertion failed');
-            return false;
           }
         } catch (insertError) {
           logger.error('[AutomationService] Error calling insertText method:', insertError);
@@ -1273,8 +1362,12 @@ export class AutomationService {
             insertTextType: typeof insertText,
             activePluginName: activePlugin?.name
           });
-          return false;
         }
+        if (recoveryAuthority?.instructionsInserted) {
+          inputChips.removeChipsByKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY);
+          recoveryAuthority.instructionsInserted = false;
+        }
+        return false;
       }
       
       // No valid insertion method found
@@ -1811,11 +1904,15 @@ export class AutomationService {
         return false;
       }
 
+      const userQueryCountBeforeSend =
+        typeof document !== 'undefined' ? document.querySelectorAll('user-query').length : 0;
+
       try {
         let busy = false;
         let preemptedByBusyWork = false;
         let preemptedByActiveWork = false;
         const submitPromise = submitForm({
+          submissionKind: 'tool-result',
           canProceed: () => {
             if (generation !== this.submitBatchGeneration) return false;
             if (!this.isEffectContextValidSync(detail, 'submit') || !this.isComposerStillInserted(detail)) {
@@ -1866,6 +1963,15 @@ export class AutomationService {
 
         if (success) {
           logger.debug('[AutomationService] Form submitted successfully via auto submit');
+          if (isGeminiHost()) {
+            markGeminiToolResultSent({
+              href: typeof window !== 'undefined' ? window.location.href : undefined,
+              sessionId: getCurrentConversationSessionId(),
+              invocationId: detail.invocationId,
+              callId: detail.callId,
+              userQueryCountAtSend: userQueryCountBeforeSend,
+            });
+          }
           if (generation === this.submitBatchGeneration) {
             this.resetCoalescedSubmitState(true);
           }

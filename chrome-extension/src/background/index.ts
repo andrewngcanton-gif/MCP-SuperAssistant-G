@@ -26,6 +26,7 @@ import { browserBridgeStorage } from '@extension/storage';
 import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
 import { handleCustomInstructionsMutation } from './custom-instructions';
 import { CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE } from '@extension/shared/lib/custom-instructions';
+import { attachRemoteToolCallErrorMeta } from './tool-call-error';
 
 // Import message types for type safety
 import type {
@@ -853,6 +854,9 @@ async function handleMcpMessage(
           }
           logger.debug(`Tool call completed: ${toolName}`);
         } catch (error) {
+          // Only a remote mcp:call-tool failure may carry recovery classification. Browser tools
+          // (local) and other message types must not reuse it.
+          attachRemoteToolCallErrorMeta(error, isBrowserTool);
           const reason = failReason(error instanceof Error ? error.message : String(error));
           if (!isBrowserTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
           void telemetry
@@ -1119,11 +1123,13 @@ async function handleMcpMessage(
     const errorMessage = error instanceof Error ? error.message : String(error);
     
     logger.error(`MCP message handling error (${processingTime}ms):`, error);
+    const errorMeta = (error as any)?.toolErrorMeta;
     
     // Send error response with proper structure
     sendResponse({ 
       type: `${messageType}:response`,
       error: errorMessage,
+      errorMeta,
       success: false,
       timestamp: Date.now(),
       processingTime,

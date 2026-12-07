@@ -17,6 +17,8 @@ import {
   completedStreams,
 } from './streamObserver';
 import { streamingContentLengths } from '../parser/index';
+import { isGeminiHost } from '../provenance/geminiTurnGate';
+import { scanGeminiShorthandRecovery } from '../recovery/geminiShorthandRecovery';
 import {
   preExistingIncompleteBlocks,
   startStalledStreamDetection,
@@ -140,6 +142,9 @@ export const processFunctionCalls = (): number => {
 // element -> textContent at which renderFunctionCall last declined it (not a tool call).
 const nonToolText = new WeakMap<Element, string>();
 
+const isGeminiShorthandText = (text: string): boolean =>
+  isGeminiHost() && text.includes('"tool"') && text.includes('"args"');
+
 /**
  * Check for unprocessed function calls in the document
  */
@@ -173,7 +178,8 @@ export const checkForUnprocessedFunctionCalls = (): number => {
     if (!processedElements.has(element) && !element.closest('.function-block')) {
       // Ordinary code blocks never enter processedElements; skip re-parsing them until their text changes.
       const text = element.textContent ?? '';
-      if (nonToolText.get(element) === text) continue;
+      const mayBeShorthand = isGeminiShorthandText(text);
+      if (nonToolText.get(element) === text && !mayBeShorthand) continue;
 
       const blockId =
         element.getAttribute('data-block-id') || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
@@ -184,6 +190,9 @@ export const checkForUnprocessedFunctionCalls = (): number => {
         const actualBlockId = element.getAttribute('data-block-id') || blockId;
         monitorNode(element, actualBlockId);
       } else if (!processedElements.has(element)) {
+        // Gemini-only: a bare {"tool","args"} block is never a tool call, but the current reply
+        // may need one recovery affordance. The scan itself is a no-op on every other host.
+        if (mayBeShorthand) scanGeminiShorthandRecovery(element);
         nonToolText.set(element, text);
       }
     }
@@ -198,6 +207,7 @@ const hasCallPattern = (text: string, allowArray = false): boolean =>
   text.includes('<function_calls>') ||
   text.includes('<invoke') ||
   (text.includes('"type"') && (text.includes('function_call') || text.includes('parameter'))) ||
+  isGeminiShorthandText(text) ||
   (text.length < 50 && (allowArray ? /^\s*[{[]/ : /^\s*\{/).test(text));
 
 /**

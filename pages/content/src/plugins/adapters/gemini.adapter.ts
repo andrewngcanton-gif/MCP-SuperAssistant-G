@@ -216,8 +216,13 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    * Insert text into the Gemini chat input field
    * Enhanced with better selector handling and event integration
    */
-  async insertText(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean> {
-    if (inputChips.tryCapture(this, text, options)) {
+  async insertText(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string; chipKey?: string }): Promise<boolean> {
+    if (inputChips.tryCapture(this, text, {
+      targetElement: options?.targetElement,
+      source: options?.source,
+      label: options?.label,
+      key: options?.chipKey,
+    })) {
       this.emitExecutionCompleted('insertText', { text }, { success: true, method: 'chip-capture' });
       return true;
     }
@@ -356,6 +361,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     canProceed?: () => boolean;
     composerSnapshot?: ComposerSnapshot;
     onChipsFlushed?: (snapshot: ComposerSnapshot | null) => void;
+    submissionKind?: 'user' | 'tool-result' | 'recovery';
   }): Promise<boolean> {
     if (this.submitInFlight) {
       this.context.logger.debug('Gemini submit already in flight; ignoring re-entrant call');
@@ -480,7 +486,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
             if (lateChange) return this.abortSubmit(`Composer changed before click (${lateChange})`);
             if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Original composer changed before click');
 
-            notifyGeminiSubmission();
+            notifyGeminiSubmission(undefined, options?.submissionKind ?? 'user');
             submitButton.click();
             this.emitExecutionCompleted('submitForm', {
               formElement: options?.formElement?.tagName || 'unknown'

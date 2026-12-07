@@ -4,7 +4,10 @@ import { storeExecutedFunction, generateContentSignature } from '../mcpexecute/s
 import { checkAndDisplayFunctionHistory, createHistoryPanel, updateHistoryPanel } from './functionHistory';
 import { extractJSONParameters, stripLanguageTags, extractCleanContent } from '../parser/jsonFunctionParser';
 import { createLogger } from '@extension/shared/lib/logger';
-import { bindI18nDomSync, clearI18nText, setI18nAttr, setI18nText, t } from '@extension/shared';
+import { bindI18nDomSync, clearI18nText, setI18nAttr, setI18nText, t, type McpToolErrorMeta } from '@extension/shared';
+import { isLocalMetaTool } from '../utils/metaToolNames';
+import { noteGeminiRecoveryProgress } from '../recovery/geminiRecoveryBudget';
+import { recordGeminiRecoveryFailure } from '../recovery/geminiRecoveryAuthority';
 import {
   claimAistudioAutomaticInvocation,
   createAistudioInvocationId,
@@ -594,6 +597,14 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         resetButtonState();
         setStatus('success');
         const navigatedAway = hasNavigatedAway();
+        if (
+          !navigatedAway &&
+          isGeminiHost() &&
+          result?.isError !== true &&
+          !isLocalMetaTool(functionName)
+        ) {
+          noteGeminiRecoveryProgress(executionSessionId);
+        }
         displayResult(resultsPanel, loadingIndicator, true, result, performance.now() - t0, {
           provenance,
           invocationId,
@@ -619,6 +630,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
         // Enhanced error handling for connection issues
         let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const toolErrorMeta = (toolError as { toolErrorMeta?: McpToolErrorMeta })?.toolErrorMeta;
         const isStructuredToolError = /MCP error \d{3}|"jsonrpc"|Expected input_schema|invalid arguments|Unknown tool\b/i.test(
           errorMessage,
         );
@@ -667,20 +679,28 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         // Return the failure to the model too, as its own tool-result chip, so a
         // partially-failing multi-call batch still reports every call's outcome.
         // (Pre-flight failures above — no mcpClient / not ready — deliberately do not.)
+        const eventDetail = {
+          result: `<function_result call_id="${callId}">\nERROR: ${errorMessage}\n</function_result>`,
+          callId,
+          functionName,
+          skipAutoInsertCheck: false,
+          provenance,
+          invocationId,
+          originHref: executionOriginHref,
+          turnSessionId: executionSessionId,
+        };
+        if (toolErrorMeta) {
+          recordGeminiRecoveryFailure(eventDetail, {
+            meta: toolErrorMeta,
+            anchor: (fnBlock ?? blockDiv) as HTMLElement,
+            errorMarker: (errorMessage.split('\n').find(line => line.trim()) || 'ERROR:').trim().slice(0, 80),
+            userQueryCountAtFailure:
+              typeof document !== 'undefined' ? document.querySelectorAll('user-query').length : 0,
+          });
+        }
         scheduleWork(() => {
           document.dispatchEvent(
-            new CustomEvent('mcp:tool-execution-complete', {
-              detail: {
-                result: `<function_result call_id="${callId}">\nERROR: ${errorMessage}\n</function_result>`,
-                callId,
-                functionName,
-                skipAutoInsertCheck: false,
-                provenance,
-                invocationId,
-                originHref: executionOriginHref,
-                turnSessionId: executionSessionId,
-              },
-            }),
+            new CustomEvent('mcp:tool-execution-complete', { detail: eventDetail }),
           );
         });
       }

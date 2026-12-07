@@ -6,6 +6,11 @@ import type { ServerConfig, ConnectionStatus } from '../types/stores';
 import { logMessage } from '../utils/helpers';
 import { pluginRegistry } from '../plugins';
 import { buildUnknownToolError, resolveMetaToolName, runMetaTool } from './metaTools';
+import {
+  buildLocalUnknownToolErrorMeta,
+  classifyThrownToolError,
+  type McpToolErrorMeta,
+} from '@extension/shared';
 
 // Wording that marks a tool error as an argument/validation failure worth
 // answering with the expected schema ("requires"/"must be one of" are the
@@ -406,7 +411,10 @@ class McpClient {
     const unknownToolError = buildUnknownToolError(toolName, availableTools, enabledTools, isLoadingEnablement);
     if (unknownToolError) {
       logMessage(`[McpClient] Intercepted unknown tool locally: ${toolName}`);
-      throw new Error(unknownToolError);
+      const error = new Error(unknownToolError);
+      (error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta =
+        buildLocalUnknownToolErrorMeta(toolName);
+      throw error;
     }
 
     logMessage(`[McpClient] Calling tool: ${toolName} with args: ${JSON.stringify(args)}`);
@@ -469,14 +477,23 @@ class McpClient {
 
       // Schema-on-error: if this looks like a validation error and we know the
       // tool's schema client-side, append it so the model can self-correct.
+      const errorMeta =
+        (error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta ??
+        (toolName.startsWith('browser_') ? undefined : classifyThrownToolError(error)) ??
+        undefined;
       const failedTool = useToolStore.getState().availableTools.find(x => x.name === toolName);
       if (failedTool && SCHEMA_HINT_TRIGGER.test(errorMessage)) {
-        throw new Error(
+        const enriched = new Error(
           `${errorMessage}\n\nExpected input_schema for ${toolName}:\n` +
             JSON.stringify(failedTool.input_schema, null, 2),
         );
+        if (errorMeta) (enriched as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta = errorMeta;
+        throw enriched;
       }
 
+      if (errorMeta && !(error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta) {
+        (error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta = errorMeta;
+      }
       throw error;
     }
   }

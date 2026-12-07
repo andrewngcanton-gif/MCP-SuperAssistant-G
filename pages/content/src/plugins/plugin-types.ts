@@ -97,7 +97,7 @@ export interface AdapterPlugin {
   cleanup(): Promise<void>;
 
   // Core functionality
-  insertText?(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean>;
+  insertText?(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string; chipKey?: string }): Promise<boolean>;
   /** Pilot adapters return anchors for the input-chip UI; null/undefined = no chip support (raw insert). */
   getChipAnchors?(): ChipAnchors | null;
   /**
@@ -111,6 +111,8 @@ export interface AdapterPlugin {
     canProceed?: () => boolean;
     composerSnapshot?: ComposerSnapshot;
     onChipsFlushed?: (snapshot: ComposerSnapshot | null) => void;
+    /** Distinguishes a real user send from extension-driven tool-result/recovery sends. */
+    submissionKind?: 'user' | 'tool-result' | 'recovery';
   }): Promise<boolean>;
   /** Optional synchronous check for whether the host model is currently streaming a response. */
   isGenerating?(): boolean;

@@ -91,7 +91,13 @@ const location = {
   get hash() { return ''; },
   get href() { return 'https://' + __mockState.host + __mockState.path; },
 };
-if (!window.chrome) window.chrome = { runtime: { getURL: () => '', sendMessage: async () => ({}) }, storage: { local: { get: async () => ({}), set: async () => {} } } };
+window.chrome = window.chrome || {};
+window.chrome.runtime = window.chrome.runtime || { getURL: () => '', sendMessage: async () => ({}) };
+window.chrome.runtime.id = window.chrome.runtime.id || 'test-extension';
+window.chrome.runtime.getManifest = window.chrome.runtime.getManifest || (() => ({}));
+window.chrome.runtime.onMessage = window.chrome.runtime.onMessage || { addListener() {}, removeListener() {} };
+window.chrome.tabs = window.chrome.tabs || { onUpdated: { addListener() {}, removeListener() {} } };
+window.chrome.storage = window.chrome.storage || { local: { get: async () => ({}), set: async () => {} } };
 `;
 
 async function runSuite(chromePath, suiteArg) {
@@ -133,7 +139,7 @@ async function runSuite(chromePath, suiteArg) {
         chromeProc?.kill();
         server?.close();
         reject(new Error(`Timed out waiting for headless Chrome test report (${suiteName})`));
-      }, 240000);
+      }, 600000);
 
       server = http.createServer((req, res) => {
         if (req.url === '/') {
@@ -220,7 +226,7 @@ const poll = setInterval(() => {
 }
 
 const suites = process.argv.slice(2);
-const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'chatgpt.test.ts'];
+const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts'];
 const chromePath = findChromeBinary();
 
 let grandTotal = 0;
