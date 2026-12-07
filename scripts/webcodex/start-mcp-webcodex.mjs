@@ -364,19 +364,80 @@ const killProcessTree = proc => {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-const runPowerShell = (psScript, { dryRun = false } = {}) => {
+const runPowerShell = (psScript, { dryRun = false, preview = '' } = {}) => {
   if (dryRun) {
+    if (preview) {
+      console.log('--- Scheduled Task payload (passed as EncodedCommand) ---');
+      console.log(preview.trimEnd());
+    }
     console.log('--- PowerShell Scheduled Task command (dry-run) ---');
     console.log(psScript.trimEnd());
     return;
   }
-  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const encoded = Buffer.from(`$ProgressPreference = 'SilentlyContinue'\n${psScript}`, 'utf16le').toString('base64');
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
     stdio: 'inherit',
   });
 };
 
-const escapePsSingle = value => String(value).replace(/'/g, "''");
+const WIN_TASK_PATH = '\\';
+
+// Windows PowerShell 5.1 treats ASCII and curly single quotes as syntax inside literals, so double them all.
+const psLiteral = value => `'${String(value).replace(/['\u2018-\u201b]/g, ch => ch + ch)}'`;
+
+// Encode the child command before the registration shell can expand its paths.
+const buildWinTaskArgument = innerScript =>
+  `-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${Buffer.from(innerScript, 'utf16le').toString('base64')}`;
+
+const queryWinRootTaskStates = taskNames => {
+  const namesArr = taskNames.map(psLiteral).join(', ');
+  const ps = `$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+$found = @()
+foreach ($n in @(${namesArr})) {
+  try {
+    $t = Get-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName $n -ErrorAction Stop
+    foreach ($item in @($t)) {
+      $found += @{ Name = [string]$item.TaskName; State = [string]$item.State }
+    }
+  } catch {
+    if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+  }
+}
+ConvertTo-Json -InputObject @($found) -Compress
+`;
+  const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+  let raw;
+  try {
+    raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (err) {
+    const detail = String(err?.stderr || err?.message || err).trim();
+    throw new Error(`Failed to query Windows Scheduled Tasks in ${WIN_TASK_PATH}: ${detail}`);
+  }
+  if (!raw) return [];
+  const parsed = JSON.parse(raw);
+  return Array.isArray(parsed) ? parsed : [parsed];
+};
+
+const checkWinActiveTasks = (taskNames, { dryRun = false } = {}) => {
+  const tasks = queryWinRootTaskStates(taskNames);
+  const active = tasks.filter(t => /^(?:running|queued)$/i.test(String(t?.State || '')));
+  if (active.length === 0) return;
+  const list = active.map(t => `${t.Name} (${t.State})`).join(', ');
+  if (dryRun) {
+    console.log(
+      `Warning: active Windows Scheduled Task(s) in ${WIN_TASK_PATH}: ${list}. Real installation will abort until they are stopped and their processes exit; showing preview only.`,
+    );
+    return;
+  }
+  throw new Error(
+    `Active Windows Scheduled Task(s) in ${WIN_TASK_PATH}: ${list}. Stop the task(s) and confirm any processes they launched have exited before re-running this command.`,
+  );
+};
 
 const escapeXml = value =>
   String(value)
@@ -437,6 +498,8 @@ const macBootout = (label, { dryRun = false } = {}) => {
 };
 
 const installHeadless = async dryRun => {
+  if (isWin) checkWinActiveTasks([WIN_HEADLESS_TASK, WIN_PROXY_TASK], { dryRun });
+
   const runtimeDir = detectRuntimeDir();
   const info = syncConfig(true, { dryRun });
   const envFile = findEnvFile(info.desktopState);
@@ -455,24 +518,29 @@ const installHeadless = async dryRun => {
   console.log(`Logs    : ${logDir}`);
 
   if (await isPortOpen(Number(info.port))) {
-    console.log(
-      `Note: WebCodex port ${info.port} is currently open. If WebCodex Desktop is running, quit it and disable its own auto-start on login.`,
-    );
+    const autostartHint = isWin
+      ? 'If WebCodex Desktop or its runtime auto-start tasks (WebCodex-user-*) are running, stop them and disable Desktop window & runtime auto-start on login.'
+      : 'If WebCodex Desktop or its background runtime is running, quit Desktop and disable its auto-start on login.';
+    console.log(`Note: WebCodex port ${info.port} is currently open. ${autostartHint}`);
   }
 
   if (isWin) {
-    const rt = escapePsSingle(runtimeDir);
-    const nd = escapePsSingle(process.execPath);
-    const sc = escapePsSingle(scriptPath);
+    const inner = `$env:WEBCODEX_RUNTIME_DIR = ${psLiteral(runtimeDir)}
+& ${psLiteral(process.execPath)} ${psLiteral(scriptPath)} --headless`;
     const ps = `$ErrorActionPreference = 'Stop'
-Unregister-ScheduledTask -TaskName '${WIN_PROXY_TASK}' -Confirm:$false -ErrorAction SilentlyContinue
+try {
+  $old = Get-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_PROXY_TASK}' -ErrorAction Stop
+  if ($old) { Unregister-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_PROXY_TASK}' -Confirm:$false -ErrorAction Stop }
+} catch {
+  if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+}
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $trigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -Command \`"\`$env:WEBCODEX_RUNTIME_DIR='$rt'; & '$nd' '$sc' --headless\`""
-Register-ScheduledTask -TaskName '${WIN_HEADLESS_TASK}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName '${WIN_HEADLESS_TASK}'
+$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '${buildWinTaskArgument(inner)}'
+Register-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_HEADLESS_TASK}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_HEADLESS_TASK}'
 `;
-    runPowerShell(ps, { dryRun });
+    runPowerShell(ps, { dryRun, preview: inner });
     if (!dryRun) {
       console.log(`Installed & started Windows Scheduled Task: ${WIN_HEADLESS_TASK}`);
     }
@@ -516,6 +584,8 @@ Start-ScheduledTask -TaskName '${WIN_HEADLESS_TASK}'
 };
 
 const installProxyOnly = async dryRun => {
+  if (isWin) checkWinActiveTasks([WIN_HEADLESS_TASK, WIN_PROXY_TASK], { dryRun });
+
   const info = syncConfig(false, { dryRun });
   console.log(`Token   : ${info.tokenPath}`);
   console.log(`WebCodex: http://127.0.0.1:${info.port}/mcp (from ${info.source})`);
@@ -523,17 +593,21 @@ const installProxyOnly = async dryRun => {
   console.log(`Proxy   : http://localhost:${info.proxyPort}/sse`);
 
   if (isWin) {
-    const nd = escapePsSingle(process.execPath);
-    const sc = escapePsSingle(scriptPath);
+    const inner = `& ${psLiteral(process.execPath)} ${psLiteral(scriptPath)} --watch`;
     const ps = `$ErrorActionPreference = 'Stop'
-Unregister-ScheduledTask -TaskName '${WIN_HEADLESS_TASK}' -Confirm:$false -ErrorAction SilentlyContinue
+try {
+  $old = Get-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_HEADLESS_TASK}' -ErrorAction Stop
+  if ($old) { Unregister-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_HEADLESS_TASK}' -Confirm:$false -ErrorAction Stop }
+} catch {
+  if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+}
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $trigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -Command \`"& '$nd' '$sc' --watch\`""
-Register-ScheduledTask -TaskName '${WIN_PROXY_TASK}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName '${WIN_PROXY_TASK}'
+$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '${buildWinTaskArgument(inner)}'
+Register-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_PROXY_TASK}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName '${WIN_PROXY_TASK}'
 `;
-    runPowerShell(ps, { dryRun });
+    runPowerShell(ps, { dryRun, preview: inner });
     if (!dryRun) {
       console.log(`Installed & started Windows Scheduled Task: ${WIN_PROXY_TASK}`);
     }
@@ -575,15 +649,24 @@ Start-ScheduledTask -TaskName '${WIN_PROXY_TASK}'
 
 const uninstallAutoStart = async dryRun => {
   if (isWin) {
-    const ps = `$ErrorActionPreference = 'SilentlyContinue'
+    const ps = `$ErrorActionPreference = 'Stop'
 foreach ($t in @('${WIN_HEADLESS_TASK}', '${WIN_PROXY_TASK}')) {
-  Stop-ScheduledTask -TaskName $t
-  Unregister-ScheduledTask -TaskName $t -Confirm:$false
+  $existing = $null
+  try {
+    $existing = Get-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName $t -ErrorAction Stop
+  } catch {
+    if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+  }
+  if ($existing) {
+    Stop-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName $t -ErrorAction Stop
+    Unregister-ScheduledTask -TaskPath ${psLiteral(WIN_TASK_PATH)} -TaskName $t -Confirm:$false -ErrorAction Stop
+  }
 }
+exit 0
 `;
     runPowerShell(ps, { dryRun });
     if (!dryRun) {
-      console.log(`Removed Windows Scheduled Tasks: ${WIN_HEADLESS_TASK}, ${WIN_PROXY_TASK}`);
+      console.log(`Removed Windows Scheduled Tasks in ${WIN_TASK_PATH}: ${WIN_HEADLESS_TASK}, ${WIN_PROXY_TASK}`);
     }
     return;
   }

@@ -8,7 +8,7 @@
   <a href="README.md">返回 README</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a>
 </p>
 
-**通用前置与连接方式**：先安装并登录 **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)**（Windows 实测 **[v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0)**，同时兼容 **[v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**），添加至少一个本地项目目录，并确认本机已安装 Node.js。以下任一方式将 `3006` 端口代理拉起后，打开网页侧栏连接设置选 **SSE**、**Server URI** 填 `http://localhost:3006/sse` 点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用即可使用。
+**通用前置与连接方式**：先安装并登录 **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)**（Windows 实测 **[v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0)**，同时兼容 **[v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**），添加至少一个本地项目目录，并确认本机已安装 Node.js。以下任一方式将本地 Proxy 拉起后，打开网页侧栏连接设置，选 **SSE**，在 **Server URI** 填 `http://localhost:3006/sse`（如已更改 Proxy 端口，请换成实际值），点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用。
 
 > **关于 `v0.5.0` 与 `v0.5.1` 工具数量说明**：配置中带上 `"X-WebCodex-MCP-Surface": "cli"` 时，`v0.5.0` 返回 17 个工具；`v0.5.1` 精简返回 9 个核心工具（`list_projects`、`run_shell`、`observe_jobs`、`stop_job`、`search_project_texts`、`read_files`、`edit_project_files`、`read_tool_manifest`、`call_runtime_tool`），其余专用工具可通过 `read_tool_manifest` 与 `call_runtime_tool` 按需发现调用；`get_tool_schema` 与 `tool_lookup` 为扩展前端内置元工具，不会出现在服务端列表中。两种版本均兼容本扩展与 **在 WebCodex 中使用 RTK** 开关。
 
@@ -18,7 +18,17 @@
 
 只需 **1 个跨平台脚本 + 1 个后台计划任务**：开机登录后静默拉起 **WebCodex（`webcodex-server` + `webcodex-runner`）与本地 Proxy**，**免开 WebCodex Desktop 窗口、免留终端窗口、免手工填写任何路径**，直接复用桌面端环境与 token，可省去 WebView2 进程约 **480 MB** 内存（兼容 **Windows PowerShell 5.1** 与 **PowerShell 7**）。
 
-**准备条件**：至少打开过一次 WebCodex Desktop 完成登录并添加项目（生成 `desktop-state.json`、`webcodex.env`、`runner.toml`、`webcodex-user-token`），完成后彻底退出 WebCodex Desktop 并**关闭其自带的开机自启**（避免争抢 `60143` 端口）。
+至少打开一次 WebCodex Desktop，完成登录并添加项目，让它生成 `desktop-state.json`、`webcodex.env`、`runner.toml` 和 `webcodex-user-token`。
+
+**选择无界面方案时，先停止 Desktop 的本地运行时并退出 Desktop。** 关闭窗口自启后，还要检查**运行时自启**。即使窗口不打开，Desktop 创建的 `WebCodex-user-…-WebCodexServer…` 和 `WebCodex-user-…-WebCodexRunner…` 计划任务仍可能在登录时启动后台进程。用下面的命令列出任务，再到任务计划程序中核对“操作”，停用其中负责当前 WebCodex 运行时的任务。
+
+```powershell
+Get-ScheduledTask -TaskName 'WebCodex-user-*' -ErrorAction SilentlyContinue | Select-Object TaskName, State
+```
+
+上游 WebCodex 端口以本机配置为准，脚本会读取 `webcodex.env` 或 `desktop-state.json`。若已有 server 监听上游端口，无界面任务会跳过启动自己的 server 和 runner。希望继续由 Desktop 提供这两项服务时，使用第 2 节的仅 Proxy 方案。
+
+如果旧版 `.ps1` 拆分任务运行正常，可以继续使用。从旧版 `.ps1` 方案迁移到无界面方案时，请先停止并停用 `WebCodexCLI` 和 `McpSuperAssistantProxy`，并确认它们启动的 `webcodex-server`、`webcodex-runner` 和本地 Proxy 进程均已退出，再执行 `--install-headless`（安装器仅自动检查根目录 `\` 下的 `McpSuperAssistantWebCodex` 和 `McpSuperAssistantProxy`，若两者有 `Running` 或 `Queued` 状态会直接中止以保留现有任务和代理配置；旧版 `WebCodexCLI` 需手动确认已停止）。
 
 在 **PowerShell** 中直接运行以下两行即可自动下载并完成注册与启动（无需管理员权限）：
 
@@ -28,14 +38,14 @@ node "$env:USERPROFILE\start-mcp-webcodex.mjs" --install-headless
 ```
 
 - **离线/手动保存脚本**：可打开 [scripts/webcodex/start-mcp-webcodex.mjs](scripts/webcodex/start-mcp-webcodex.mjs) 点击页面右上角复制全文保存到 `$env:USERPROFILE\start-mcp-webcodex.mjs`，再执行第二行。
-- **日志路径**：`$env:USERPROFILE\mcp-superassistant\`（如更换了 WebCodex 安装目录，可设 `$env:WEBCODEX_RUNTIME_DIR` 后重新执行 `--install-headless`）。
-- **清理旧任务 / 取消开机自启**：若之前手动安装过旧版拆分任务，运行 `Unregister-ScheduledTask -TaskName WebCodexCLI -Confirm:$false -ErrorAction SilentlyContinue`；取消本脚本注册的自启任务运行 `node "$env:USERPROFILE\start-mcp-webcodex.mjs" --uninstall`。
+- **日志路径**：`$env:USERPROFILE\mcp-superassistant\`（如更换了 WebCodex 安装目录，先停止当前任务并确认旧进程已退出，再设 `$env:WEBCODEX_RUNTIME_DIR` 重新执行 `--install-headless`）。
+- **取消本脚本注册的开机自启**：运行 `node "$env:USERPROFILE\start-mcp-webcodex.mjs" --uninstall`，用于取消根目录 `\` 下 `McpSuperAssistantWebCodex` 和 `McpSuperAssistantProxy` 这两个任务的登录自启（不会保证结束此前已启动的所有子进程，如需立即清理请另行确认相关进程已退出）。
 
 ---
 
 ## 2. 轻量方案：保留 WebCodex Desktop（前台启动或仅自启 Proxy）
 
-如果你平时直接用 **WebCodex Desktop** 界面管理项目，直接复用同一份 `$env:USERPROFILE\start-mcp-webcodex.mjs` 即可：
+如果你平时用 **WebCodex Desktop** 管理项目，可保留它的运行时自启，也可以按需手动启动上游。以下两种方式都使用同一份 `$env:USERPROFILE\start-mcp-webcodex.mjs`，只负责本地 Proxy。若从无界面模式或旧代理任务切换到 `--install-proxy`，只需先停止要替换的启动器或代理任务（`McpSuperAssistantWebCodex` 或旧 `McpSuperAssistantProxy`）并确认其启动的进程已退出，**保留负责提供上游服务的 WebCodex Desktop**。
 
 - **前台随用随开**（不关终端窗口或重启电脑只需运行一次）：
 
@@ -43,11 +53,25 @@ node "$env:USERPROFILE\start-mcp-webcodex.mjs" --install-headless
   node "$env:USERPROFILE\start-mcp-webcodex.mjs"
   ```
 
-- **后台静默仅自启 Proxy**（无黑框；仅负责后台接管 `3006` Proxy，WebCodex 本身请开启 WebCodex Desktop 自带开机自启或按需打开桌面端）：
+- **后台静默仅自启 Proxy**。登录后，计划任务等待上游的 `/mcp` 有 HTTP 响应，再启动本地 Proxy。
 
   ```powershell
   node "$env:USERPROFILE\start-mcp-webcodex.mjs" --install-proxy
   ```
+
+### 检查或修复已安装的计划任务
+
+按安装模式设置任务名，在 PowerShell 中分别查看根目录 `\` 下任务的当前状态和上次执行结果。
+
+```powershell
+$taskName = 'McpSuperAssistantWebCodex'  # 仅 Proxy 模式改为 McpSuperAssistantProxy
+Get-ScheduledTask -TaskPath '\' -TaskName $taskName | Select-Object TaskName, State
+Get-ScheduledTaskInfo -TaskPath '\' -TaskName $taskName | Select-Object LastRunTime, LastTaskResult
+```
+
+若安装时显示已启动，任务随即回到 `Ready`、`LastTaskResult` 为 `1`，且本次启动没有新日志，这是排查线索，请在任务计划程序的“操作”中查看参数；**参数里出现 `& '' ''` 才能确认是旧版脚本注册的空路径问题**。确认后，**取得修正版脚本并重新运行原来的 `--install-headless` 或 `--install-proxy` 命令**，即可覆盖更新 Windows 已保存的任务动作。
+
+正常情况下任务会保持 `Running`。日志位于 `$env:USERPROFILE\mcp-superassistant\`，无界面模式看 `launcher.log`，仅 Proxy 模式看 `proxy-watch.log`。连接侧栏后，可调用一次只读工具 `list_projects`，确认能返回你的项目。
 
 <details>
 <summary>可选：环境变量覆盖说明</summary>
