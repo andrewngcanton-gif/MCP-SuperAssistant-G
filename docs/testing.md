@@ -67,12 +67,14 @@ pnpm test:dom
 | v0.2.5 · Gemini 历史气泡展开重复 | 读屏标题和可见段落各含同一条消息时只展示一份。正文真的有两条时，即使 ID 与输出相同也保留两条，顺序和换行不变。 | [Gemini DOM] 中的 `Gemini screen-reader heading and visible query lines`、`Gemini keeps other result nodes`、`Gemini auto execution and submit then expanding` |
 | v0.2.6 · 开源合规、权限门控与清除卸载链接 | 产物包含 GPL/MIT/第三方声明（覆盖直接/传递 JS 依赖与 Tailwind 3.4.19 原文）且无 `Cover*`；GA 权限与统计卡片按密钥门控；Chrome 省略 `gecko`、Firefox 保留自有 ID；启动与更新主动清除旧卸载链接。 | [许可证单测]、[Manifest 单测]、[遥测单测] 中的 `clearUninstallUrl` |
 | v0.2.7 · 自定义指令持久化与导入导出 | 自定义指令改由后台串行写入 chrome.storage.local，旧 localStorage 一次性迁移并清理页面副本，跨标签实时同步；导入/导出支持 JSON/纯文本及大小/格式校验，禁用态也可一键导入。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测] |
+| v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
 [Apps DOM]: ../scripts/dom-tests/aistudio-apps.test.ts
 [ChatGPT DOM]: ../scripts/dom-tests/chatgpt.test.ts
 [Gemini 导航 DOM]: ../scripts/dom-tests/gemini-navigation.test.ts
+[错误传播 DOM]: ../scripts/dom-tests/mcp-error-propagation.test.ts
 [导航单测]: ../pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts
 [提示词单测]: ../pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts
 [元工具单测]: ../pages/content/src/core/metaTools.test.ts
@@ -83,10 +85,22 @@ pnpm test:dom
 [自定义指令存储单测]: ../pages/content/src/stores/customInstructionsStorage.test.ts
 [自定义指令持久化单测]: ../pages/content/src/stores/customInstructionsStorePersistence.test.ts
 [自定义指令跨上下文单测]: ../pages/content/src/stores/customInstructionsCrossContext.test.ts
+[后台错误分类单测]: ../chrome-extension/src/background/tool-call-error.test.ts
+[SDK 错误元数据单测]: ../chrome-extension/src/mcpclient/toolErrorMeta.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.2.8（2026-12-07）
+
+- 变更与验证记录：
+  - 构建：`pnpm build` 13/13 通过（`dist/manifest.json` 版本 `0.2.8` / `v0.2.8`，`dist/THIRD_PARTY_NOTICES.txt` 收录 22 个打包依赖并包含 `.../tree/v0.2.8`）；`pnpm type-check` 11/11 通过。
+  - 测试：`pnpm test:unit` 131/131 通过（新增 `tool-call-error.test.ts` 与 `toolErrorMeta.test.ts`）；`pnpm test:dom` 130/130 通过（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 80/80、`gemini-navigation.test.ts` 2/2、`chatgpt.test.ts` 10/10、`mcp-error-propagation.test.ts` 3/3）。
+  - Windows WebCodex 启动脚本隔离验收：`scripts/webcodex/start-mcp-webcodex.mjs` 实测覆写 `& '' ''` 坏任务（含中文、空格、单引号、`$`、反引号路径，两种模式均退出码 `0`）、根目录运行中任务写入前中止保护、`--dry-run` 冲突提示并返回 `0`、`--uninstall` 仅影响 `\` 根任务并保留子文件夹同名任务；macOS 两份 LaunchAgent plist 与 `HEAD` 逐字节一致。
+- 用户实机 Chrome 验证（Windows 11 Chrome）：
+  - 用户已对本次 400 错误分类与 Gemini 自愈相关改动连续两天在实机 Chrome 中完成验证（在本次 `v0.2.8` 版本号更新前）。
+- 尚未实测范围：本次重新打标构建的 `v0.2.8` `dist/` 产物未再做单独的二次 Chrome 手测（代码逻辑与前述实机验证一致，已通过全量构建、类型检查、单测 131/131 与无头 DOM 130/130 回归）、macOS 真机 `launchd` 与 macOS Chrome 手测（由 GitHub Actions `macos-latest` CI 覆盖构建、单测、DOM 测试与 ZIP 校验）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.7（2026-12-04）
 

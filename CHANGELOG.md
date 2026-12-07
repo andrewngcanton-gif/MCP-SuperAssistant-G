@@ -10,6 +10,11 @@
 
 以下列出 **MCP SuperAssistant G** 各版本的面向用户更新说明。
 
+### v0.2.8（2026-12-07）
+
+- **Gemini 工具报错（含 HTTP 400 / `-32602`）与裸 JSON 简写块的完整指令自愈。** 两条独立触发入口共用每条失败链最多 1 次的自动恢复预算（真实工具调用成功或用户新发任务后重置，绝不直接执行裸 JSON）：① 在真实工具调用边界建立可信错误分类（覆盖本地未知工具、JSON-RPC `-32602` 与携带 `-32602` 响应体的 Streamable HTTP `400` 参数校验失败，跳过无效的传输重试），全自动模式下自动附带完整 MCP 指令，不可自动恢复时在失败卡片下方显示行内手动按钮；② Gemini 直接输出裸 `{"tool", "args"}` 简写代码块时（与是否发生过 400 无关），立即显示行内「按 MCP 格式重试」按钮，且在扩展已自动回传过工具结果并开启全自动时自动补发一次完整指令。
+- **修复 Windows WebCodex 一键自启脚本空路径 bug 并完善接入指南。** 修复 `scripts/webcodex/start-mcp-webcodex.mjs` 在 Windows 注册 `--install-headless` / `--install-proxy` 计划任务时因变量未插值导致命令变成 `& '' ''` 必挂的问题，改为 `-EncodedCommand` 编码传参以兼容含空格、中文与特殊字符的路径；所有任务操作严格限定根目录 `\`，并在写配置或改任务前拦截 `Running` / `Queued` 的根任务（`--dry-run` 仅提示并继续预览）；同步更新中英文 Windows 指南，区分 Desktop 窗口自启与 `WebCodex-user-*` 运行时自启并补充按模式停任务与坏任务排查修复步骤。
+
 ### v0.2.7（2026-12-04）
 
 - **自定义指令迁移至扩展本地存储，跨站点共享且清理站点数据或重载扩展不丢失。** `customInstructions` 与启用开关改由后台服务统一串行持久化到 `chrome.storage.local`（`mcp_custom_instructions`），首次启动自动一次性迁移各站点原有 `localStorage` 配置并清理页面副本，同时在 Gemini、AI Studio 等多标签页之间实时同步。

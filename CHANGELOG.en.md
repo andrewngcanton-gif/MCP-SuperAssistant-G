@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.2.8 (2026-12-07)
+
+- **Full-instructions recovery on Gemini tool errors (including HTTP 400 / `-32602`) and bare JSON shorthand blocks.** Two independent triggers share a once-per-failure-chain automatic recovery budget (resetting only on genuine tool progress or a new user prompt, and never executing bare JSON): (1) trusted error classification at the tool-call boundary (covering local unknown-tool interceptions, JSON-RPC `-32602`, and Streamable HTTP `400` responses carrying a JSON-RPC `-32602` payload, skipping pointless transport retries), automatically attaching full MCP instructions under full automation or rendering an inline manual button beneath the failed card; and (2) bare `{"tool", "args"}` shorthand blocks emitted directly by Gemini (with or without a prior 400 error), immediately surfacing an inline **Retry in MCP format** button and automatically re-sending full instructions once under full automation after an extension-sent tool result.
+- **Fixed Windows WebCodex launcher empty-path task registration and updated OS guides.** Fixed `scripts/webcodex/start-mcp-webcodex.mjs` registering broken `& '' ''` commands for `--install-headless` and `--install-proxy` on Windows by switching to UTF-16LE `-EncodedCommand` with safe literal quoting for spaces, CJK, quotes, `$`, and backticks. All Scheduled Task operations now target root folder `\` explicitly, pre-check for `Running` or `Queued` root tasks before writing config or modifying tasks (`--dry-run` warns and still prints the preview), and keep `--uninstall` exit semantics strict; updated both Windows guides to distinguish Desktop window vs. `WebCodex-user-*` runtime auto-start and document per-mode stopping and broken-task repair steps.
+
 ### v0.2.7 (2026-12-04)
 
 - **Custom Instructions now persist in extension local storage across sites and reloads.** `customInstructions` and its enabled flag are now serialized through the background service worker into `chrome.storage.local` (`mcp_custom_instructions`), automatically migrating legacy page `localStorage` entries once on startup, cleaning up old page copies, and syncing live across open tabs (such as Gemini and AI Studio).
