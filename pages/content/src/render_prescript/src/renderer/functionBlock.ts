@@ -16,7 +16,7 @@ import {
   analyzeJSONSegment,
 } from '../parser/jsonFunctionParser';
 import { createLogger } from '@extension/shared/lib/logger';
-import { setI18nAttr } from '@extension/shared';
+import { MCP_TOOL_CALL_SETTLE_TIMEOUT_MS, setI18nAttr } from '@extension/shared';
 import { telemetry } from '../../../utils/telemetry';
 import {
   claimAistudioAutomaticInvocation,
@@ -174,7 +174,7 @@ const waitForSettled = (blockEl: HTMLElement): Promise<void> =>
       if (
         blockEl.classList.contains('exec-success') ||
         blockEl.classList.contains('exec-error') ||
-        Date.now() - start > 35000 // mcp-client tool timeout is 30s; resolve anyway past that
+        Date.now() - start > MCP_TOOL_CALL_SETTLE_TIMEOUT_MS // above mcp-client bridge timeout so slow calls stay serialized
       ) {
         clearInterval(poll);
         resolve();

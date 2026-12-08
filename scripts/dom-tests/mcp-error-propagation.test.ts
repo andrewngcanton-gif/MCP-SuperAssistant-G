@@ -160,6 +160,200 @@ async function main(): Promise<void> {
     assert(!error.toolErrorMeta, 'browser tool errors must not receive remote-tool recovery classification');
   });
 
+  await runTest('MCP -32001 request timeout is not retried and does not falsely disconnect the client', async () => {
+    installTool();
+    const { error, calls } = await callWithResponse({
+      type: 'mcp:call-tool:response',
+      error: 'MCP error -32001: Request timed out',
+      success: false,
+      origin: 'background',
+      timestamp: Date.now(),
+    });
+    assert(!!error, 'timeout must reject');
+    assert(calls === 1, `timed-out tool call must not be retried, got ${calls}`);
+    assert(
+      useConnectionStore.getState().status === 'connected',
+      `per-call timeout must keep connection connected, got ${useConnectionStore.getState().status}`,
+    );
+  });
+
+  await runTest('non-400 tool runtime error is not retried and keeps the connection connected', async () => {
+    installTool();
+    const { error, calls } = await callWithResponse({
+      type: 'mcp:call-tool:response',
+      error: 'Command exited with code 1',
+      success: false,
+      origin: 'background',
+      timestamp: Date.now(),
+    });
+    assert(!!error, 'runtime tool error must reject');
+    assert(calls === 1, `background-returned tool error must not be retried, got ${calls}`);
+    assert(
+      useConnectionStore.getState().status === 'connected',
+      `runtime tool error must keep connection connected, got ${useConnectionStore.getState().status}`,
+    );
+  });
+
+  await runTest('HTTP 400 -32602 mentioning timeout_secs and connection keeps the client connected', async () => {
+    installTool();
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 9,
+      error: {
+        code: -32602,
+        message: 'invalid arguments: timeout_secs and connection fields are invalid',
+      },
+    });
+    const raw = new Error(`Streamable HTTP error: Error POSTing to endpoint: ${body}`) as Error & { code?: number };
+    raw.code = 400;
+    const meta = classifyThrownToolError(raw);
+    assert(meta?.kind === 'invalid_params', '400 -32602 must classify as invalid_params');
+
+    const { error, calls } = await callWithResponse({
+      type: 'mcp:call-tool:response',
+      error: raw.message,
+      errorMeta: meta,
+      success: false,
+      origin: 'background',
+      timestamp: Date.now(),
+    });
+    assert(!!error, 'structured 400 must reject');
+    assert(calls === 1, `structured 400 must not be retried, got ${calls}`);
+    assert(
+      useConnectionStore.getState().status === 'connected',
+      `structured 400 mentioning timeout_secs/connection must keep connection connected, got ${useConnectionStore.getState().status}`,
+    );
+  });
+
+  await runTest('undelivered MV3 IPC wake-up error retries mcp:call-tool once and succeeds', async () => {
+    installTool();
+    const runtime = (window as any).chrome.runtime;
+    const originalSend = runtime.sendMessage;
+    let calls = 0;
+    runtime.sendMessage = (message: any, callback: (response?: any) => void) => {
+      if (message?.type !== 'mcp:call-tool') {
+        runtime.lastError = undefined;
+        callback({ success: true, payload: {} });
+        return;
+      }
+      calls++;
+      if (calls === 1) {
+        runtime.lastError = { message: 'Could not establish connection. Receiving end does not exist.' };
+        callback(undefined);
+        runtime.lastError = undefined;
+        return;
+      }
+      runtime.lastError = undefined;
+      callback({
+        type: 'mcp:call-tool:response',
+        payload: { content: [{ type: 'text', text: 'woke up ok' }], isError: false },
+        success: true,
+        origin: 'background',
+        timestamp: Date.now(),
+      });
+    };
+    try {
+      const result = await mcpClient.callTool('webcodex.run_shell', { project: '~p1', command: 'echo ok' });
+      assert(calls === 2, `undelivered IPC cold-start error should retry once (2 attempts), got ${calls}`);
+      assert(result?.content?.[0]?.text === 'woke up ok', 'retry should return tool result');
+      assert(useConnectionStore.getState().status === 'connected', 'client should remain connected');
+    } finally {
+      runtime.lastError = undefined;
+      runtime.sendMessage = originalSend;
+    }
+  });
+
+  await runTest('ambiguous port-closed IPC error does not retry mcp:call-tool and does not disconnect', async () => {
+    installTool();
+    const runtime = (window as any).chrome.runtime;
+    const originalSend = runtime.sendMessage;
+    let calls = 0;
+    runtime.sendMessage = (message: any, callback: (response?: any) => void) => {
+      if (message?.type !== 'mcp:call-tool') {
+        runtime.lastError = undefined;
+        callback({ success: true, payload: {} });
+        return;
+      }
+      calls++;
+      runtime.lastError = {
+        message: 'A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received',
+      };
+      callback(undefined);
+      runtime.lastError = undefined;
+    };
+    try {
+      let caught: any;
+      try {
+        await mcpClient.callTool('webcodex.run_shell', { project: '~p1', command: 'echo ok' });
+      } catch (error) {
+        caught = error;
+      }
+      assert(!!caught, 'port-closed IPC error must reject');
+      assert(calls === 1, `port-closed tool call must not be retried, got ${calls}`);
+      assert(
+        useConnectionStore.getState().status === 'connected',
+        `port-closed IPC error must keep connection connected, got ${useConnectionStore.getState().status}`,
+      );
+    } finally {
+      runtime.lastError = undefined;
+      runtime.sendMessage = originalSend;
+    }
+  });
+
+  await runTest('genuine connection error still marks client disconnected without retrying tool execution', async () => {
+    installTool();
+    const { error, calls } = await callWithResponse({
+      type: 'mcp:call-tool:response',
+      error: 'connect ECONNREFUSED 127.0.0.1:3006',
+      success: false,
+      origin: 'background',
+      timestamp: Date.now(),
+    });
+    assert(!!error, 'ECONNREFUSED must reject');
+    assert(calls === 1, `background-returned connection error on tool call must not retry, got ${calls}`);
+    assert(
+      useConnectionStore.getState().status !== 'connected',
+      `ECONNREFUSED should mark client disconnected/error, got ${useConnectionStore.getState().status}`,
+    );
+  });
+
+  await runTest('control messages like getServerConfig still retry transient IPC failures', async () => {
+    installTool();
+    const runtime = (window as any).chrome.runtime;
+    const originalSend = runtime.sendMessage;
+    let calls = 0;
+    runtime.sendMessage = (message: any, callback: (response?: any) => void) => {
+      if (message?.type !== 'mcp:get-server-config') {
+        runtime.lastError = undefined;
+        callback({ success: true, payload: {} });
+        return;
+      }
+      calls++;
+      if (calls === 1) {
+        runtime.lastError = { message: 'The message port closed before a response was received.' };
+        callback(undefined);
+        runtime.lastError = undefined;
+        return;
+      }
+      runtime.lastError = undefined;
+      callback({
+        type: 'mcp:get-server-config:response',
+        payload: { uri: 'http://localhost:3006/sse', connectionType: 'sse' },
+        success: true,
+        origin: 'background',
+        timestamp: Date.now(),
+      });
+    };
+    try {
+      const cfg = await mcpClient.getServerConfig();
+      assert(calls === 2, `control message should still retry transient IPC error, got ${calls}`);
+      assert(cfg.uri === 'http://localhost:3006/sse', 'control message should return config after retry');
+    } finally {
+      runtime.lastError = undefined;
+      runtime.sendMessage = originalSend;
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

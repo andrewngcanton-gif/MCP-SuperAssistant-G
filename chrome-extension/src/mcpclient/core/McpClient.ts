@@ -13,6 +13,7 @@ import { DEFAULT_CLIENT_CONFIG } from '../types/config.js';
 import type { TransportType, ITransportPlugin, PluginConfig } from '../types/plugin.js';
 import type { Primitive, NormalizedTool, PrimitivesResponse } from '../types/primitives.js';
 import type { AllEvents } from '../types/events.js';
+import { MCP_HEALTH_PING_TIMEOUT_MS } from '@extension/shared';
 import { createLogger } from '@extension/shared/lib/logger';
 
 
@@ -441,7 +442,7 @@ export class McpClient extends EventEmitter<AllEvents> {
     try {
       if (!(await this.activePlugin.isHealthy()) || !this.client) return false;
       // A real round trip: SSE and HTTP transports cannot tell on their own that the server went away.
-      await this.client.ping({ timeout: 8000 });
+      await this.client.ping({ timeout: MCP_HEALTH_PING_TIMEOUT_MS });
       this.lastHealthFailure = null;
       return true;
     } catch (error) {

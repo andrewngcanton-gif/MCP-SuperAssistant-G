@@ -1,4 +1,9 @@
-import { contextBridge } from './context-bridge';
+import {
+  contextBridge,
+  isUndeliveredIpcError,
+  type ContextBridgeError,
+  type ContextBridgeErrorKind,
+} from './context-bridge';
 import { useConnectionStore } from '../stores/connection.store';
 import { useToolStore } from '../stores/tool.store';
 import { eventBus } from '../events/event-bus';
@@ -9,6 +14,8 @@ import { buildUnknownToolError, resolveMetaToolName, runMetaTool } from './metaT
 import {
   buildLocalUnknownToolErrorMeta,
   classifyThrownToolError,
+  isRecoverableToolErrorMeta,
+  MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS,
   type McpToolErrorMeta,
 } from '@extension/shared';
 
@@ -429,7 +436,13 @@ class McpClient {
         'background',
         'mcp:call-tool',
         { toolName, args, adapterName }, // Pass adapter name to background
-        { timeout: 30_000 }
+        {
+          timeout: MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS,
+          retries: 1,
+          // Only retry when Chrome could not reach the background worker at all (e.g. cold wake-up);
+          // never re-execute a tool call after timeout or after background already returned an error.
+          shouldRetry: isUndeliveredIpcError,
+        },
       );
 
       logMessage(`[McpClient] Tool call successful: ${toolName}`);
@@ -469,18 +482,23 @@ class McpClient {
         callId: executionId
       });
 
-      // Check if this is a connection-related error
-      if (this.isConnectionError(errorMessage)) {
+      // Schema-on-error and recovery classification metadata (resolved before connection-error check
+      // so structured tool/argument errors mentioning "timeout_secs" or "connection" never drop status).
+      const errorMeta =
+        (error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta ??
+        (toolName.startsWith('browser_') ? undefined : classifyThrownToolError(error)) ??
+        undefined;
+      const bridgeErrorKind = (error as ContextBridgeError)?.bridgeErrorKind;
+
+      // Check if this is a connection-related error (per-call timeouts stay connected;
+      // background health checks own actual server drops).
+      if (this.isConnectionError(errorMessage, { errorMeta, bridgeErrorKind })) {
         logMessage(`[McpClient] Tool call failed due to connection issue, updating connection status`);
         connectionStore.setDisconnected(`Tool call failed: ${errorMessage}`);
       }
 
       // Schema-on-error: if this looks like a validation error and we know the
       // tool's schema client-side, append it so the model can self-correct.
-      const errorMeta =
-        (error as Error & { toolErrorMeta?: McpToolErrorMeta }).toolErrorMeta ??
-        (toolName.startsWith('browser_') ? undefined : classifyThrownToolError(error)) ??
-        undefined;
       const failedTool = useToolStore.getState().availableTools.find(x => x.name === toolName);
       if (failedTool && SCHEMA_HINT_TRIGGER.test(errorMessage)) {
         const enriched = new Error(
@@ -523,11 +541,18 @@ class McpClient {
   /**
    * Check if an error message indicates a connection problem
    */
-  private isConnectionError(errorMessage: string): boolean {
+  private isConnectionError(
+    errorMessage: string,
+    context?: { errorMeta?: McpToolErrorMeta; bridgeErrorKind?: ContextBridgeErrorKind },
+  ): boolean {
+    if (context?.bridgeErrorKind === 'timeout' || context?.bridgeErrorKind === 'ipc_error') return false;
+    if (isRecoverableToolErrorMeta(context?.errorMeta)) return false;
+    if (context?.errorMeta?.source === 'http' && context?.errorMeta?.httpStatus === 400) return false;
+    if (/MCP error -32001\b/i.test(errorMessage)) return false;
+
     const connectionErrorPatterns = [
       /connection refused/i,
       /econnrefused/i,
-      /timeout/i,
       /etimedout/i,
       /network error/i,
       /server unavailable/i,
@@ -535,7 +560,8 @@ class McpClient {
       /connection failed/i,
       /transport error/i,
       /fetch failed/i,
-      /chrome runtime error/i
+      /not connected to any mcp server/i,
+      /chrome runtime error/i,
     ];
 
     return connectionErrorPatterns.some(pattern => pattern.test(errorMessage));

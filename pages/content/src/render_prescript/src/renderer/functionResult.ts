@@ -15,6 +15,103 @@ if (typeof document !== 'undefined') {
 export const processedResultElements = new WeakSet<HTMLElement>();
 export const renderedFunctionResults = new Map<string, HTMLDivElement>();
 
+const FUNCTION_RESULT_PAIR_RE = /<function_result\b[^>]*>[\s\S]*?<\/function_result>/;
+const FUNCTION_RESULT_OPEN_RE = /<function_result\b[^>]*>/;
+const FUNCTION_RESULT_BLOCK_OPEN_RE = /(?:^|\r?\n|---|<\/function_result>[ \t]*)<function_result\b([^>]*)>/g;
+const FUNCTION_RESULT_CLOSE_TAG = '</function_result>';
+
+// Genuine MCP SuperAssistant instruction / context headers. Plain `<system>` tags in
+// ordinary user prompts or inside `<function_result>` outputs must not trigger folding.
+const SUPERASSISTANT_SYSTEM_CONTEXT_RE =
+  /\[SuperAssistant tools\b[^\]]*\]|\[SuperAssistant Operational Instructions\]|\[Start Fresh Session from here\]|\[(?:MCP )?SuperAssistant browser tools\b[^\]]*\]|<system>\s*You (?:have real tools via MCP SuperAssistant|are SuperAssistant)\b/i;
+
+const SUPERASSISTANT_REMINDER_RE = /\[MCP SuperAssistant reminder\]/;
+
+const SYSTEM_MESSAGE_SPLIT_RE =
+  /\[SuperAssistant tools\b[^\]]*\]|\[SuperAssistant Operational Instructions\]|\[Start Fresh Session from here\]|\[MCP SuperAssistant reminder\]|\[(?:MCP )?SuperAssistant browser tools\b[^\]]*\]|<system>\s*You (?:have real tools via MCP SuperAssistant|are SuperAssistant)\b/i;
+
+/**
+ * Strip everything from the first `<function_result ...>` through the last `</function_result>`
+ * so system/reminder markers quoted inside tool outputs never misclassify a tool-result bubble
+ * as an MCP SuperAssistant system message. Real recovery payloads place instructions BEFORE the
+ * first `<function_result>` (outside this span) and continue to match.
+ */
+const stripFunctionResultSpan = (text: string): string => {
+  const openMatch = FUNCTION_RESULT_OPEN_RE.exec(text);
+  if (!openMatch) return text;
+  const closeIdx = text.lastIndexOf(FUNCTION_RESULT_CLOSE_TAG);
+  if (closeIdx < openMatch.index + openMatch[0].length) return text;
+  return `${text.slice(0, openMatch.index)}\n${text.slice(closeIdx + FUNCTION_RESULT_CLOSE_TAG.length)}`;
+};
+
+/**
+ * Extract `<function_result>` blocks by closing each block at the last `</function_result>` before
+ * the next top-level block opener (or end of message), so a literal `</function_result>` quoted in
+ * searched source code does not truncate the trailing output.
+ */
+const parseFunctionResults = (text: string): Array<{ callId?: string; body: string }> => {
+  const openers: Array<{ tagStart: number; bodyStart: number; attributes: string }> = [];
+  for (const match of text.matchAll(FUNCTION_RESULT_BLOCK_OPEN_RE)) {
+    const tagOffset = match[0].indexOf('<function_result');
+    openers.push({
+      tagStart: match.index! + tagOffset,
+      bodyStart: match.index! + match[0].length,
+      attributes: match[1] ?? '',
+    });
+  }
+  const first = FUNCTION_RESULT_OPEN_RE.exec(text);
+  if (first && (openers.length === 0 || first.index < openers[0].tagStart)) {
+    const firstBodyStart = first.index + first[0].length;
+    const closedBeforeNext =
+      openers.length === 0 ||
+      text.lastIndexOf(
+        FUNCTION_RESULT_CLOSE_TAG,
+        openers[0].tagStart - FUNCTION_RESULT_CLOSE_TAG.length,
+      ) >= firstBodyStart;
+    if (closedBeforeNext) {
+      openers.unshift({
+        tagStart: first.index,
+        bodyStart: firstBodyStart,
+        attributes: first[0].slice('<function_result'.length, -1),
+      });
+    }
+  }
+  if (openers.length === 0) return [];
+
+  const results: Array<{ callId?: string; body: string }> = [];
+  let i = 0;
+  while (i < openers.length) {
+    const current = openers[i];
+    let next = i + 1;
+    let closeIdx = -1;
+    while (next < openers.length) {
+      const candidateClose = text.lastIndexOf(
+        FUNCTION_RESULT_CLOSE_TAG,
+        openers[next].tagStart - FUNCTION_RESULT_CLOSE_TAG.length,
+      );
+      if (candidateClose >= current.bodyStart) {
+        closeIdx = candidateClose;
+        break;
+      }
+      next++;
+    }
+    if (next === openers.length) {
+      const lastClose = text.lastIndexOf(FUNCTION_RESULT_CLOSE_TAG);
+      if (lastClose >= current.bodyStart) closeIdx = lastClose;
+    }
+    if (closeIdx < current.bodyStart) {
+      i++;
+      continue;
+    }
+    results.push({
+      callId: /\bcall_id="([^"]*)"/.exec(current.attributes)?.[1],
+      body: text.slice(current.bodyStart, closeIdx).trim(),
+    });
+    i = next;
+  }
+  return results;
+};
+
 /**
  * Common interface for expandable content configuration
  */
@@ -227,15 +324,20 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
       'var(--font-system), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     // Chip flush sends "<user text>\n\n---\n<instructions/context>"; Markdown hosts may turn `---` into <hr>
     // (absent from textContent), so fall back to splitting directly at the instructions/reminder header.
-    const sysIdx = content.search(
-      /\[SuperAssistant tools|\[MCP SuperAssistant reminder\]|\[(?:MCP )?SuperAssistant browser tools|<system>/i,
-    );
-    const sep = sysIdx < 0 ? content.indexOf('\n---\n') : content.lastIndexOf('\n---\n', sysIdx);
-    const splitIdx = sep >= 0 ? sep : sysIdx;
-    const userText = splitIdx > 0 ? content.slice(0, splitIdx).trim() : '';
+    const sysIdx = content.search(SYSTEM_MESSAGE_SPLIT_RE);
+    const searchEnd = sysIdx < 0 ? content.length : sysIdx;
+    let sepStart = -1;
+    let sepEnd = -1;
+    for (const match of content.slice(0, searchEnd).matchAll(/\r?\n[ \t]*---+[ \t]*(?:\r?\n|$)/g)) {
+      sepStart = match.index!;
+      sepEnd = sepStart + match[0].length;
+    }
+    const splitIdx = sepStart >= 0 ? sepStart : sysIdx;
+    const rawUserText = splitIdx > 0 ? content.slice(0, splitIdx).trim() : '';
+    const userText = /^---+$/.test(rawUserText) ? '' : rawUserText;
     contentArea.textContent =
-      sep >= 0
-        ? content.slice(sep + 5).trim()
+      sepStart >= 0
+        ? content.slice(sepEnd).trim()
         : sysIdx > 0
           ? content.slice(sysIdx).trim()
           : content;
@@ -363,8 +465,6 @@ const createExpandableBlock = (config: ExpandableConfig, contentArea: HTMLDivEle
   return container;
 };
 
-const FUNCTION_RESULT_PAIR_RE = /<function_result\b[^>]*>[\s\S]*?<\/function_result>/;
-
 /**
  * Only explicit hiding counts: `hidden`, `aria-hidden="true"`, `display:none`,
  * `visibility:hidden|collapse`, `opacity:0`. Layout size is not used because an
@@ -414,11 +514,13 @@ const readGeminiResultText = (node: Node, bubble: HTMLElement): string => {
     const labelText = readerLabel.textContent?.trimEnd() ?? '';
     const labelResults = labelText.match(/<function_result\b[\s\S]*/)?.[0];
     const visibleResults = body.match(/<function_result\b[\s\S]*/)?.[0];
+    const bodyHasSystemOrReminder =
+      SUPERASSISTANT_SYSTEM_CONTEXT_RE.test(body) || SUPERASSISTANT_REMINDER_RE.test(body);
     // During rendering the visible lines may still be a prefix of the complete message.
     if (labelResults && visibleResults && visibleResults.length < labelResults.length
         && labelResults.startsWith(visibleResults) && FUNCTION_RESULT_PAIR_RE.test(labelResults)) {
       for (const { child } of lines) mirrors.add(child);
-    } else if (FUNCTION_RESULT_PAIR_RE.test(body)) {
+    } else if (FUNCTION_RESULT_PAIR_RE.test(body) || bodyHasSystemOrReminder) {
       mirrors.add(readerLabel);
     }
   }
@@ -459,29 +561,31 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
 
     let content = block.textContent || '';
 
-    // Check if it contains MCP SuperAssistant system message or reminder tags
-    const isSystemContext =
-      content.includes('<SYSTEM>') ||
-      content.includes('</SYSTEM>') ||
-      content.includes('<system>') ||
-      content.includes('</system>');
-    const isReminder = content.includes('[MCP SuperAssistant reminder]');
+    // One submitted message can contain results from several calls, in delivery order.
+    // Deduplicate Gemini's accessibility mirror and restore paragraph line breaks before checking
+    // for system/reminder headers so tool-result, instructions, reminder, and recovery bubbles all
+    // render clean text without duplicated "You said ..." prefixes or dangling `---` dividers.
+    if (
+      isGeminiHost() &&
+      block.matches('div.query-content') &&
+      (FUNCTION_RESULT_PAIR_RE.test(content) ||
+        SUPERASSISTANT_SYSTEM_CONTEXT_RE.test(content) ||
+        SUPERASSISTANT_REMINDER_RE.test(content))
+    ) {
+      content = readGeminiResultText(block, block);
+    }
+
+    // Check only text outside `<function_result>...</function_result>` spans for genuine MCP
+    // SuperAssistant system context or reminder headers.
+    const outsideResults = stripFunctionResultSpan(content);
+    const isSystemContext = SUPERASSISTANT_SYSTEM_CONTEXT_RE.test(outsideResults);
+    const isReminder = SUPERASSISTANT_REMINDER_RE.test(outsideResults);
     if (isSystemContext || isReminder) {
       const systemContent = content.trim();
       renderSystemMessageBox(block, systemContent, !isSystemContext && isReminder);
       return true;
     }
-
-    // One submitted message can contain results from several calls, in delivery order.
-    if (isGeminiHost() && block.matches('div.query-content') && FUNCTION_RESULT_PAIR_RE.test(content)) {
-      content = readGeminiResultText(block, block);
-    }
-    const results = Array.from(content.matchAll(/<function_result\b([^>]*)>([\s\S]*?)<\/function_result>/g),
-      ([, attributes, body]) => ({
-        callId: /\bcall_id="([^"]*)"/.exec(attributes)?.[1],
-        body: body.trim(),
-      }),
-    );
+    const results = parseFunctionResults(content);
     if (results.length === 0) {
       return false;
     }

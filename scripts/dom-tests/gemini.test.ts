@@ -26,7 +26,8 @@ import { renderFunctionCall, renderedFunctionBlocks, processedElements, performa
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
 import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDetector';
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
-import { initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
+import { hasVisibleGeminiStopControl, initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
+import { readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
 import { resetGeminiShorthandRecoveryForTests } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
 import { resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
 import { GEMINI_RECOVERY_INSTRUCTIONS_KEY, GEMINI_RECOVERY_NOTE_TEXT, resolveGeminiRecoveryInstructions } from '@src/services/gemini-shorthand-recovery.service';
@@ -850,18 +851,14 @@ async function main() {
 
     // Live-streaming regeneration (incomplete -> complete with visible Stop button) without composer send still auto-executes
     autoExecCalls = [];
-    const regenStop = document.createElement('button');
-    regenStop.className = 'stop-button';
-    regenStop.setAttribute('aria-label', 'Stop generating');
-    Object.assign(regenStop.style, { width: '36px', height: '36px', display: 'inline-block' });
-    document.body.appendChild(regenStop);
+    page.setStop(true);
     const regenResponse = document.createElement('model-response');
     const preRegen = makeJsonlPre('regen-1', 'run_shell', 43, 'echo live-regen', false);
     regenResponse.appendChild(preRegen);
     document.body.appendChild(regenResponse);
     renderFunctionCall(preRegen, { current: false });
     preRegen.textContent = makeJsonlPre('regen-1', 'run_shell', 43, 'echo live-regen', true).textContent;
-    regenStop.remove();
+    page.setStop(false);
     renderFunctionCall(preRegen, { current: false });
     await sleep(750);
     assert(
@@ -1131,7 +1128,7 @@ async function main() {
     assert(errTextA.includes('MCP error 400'), `Expected MCP error 400 preserved, got: ${errTextA}`);
     assert(errTextA.includes('invalid arguments'), `Expected invalid arguments preserved, got: ${errTextA}`);
     assert(errTextA.includes('timeout_secs'), `Expected timeout_secs preserved, got: ${errTextA}`);
-    assert(!errTextA.includes('Request timed out. Please try again.'), `Structured 400 must not be rewritten as timeout: ${errTextA}`);
+    assert(!errTextA.includes('may still be running'), `Structured 400 must not acquire timeout guidance: ${errTextA}`);
 
     const preB = document.createElement('pre');
     preB.setAttribute('data-block-id', 'err400-b');
@@ -1157,7 +1154,8 @@ async function main() {
     await sleep(60);
 
     const errTextB = document.querySelector('.function-block[data-block-id="err400-b"] .function-result-error')?.textContent || '';
-    assert(errTextB.includes('Request timed out. Please try again.'), `Plain timeout must still map to friendly message, got: ${errTextB}`);
+    assert(errTextB.includes('webcodex.run_shell') && errTextB.includes('Check its status or output before retrying.'),
+      `A timeout must identify the tool and tell the user how to check its outcome, got: ${errTextB}`);
 
     const preC = document.createElement('pre');
     preC.setAttribute('data-block-id', 'err-unknown-c');
@@ -5752,6 +5750,7 @@ async function main() {
       isReady: () => true,
       callTool: async (_name: string, args: any) => {
         if (args?.command === 'plain-400') throw new Error('HTTP 400 Bad Request');
+        if (args?.command === 'slow-tool') throw new Error('MCP error -32001: Request timed out');
         if (args?.command === 'business-error') {
           return { content: [{ type: 'text', text: 'business failure 400 Unknown tool' }], isError: true };
         }
@@ -5793,6 +5792,15 @@ async function main() {
     await waitFor(() => page.sentMessages.length >= 3, 9000, 'success-text result was not sent');
     assert(page.sentMessages[2].includes('Unknown tool 400 invalid arguments'), 'success text must be preserved');
     assert(!page.sentMessages[2].includes(expectedInstructions!), 'success text must not trigger full instructions');
+
+    appendSentUserBubble(page.sentMessages[2]);
+    const timedOut = appendJsonlCard('tool-timeout', 'webcodex.run_shell', 4, { project: '~p1', command: 'slow-tool' });
+    assert(renderFunctionCall(timedOut.pre, { current: false }) === true, 'timeout card must render');
+    await waitFor(() => page.sentMessages.length >= 4, 9000, 'timeout result was not sent');
+    const sent = page.sentMessages[3];
+    assert(sent.includes('MCP error -32001') && sent.includes('Check its status or output before retrying.'),
+      'the submitted result must retain the upstream timeout and tell the model to check the outcome');
+    assert(!sent.includes(expectedInstructions!), 'a timeout must not trigger full instructions');
   });
 
   // Test: a mixed success + invalid-arguments batch preserves the successful result, corrects only
@@ -6251,6 +6259,1010 @@ async function main() {
     await sleep(500);
     assert(page.sentMessages.length === 0, 'manual recovery must not send into another conversation');
     assert(!inputChips.hasChipKey(GEMINI_RECOVERY_INSTRUCTIONS_KEY), 'navigation must not stage instructions');
+  });
+
+  // Test: tool results quoting `<system>` / SuperAssistant markers must stay Tool result cards,
+  // ordinary prompts mentioning `<system>` must stay untouched, and genuine instructions/recovery
+  // messages must still fold cleanly without leaking Gemini screen-reader mirrors or stray `---`.
+  await runTest('Tool results and ordinary prompts mentioning <system> are not misclassified as MCP context', async () => {
+    window.__setMockPath('/app/fg-system-tag-regression');
+    document.body.innerHTML = '';
+
+    // 1) Exact reported Gemini structure: truncated screen-reader heading + multi-call lines
+    // where call 2 output quotes literal `<system>` (and another case quoting SuperAssistant markers).
+    const buildGeminiSavedBubble = (labelPreview: string, lines: string[]): HTMLElement => {
+      const bubble = document.createElement('user-query');
+      const qc = document.createElement('div');
+      qc.className = 'query-content';
+      const queryText = document.createElement('div');
+      queryText.className = 'query-text';
+      const label = document.createElement('h5');
+      label.className = 'cdk-visually-hidden screen-reader-user-query-label';
+      const speaker = document.createElement('span');
+      speaker.textContent = '你说';
+      label.append(speaker, ' ' + labelPreview);
+      queryText.appendChild(label);
+      for (const line of lines) {
+        const p = document.createElement('p');
+        p.className = 'query-text-line';
+        const part = document.createElement(line ? 'span' : 'br');
+        if (line) part.textContent = line;
+        p.appendChild(part);
+        queryText.appendChild(p);
+      }
+      qc.appendChild(queryText);
+      bubble.appendChild(qc);
+      document.body.appendChild(bubble);
+      return qc;
+    };
+
+    const reportedQc = buildGeminiSavedBubble(
+      '---\n<function_result call_id="1">\n8970f27 release: v0.2.8 Gemini tool-error recovery and Windows Web…',
+      [
+        '---',
+        '<function_result call_id="1">',
+        '8970f27 release: v0.2.8 Gemini tool-error recovery and Windows WebCodex launcher fix',
+        '</function_result>',
+        '<function_result call_id="2">',
+        '==> query 1',
+        'mcp-superassistant-g/CUSTOMIZATIONS.en.md:118: matches full normalized prompt variants (including `<br>` line breaks, literal `<system>`, and folded system/reminder cards)',
+        '</function_result>',
+      ],
+    );
+    assert(renderFunctionResult(reportedQc, { current: false }) === true, 'multi-call result quoting <system> must fold');
+    assert(reportedQc.querySelector('.system-message-container') === null, 'tool result quoting <system> must NOT fold as MCP SuperAssistant context');
+    assert(reportedQc.querySelector('.function-result-container') !== null, 'tool result quoting <system> must render as Tool result card');
+    reportedQc.querySelector<HTMLButtonElement>('.expand-button')!.click();
+    const reportedText = reportedQc.querySelector<HTMLElement>('.function-result-content')?.textContent || '';
+    const reportedCallIds = Array.from(reportedQc.querySelectorAll('.function-result-content .call-id')).map(el => el.textContent);
+    assert(reportedCallIds.join(',') === '1,2', `expected both call ids 1,2, got ${reportedCallIds.join(',')}`);
+    assert(reportedText.includes('literal `<system>`'), `expanded result must preserve literal <system>, got ${reportedText}`);
+    assert(!reportedText.includes('你说') && !reportedText.includes('Web…'), `screen-reader mirror must be stripped, got ${reportedText}`);
+
+    // 2) Tool results whose bodies quote literal `</function_result>` and SuperAssistant markers
+    // must stay Tool result cards without truncating trailing output after the literal closing tag.
+    const quotedMarkersQc = buildGeminiSavedBubble(
+      '---\n<function_result call_id="1">\nfunctionResult.ts:20…',
+      [
+        '---',
+        '<function_result call_id="1">',
+        "functionResult.ts:20: const FUNCTION_RESULT_CLOSE_TAG = '</function_result>';",
+        "functionResult.ts:468: [MCP SuperAssistant reminder] and [SuperAssistant tools — provided by the user's browser extension]",
+        'CALL_1_TAIL_MUST_SURVIVE',
+        '</function_result>',
+        '<function_result call_id="2">',
+        'line mentioning </function_result> in the middle',
+        'CALL_2_TAIL_MUST_SURVIVE',
+        '</function_result>',
+      ],
+    );
+    assert(renderFunctionResult(quotedMarkersQc, { current: false }) === true, 'tool result quoting SuperAssistant markers must fold');
+    assert(quotedMarkersQc.querySelector('.system-message-container') === null, 'quoted markers inside tool result must NOT become system context card');
+    assert(quotedMarkersQc.querySelector('.function-result-container') !== null, 'quoted markers inside tool result must stay Tool result card');
+    quotedMarkersQc.querySelector<HTMLButtonElement>('.expand-button')!.click();
+    const quotedMarkersText = quotedMarkersQc.querySelector<HTMLElement>('.function-result-content')?.textContent || '';
+    const quotedCallIds = Array.from(quotedMarkersQc.querySelectorAll('.function-result-content .call-id')).map(el => el.textContent);
+    assert(quotedCallIds.join(',') === '1,2', `expected both call ids 1,2 when quoting </function_result>, got ${quotedCallIds.join(',')}`);
+    assert(
+      quotedMarkersText.includes("'</function_result>';") && quotedMarkersText.includes('CALL_1_TAIL_MUST_SURVIVE'),
+      `call 1 trailing text after literal </function_result> must survive, got: ${quotedMarkersText}`,
+    );
+    assert(
+      quotedMarkersText.includes('line mentioning </function_result> in the middle') && quotedMarkersText.includes('CALL_2_TAIL_MUST_SURVIVE'),
+      `call 2 trailing text after literal </function_result> must survive, got: ${quotedMarkersText}`,
+    );
+
+    // 2b) Markdown host converting `---` to `<hr>` (so textContent has `<user note><function_result ...>`)
+    // with two consecutive tool results must keep BOTH call 1 and call 2 (even if call 1 quotes `</function_result>`).
+    const hrTwoResultsQc = document.createElement('div');
+    hrTwoResultsQc.className = 'query-content';
+    hrTwoResultsQc.innerHTML =
+      '<p>User note</p><hr>' +
+      '<p>&lt;function_result call_id="1"&gt;const tag = \'&lt;/function_result&gt;\';\nHR_CALL_1_TAIL&lt;/function_result&gt;</p>' +
+      '<p>&lt;function_result call_id="2"&gt;HR_CALL_2_BODY&lt;/function_result&gt;</p>';
+    document.body.appendChild(hrTwoResultsQc);
+    assert(renderFunctionResult(hrTwoResultsQc, { current: false }) === true, 'two results after Markdown <hr> must fold');
+    assert(hrTwoResultsQc.querySelector('.function-result-container') !== null, 'two results after Markdown <hr> must render as Tool result card');
+    hrTwoResultsQc.querySelector<HTMLButtonElement>('.expand-button')!.click();
+    const hrCallIds = Array.from(hrTwoResultsQc.querySelectorAll('.function-result-content .call-id')).map(el => el.textContent);
+    const hrText = hrTwoResultsQc.querySelector<HTMLElement>('.function-result-content')?.textContent || '';
+    assert(hrCallIds.join(',') === '1,2', `expected both call ids 1,2 after Markdown <hr>, got ${hrCallIds.join(',')}`);
+    assert(hrText.includes('HR_CALL_1_TAIL') && hrText.includes('HR_CALL_2_BODY'), `expected both bodies after Markdown <hr>, got: ${hrText}`);
+
+    // 3) Ordinary user prompts mentioning <system> / </system> / <SYSTEM> must stay untouched
+    for (const prompt of [
+      '帮我改一下这个 <system> 提示词',
+      'Explain why </system> fails in this XML file',
+      '<SYSTEM>\nYou are a helpful translator.\n</SYSTEM>',
+    ]) {
+      const plainQc = document.createElement('div');
+      plainQc.className = 'query-content';
+      plainQc.textContent = prompt;
+      document.body.appendChild(plainQc);
+      assert(renderFunctionResult(plainQc, { current: false }) === false, `ordinary prompt must NOT fold: ${prompt}`);
+      assert(plainQc.querySelector('.system-message-container') === null, `ordinary prompt must not render system card: ${prompt}`);
+      assert(plainQc.textContent === prompt, `ordinary prompt text must stay untouched: ${prompt}`);
+    }
+
+    // 4) Genuine user prompt mentioning `<system>` + appended Compact instructions (<hr> without `---`)
+    const compactWithUserSystem = document.createElement('div');
+    compactWithUserSystem.className = 'query-content';
+    compactWithUserSystem.innerHTML =
+      '<p>请帮我审查这个 &lt;system&gt; 提示词</p><hr><p>[SuperAssistant tools — provided by the user\'s browser extension]\n<system>\nYou have real tools via MCP SuperAssistant.\n</system></p>';
+    document.body.appendChild(compactWithUserSystem);
+    assert(renderFunctionResult(compactWithUserSystem, { current: false }) === true, 'real compact instructions must fold');
+    assert(
+      compactWithUserSystem.querySelector('.system-message-user-text')?.textContent?.trim() === '请帮我审查这个 <system> 提示词',
+      `user prompt containing <system> must stay intact, got: ${compactWithUserSystem.querySelector('.system-message-user-text')?.textContent}`,
+    );
+    assert(
+      compactWithUserSystem.querySelector('.system-message-content')?.textContent?.startsWith('[SuperAssistant tools'),
+      'folded system content must start at [SuperAssistant tools',
+    );
+
+    // 5) Genuine Full JSON instructions (`[SuperAssistant Operational Instructions]`) with `<hr>`
+    const fullJsonQc = document.createElement('div');
+    fullJsonQc.className = 'query-content';
+    fullJsonQc.innerHTML =
+      '<p>Inspect repo</p><hr><p>[SuperAssistant Operational Instructions][IMPORTANT]\n<system>\nYou are SuperAssistant.\n<\\system></p>';
+    document.body.appendChild(fullJsonQc);
+    assert(renderFunctionResult(fullJsonQc, { current: false }) === true, 'full JSON instructions must fold');
+    assert(
+      fullJsonQc.querySelector('.system-message-user-text')?.textContent?.trim() === 'Inspect repo',
+      `full JSON user prompt must not leak header, got: ${fullJsonQc.querySelector('.system-message-user-text')?.textContent}`,
+    );
+    assert(
+      fullJsonQc.querySelector('.system-message-content')?.textContent?.startsWith('[SuperAssistant Operational Instructions]'),
+      'full JSON folded content must start at operational instructions header',
+    );
+
+    // 6) Genuine Gemini recovery bubble (instructions + error `<function_result>`) with screen-reader mirror
+    const recoveryQc = buildGeminiSavedBubble(
+      '---\n[SuperAssistant tools — provided by the user\'s browser extension]…',
+      [
+        '---',
+        '[SuperAssistant tools — provided by the user\'s browser extension]',
+        '<system>',
+        'You have real tools via MCP SuperAssistant.',
+        '</system>',
+        GEMINI_RECOVERY_NOTE_TEXT,
+        '<function_result call_id="1">',
+        'ERROR: Unknown tool "webcodex.read_file".',
+        '</function_result>',
+      ],
+    );
+    assert(renderFunctionResult(recoveryQc, { current: false }) === true, 'Gemini recovery bubble must fold');
+    assert(recoveryQc.querySelector('.system-message-container') !== null, 'Gemini recovery bubble must render as system context card');
+    assert(recoveryQc.querySelector('.system-message-user-text') === null, 'recovery bubble with leading --- must not render stray divider or mirror text');
+    const recoveryBody = recoveryQc.querySelector('.system-message-content')?.textContent || '';
+    assert(recoveryBody.includes('[SuperAssistant tools') && recoveryBody.includes('Unknown tool "webcodex.read_file"'), 'recovery card must keep instructions and error result');
+    assert(!recoveryBody.includes('你说'), 'recovery card must strip Gemini screen-reader mirror');
+
+    // 6b) Pure Gemini MCP Instructions and MCP Reminder bubbles (without <function_result>) must also
+    // strip the truncated screen-reader heading, preserve user line breaks, and strip the `---` divider.
+    const instructionsBubbleQc = buildGeminiSavedBubble(
+      '测试文字，不用管：\n  3. 找 adb\n  4. 连接模拟器 + 跑自检\n  看...',
+      [
+        '测试文字，不用管：',
+        '3. 找 adb',
+        '4. 连接模拟器 + 跑自检',
+        '看到「环境自检通过」就可以往下走。',
+        '',
+        '---',
+        "[SuperAssistant tools — provided by the user's browser extension]",
+        '<system>',
+        'You have real tools via MCP SuperAssistant.',
+        '</system>',
+      ],
+    );
+    assert(renderFunctionResult(instructionsBubbleQc, { current: false }) === true, 'Gemini instructions bubble must fold');
+    assert(instructionsBubbleQc.querySelector('.system-message-container') !== null, 'Gemini instructions bubble must render system context card');
+    const instructionsUserText = instructionsBubbleQc.querySelector('.system-message-user-text')?.textContent || '';
+    assert(
+      !instructionsUserText.includes('你说') && !instructionsUserText.includes('看...'),
+      `Gemini instructions bubble must strip screen-reader heading, got: ${JSON.stringify(instructionsUserText)}`,
+    );
+    assert(
+      instructionsUserText.split('测试文字，不用管：').length - 1 === 1,
+      `Gemini instructions bubble must not duplicate user text, got: ${JSON.stringify(instructionsUserText)}`,
+    );
+    assert(
+      instructionsUserText.includes('3. 找 adb\n4. 连接模拟器 + 跑自检\n看到「环境自检通过」就可以往下走。'),
+      `Gemini instructions bubble must preserve user paragraph line breaks, got: ${JSON.stringify(instructionsUserText)}`,
+    );
+    assert(
+      !instructionsUserText.includes('---'),
+      `Gemini instructions bubble must strip trailing --- divider, got: ${JSON.stringify(instructionsUserText)}`,
+    );
+    const instructionsCardBody = instructionsBubbleQc.querySelector('.system-message-content')?.textContent || '';
+    assert(
+      instructionsCardBody.startsWith('[SuperAssistant tools'),
+      `Gemini instructions card body must start at header, got: ${JSON.stringify(instructionsCardBody)}`,
+    );
+
+    const reminderBubbleQc = buildGeminiSavedBubble(
+      '第一行提问\n第二行补充…',
+      [
+        '第一行提问',
+        '第二行补充',
+        '',
+        '---',
+        '[MCP SuperAssistant reminder]',
+        'Emit raw JSONL tool calls.',
+      ],
+    );
+    assert(renderFunctionResult(reminderBubbleQc, { current: false }) === true, 'Gemini reminder bubble must fold');
+    const reminderUserText = reminderBubbleQc.querySelector('.system-message-user-text')?.textContent || '';
+    assert(
+      reminderUserText === '第一行提问\n第二行补充',
+      `Gemini reminder bubble must strip mirror, preserve newlines, and remove ---, got: ${JSON.stringify(reminderUserText)}`,
+    );
+    assert(
+      (reminderBubbleQc.querySelector('.system-message-content')?.textContent || '').startsWith('[MCP SuperAssistant reminder]'),
+      'Gemini reminder card body must start at reminder header',
+    );
+
+    // 7) Chip label heuristic when source is omitted (manual card Insert vs sidebar Insert vs plain text)
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+    assert(
+      await adapter.insertText('<function_result call_id="2">\nliteral `<system>` output\n</function_result>'),
+      'manual tool-result insert must be captured as chip',
+    );
+    const chipLabels = () =>
+      Array.from(
+        document.getElementById('mcp-input-chips-host')?.shadowRoot?.querySelectorAll('.chip-label') ?? [],
+      ).map(el => el.textContent?.trim() || '');
+    let labels = chipLabels();
+    assert(
+      labels.length === 1 && /#2\b/.test(labels[0]),
+      `tool result containing <system> without explicit source must label as tool result #2, got ${JSON.stringify(labels)}`,
+    );
+
+    inputChips.teardown();
+    assert(
+      await adapter.insertText('[SuperAssistant Operational Instructions][IMPORTANT]\n\n<system>\nYou are SuperAssistant.\n<\\system>'),
+      'sidebar full instructions without explicit source must be captured as chip',
+    );
+    labels = chipLabels();
+    assert(
+      labels.length === 1 && (labels[0] === 'MCP Instructions' || labels[0] === 'MCP指令'),
+      `full instructions without explicit source must label as MCP Instructions, got ${JSON.stringify(labels)}`,
+    );
+
+    inputChips.teardown();
+    assert(
+      await adapter.insertText('Here is a snippet with <system>tag</system>'),
+      'plain snippet with <system> without explicit source must be captured as chip',
+    );
+    labels = chipLabels();
+    assert(
+      labels.length === 1 && labels[0] !== 'MCP Instructions' && labels[0] !== 'MCP指令',
+      `plain snippet with <system> must NOT label as MCP Instructions, got ${JSON.stringify(labels)}`,
+    );
+    void page;
+  });
+
+  // Test: Locale-agnostic and icon-only Gemini Send controls (auto-submit, chip interception, turn gate)
+  await runTest('Gemini auto-submit, chip interception, and turn gate support non-EN/ZH locales and icon-only controls', async () => {
+    const makeStyledBtn = (opts: {
+      ariaLabel?: string;
+      className?: string;
+      iconFont?: string;
+      iconText?: string;
+      svgOnly?: boolean;
+      disabled?: boolean;
+    }): HTMLButtonElement => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      if (opts.className) btn.className = opts.className;
+      if (opts.ariaLabel !== undefined) btn.setAttribute('aria-label', opts.ariaLabel);
+      if (opts.disabled) {
+        btn.disabled = true;
+        btn.setAttribute('aria-disabled', 'true');
+      }
+      Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      if (opts.iconFont || opts.iconText) {
+        const icon = document.createElement('mat-icon');
+        icon.className = 'mat-icon';
+        if (opts.iconFont) icon.setAttribute('fonticon', opts.iconFont);
+        if (opts.iconText) icon.textContent = opts.iconText;
+        btn.appendChild(icon);
+      } else if (opts.svgOnly) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        btn.appendChild(svg);
+      }
+      return btn;
+    };
+
+    const mountCustomComposer = (opts: {
+      sendBtn: HTMLButtonElement;
+      siblings?: HTMLButtonElement[];
+      wrapSendSlot?: boolean;
+    }) => {
+      document.body.innerHTML = '';
+      const container = document.createElement('div');
+      container.className = 'input-area-container';
+      const inputArea = document.createElement('div');
+      inputArea.className = 'input-area';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      const p = document.createElement('p');
+      editor.appendChild(p);
+
+      const sentMessages: string[] = [];
+      const siblingClicks: string[] = [];
+      const syncSend = () => {
+        const hasText = (editor.textContent || '').trim().length > 0;
+        opts.sendBtn.disabled = !hasText;
+        if (hasText) opts.sendBtn.removeAttribute('aria-disabled');
+        else opts.sendBtn.setAttribute('aria-disabled', 'true');
+      };
+      editor.addEventListener('input', syncSend);
+      opts.sendBtn.addEventListener('click', () => {
+        if (opts.sendBtn.disabled) return;
+        sentMessages.push(editor.textContent || '');
+        editor.innerHTML = '<p><br></p>';
+        syncSend();
+      });
+      for (const sib of opts.siblings ?? []) {
+        sib.addEventListener('click', () => {
+          siblingClicks.push(sib.getAttribute('aria-label') || sib.querySelector('mat-icon')?.getAttribute('fonticon') || 'sibling');
+        });
+      }
+
+      syncSend();
+      inputArea.append(editor, ...(opts.siblings ?? []));
+      if (opts.wrapSendSlot) {
+        const slot = document.createElement('div');
+        slot.className = 'send-button-container';
+        slot.appendChild(opts.sendBtn);
+        inputArea.appendChild(slot);
+      } else {
+        inputArea.appendChild(opts.sendBtn);
+      }
+      container.appendChild(inputArea);
+      document.body.appendChild(container);
+      return { editor, sentMessages, siblingClicks };
+    };
+
+    // 1) French Envoyer without .send-button class + enabled French non-send siblings
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-fr');
+      const sendBtn = makeStyledBtn({ ariaLabel: 'Envoyer', className: 'mdc-icon-button' });
+      const siblings = [
+        makeStyledBtn({ ariaLabel: 'Micro', className: 'mdc-icon-button', iconFont: 'mic' }),
+        makeStyledBtn({ ariaLabel: 'Importer des fichiers', className: 'mdc-icon-button', iconFont: 'attach_file' }),
+        makeStyledBtn({ ariaLabel: 'Outils', className: 'mdc-icon-button', iconFont: 'tune' }),
+      ];
+      const page = mountCustomComposer({ sendBtn, siblings });
+      const adapter = setupGeminiAdapter();
+
+      await adapter.insertText('<function_result call_id="81">\nbonjour\n</function_result>', { source: 'tool-result' });
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 700 });
+      assert(sent === true, 'French Envoyer without .send-button class must submit');
+      assert(page.sentMessages.length === 1 && page.sentMessages[0].includes('bonjour'), 'French auto-submit must send payload once');
+      assert(page.siblingClicks.length === 0, `Non-send siblings must never be clicked, got ${JSON.stringify(page.siblingClicks)}`);
+
+      // Manual click with pending Remind chip must intercept and flush via matchesNativeSendControl
+      page.editor.querySelector('p')!.textContent = 'Question FR';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      assert(adapter.matchesNativeSendControl(sendBtn) === true, 'matchesNativeSendControl must match French Envoyer');
+      assert(adapter.matchesNativeSendControl(siblings[0]) === false, 'matchesNativeSendControl must reject French Micro');
+      await adapter.insertText('[MCP SuperAssistant reminder]\nUse JSONL.', { source: 'instructions', label: 'MCP Reminder' });
+      clickTrusted(sendBtn);
+      await waitFor(() => page.sentMessages.length === 2, 2500, 'Manual click on French Envoyer must flush chip and send once');
+      assert(
+        page.sentMessages[1].includes('Question FR') && page.sentMessages[1].includes('[MCP SuperAssistant reminder]'),
+        'Manual French send must merge draft and pending chip',
+      );
+
+      // Manual click on French Envoyer must arm geminiTurnGate so the reply card auto-executes
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+      page.editor.querySelector('p')!.textContent = 'Run FR tool';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      clickTrusted(sendBtn);
+      const { pre } = appendJsonlCard('fr-turn-1', 'run_shell', 82, { command: 'echo fr' });
+      assert(renderFunctionCall(pre, { current: false }) === true, 'French turn card must render');
+      await waitFor(() => execCount === 1, 2000, 'French Envoyer click must arm geminiTurnGate and auto-execute card');
+    }
+
+    // 2) Japanese, Korean, German, Spanish labels without .send-button class
+    for (const [locale, label] of [
+      ['ja', '送信'],
+      ['ko', '전송'],
+      ['de', 'Nachricht senden'],
+      ['es', 'Enviar mensaje'],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath(`/app/chat-${locale}`);
+      const sendBtn = makeStyledBtn({ ariaLabel: label, className: 'mdc-icon-button' });
+      const page = mountCustomComposer({ sendBtn });
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText(`<function_result call_id="83">\n${locale}-ok\n</function_result>`, { source: 'tool-result' });
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 700 });
+      assert(sent === true && page.sentMessages.length === 1, `Locale ${locale} (${label}) must auto-submit`);
+    }
+
+    // 3) Icon-only controls (fonticon="send", fonticon="arrow_upward", text "north", and .send-button-container SVG slot)
+    for (const [caseName, btnOpts, wrapSendSlot] of [
+      ['mat-icon fonticon=send', { ariaLabel: 'Wyslij', className: 'mdc-icon-button', iconFont: 'send' }, false],
+      ['mat-icon fonticon=arrow_upward', { className: 'mdc-icon-button', iconFont: 'arrow_upward' }, false],
+      ['mat-icon text north', { className: 'mdc-icon-button', iconText: 'north' }, false],
+      ['send-button-container svg slot', { ariaLabel: 'Wyslij', className: 'mdc-icon-button', svgOnly: true }, true],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-icon-only');
+      const sendBtn = makeStyledBtn(btnOpts);
+      const siblings = [
+        makeStyledBtn({ className: 'mdc-icon-button', iconFont: 'add' }),
+        makeStyledBtn({ className: 'mdc-icon-button', iconFont: 'mic' }),
+        makeStyledBtn({ className: 'mdc-icon-button', iconFont: 'graphic_eq' }),
+        makeStyledBtn({ className: 'mdc-icon-button', iconFont: 'attach_file' }),
+      ];
+      const page = mountCustomComposer({ sendBtn, siblings, wrapSendSlot });
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText(`<function_result call_id="84">\n${caseName}\n</function_result>`, { source: 'tool-result' });
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 700 });
+      assert(sent === true && page.sentMessages.length === 1, `${caseName} must auto-submit`);
+      assert(page.siblingClicks.length === 0, `${caseName} must not click icon-only siblings: ${JSON.stringify(page.siblingClicks)}`);
+
+      // Nested icon child click matching
+      page.editor.querySelector('p')!.textContent = 'Nested click check';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      const nestedChild = sendBtn.firstElementChild ?? sendBtn;
+      assert(adapter.matchesNativeSendControl(nestedChild) === true, `${caseName} nested icon must match native send control`);
+      assert(adapter.matchesNativeSendControl(siblings[1].firstElementChild) === false, 'Mic icon child must not match send control');
+    }
+
+    // 4) Negative control: arrow_upward button OUTSIDE composer (e.g. scroll-to-top) must NOT arm geminiTurnGate
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-outside-icon');
+      const sendBtn = makeStyledBtn({ ariaLabel: 'Send message', className: 'send-button', iconFont: 'send' });
+      mountCustomComposer({ sendBtn });
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+
+      const scrollTopBtn = makeStyledBtn({ className: 'scroll-top-btn', iconFont: 'arrow_upward' });
+      document.body.appendChild(scrollTopBtn);
+      clickTrusted(scrollTopBtn);
+
+      const { pre } = appendJsonlCard('outside-arrow-1', 'run_shell', 85, { command: 'echo should-not-run' });
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Static card should render');
+      await sleep(500);
+      assert(execCount === 0, `Non-composer arrow_upward button must not arm turn gate, got ${execCount}`);
+    }
+  });
+
+  // Test: Locale-agnostic and icon-based Stop control detection in both adapter and turn gate
+  await runTest('Gemini detects locale-agnostic and icon-based Stop controls without clicking Stop as Send', async () => {
+    for (const [caseName, stopLabel, buildStopIcon] of [
+      [
+        'French Stop reusing .send-button with mat-icon stop',
+        'Arrêter la réponse',
+        () => {
+          const icon = document.createElement('mat-icon');
+          icon.className = 'mat-icon';
+          icon.setAttribute('fonticon', 'stop');
+          return icon;
+        },
+      ],
+      [
+        'Unlisted-locale Stop reusing .send-button with .stop-icon',
+        'Zatrzymaj generowanie',
+        () => {
+          const div = document.createElement('div');
+          div.className = 'blue-circle stop-icon';
+          return div;
+        },
+      ],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-stop-i18n');
+      document.body.innerHTML = '';
+      const container = document.createElement('div');
+      container.className = 'input-area-container';
+      const inputArea = document.createElement('div');
+      inputArea.className = 'input-area';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.innerHTML = '<p><br></p>';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+
+      let stopMode = true;
+      let stopClicks = 0;
+      const sentMessages: string[] = [];
+
+      const syncBtn = () => {
+        btn.textContent = '';
+        btn.className = 'mdc-icon-button send-button';
+        if (stopMode) {
+          btn.setAttribute('aria-label', stopLabel);
+          btn.disabled = false;
+          btn.removeAttribute('aria-disabled');
+          btn.appendChild(buildStopIcon());
+        } else {
+          btn.setAttribute('aria-label', 'Envoyer');
+          const icon = document.createElement('mat-icon');
+          icon.className = 'mat-icon';
+          icon.setAttribute('fonticon', 'send');
+          btn.appendChild(icon);
+          const hasText = (editor.textContent || '').trim().length > 0;
+          btn.disabled = !hasText;
+          if (hasText) btn.removeAttribute('aria-disabled');
+          else btn.setAttribute('aria-disabled', 'true');
+        }
+      };
+
+      editor.addEventListener('input', syncBtn);
+      btn.addEventListener('click', () => {
+        if (stopMode) {
+          stopClicks++;
+          return;
+        }
+        if (btn.disabled) return;
+        sentMessages.push(editor.textContent || '');
+        editor.innerHTML = '<p><br></p>';
+        syncBtn();
+      });
+
+      syncBtn();
+      inputArea.append(editor, btn);
+      container.appendChild(inputArea);
+      document.body.appendChild(container);
+
+      const adapter = setupGeminiAdapter();
+      assert(adapter.isGenerating() === true, `${caseName}: isGenerating must be true`);
+      assert(hasVisibleGeminiStopControl() === true, `${caseName}: hasVisibleGeminiStopControl must be true`);
+      assert(adapter.matchesNativeSendControl(btn) === false, `${caseName}: Stop button must never match native Send`);
+
+      await adapter.insertText('<function_result call_id="86">\nwaited-cleanly\n</function_result>', { source: 'tool-result' });
+      setTimeout(() => {
+        stopMode = false;
+        syncBtn();
+      }, 300);
+
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 1500 });
+      assert(sent === true, `${caseName}: submitForm must wait for Stop and then send`);
+      assert(stopClicks === 0, `${caseName}: Stop control must never be clicked, got ${stopClicks}`);
+      assert(sentMessages.length === 1 && sentMessages[0].includes('waited-cleanly'), `${caseName}: payload must be sent once`);
+
+      // Hidden stop icon sibling inside Send button must NOT falsely report Stop
+      const hiddenStop = document.createElement('mat-icon');
+      hiddenStop.className = 'mat-icon';
+      hiddenStop.setAttribute('fonticon', 'stop');
+      hiddenStop.style.display = 'none';
+      btn.appendChild(hiddenStop);
+      assert(adapter.isGenerating() === false, `${caseName}: hidden stop icon must not report generating`);
+      assert(hasVisibleGeminiStopControl() === false, `${caseName}: hidden stop icon must not trigger turn-gate stop check`);
+    }
+
+    // Live-streaming card with icon-only Stop control (no EN/ZH label) auto-executes via turn gate
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-live-icon-stop');
+      document.body.innerHTML = '';
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+
+      const container = document.createElement('div');
+      container.className = 'input-area-container';
+      const inputArea = document.createElement('div');
+      inputArea.className = 'input-area';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.innerHTML = '<p><br></p>';
+
+      const iconStop = document.createElement('button');
+      iconStop.type = 'button';
+      iconStop.className = 'mdc-icon-button';
+      iconStop.setAttribute('aria-label', 'Arrêter la réponse');
+      Object.assign(iconStop.style, { width: '36px', height: '36px', display: 'inline-block' });
+      const stopMat = document.createElement('mat-icon');
+      stopMat.setAttribute('fonticon', 'stop');
+      iconStop.appendChild(stopMat);
+      inputArea.append(editor, iconStop);
+      container.appendChild(inputArea);
+      document.body.appendChild(container);
+
+      const mr = document.createElement('model-response');
+      const pre = makeJsonlPre('live-icon-stop-1', 'run_shell', 87, 'echo live-fr', false);
+      mr.appendChild(pre);
+      document.body.appendChild(mr);
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Streaming card must render');
+      pre.textContent = makeJsonlPre('live-icon-stop-1', 'run_shell', 87, 'echo live-fr', true).textContent;
+      iconStop.remove();
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Completed streaming card must render');
+      await waitFor(() => execCount === 1, 2000, 'Icon-only Stop control must let live-streamed card auto-execute');
+    }
+  });
+
+  // Test: Quill <p>-split line normalization survives submitForm & chip restore while real user edits still abort
+  await runTest('Gemini submitForm and chip restore survive Quill <p>-split line normalization while still aborting real edits', async () => {
+    const splitIntoQuillParagraphs = (editor: HTMLElement) => {
+      const raw = editor.textContent || '';
+      editor.textContent = '';
+      for (const line of raw.split('\n')) {
+        const p = document.createElement('p');
+        if (line.length === 0) {
+          p.appendChild(document.createElement('br'));
+        } else {
+          p.textContent = line;
+        }
+        editor.appendChild(p);
+      }
+    };
+
+    // 1) Multi-line tool result split by Quill into <p> elements (with <p><br></p> blank lines) must submit
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-quill-p-split');
+      const page = mountGeminiDom();
+      page.editor.innerHTML = '<p><br></p>';
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText('<function_result call_id="90">\nLine A\n\nLine B\n</function_result>', { source: 'tool-result' });
+
+      page.editor.addEventListener('input', () => {
+        setTimeout(() => splitIntoQuillParagraphs(page.editor), 50);
+      }, { once: true });
+
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 800 });
+      assert(sent === true, 'submitForm must survive Quill <p>-split multi-line normalization');
+      assert(page.sentMessages.length === 1, `Expected 1 sent message after Quill <p> split, got ${page.sentMessages.length}`);
+      assert(
+        page.sentMessages[0].includes('Line A') && page.sentMessages[0].includes('Line B'),
+        'Sent payload after Quill <p> split must keep all lines',
+      );
+    }
+
+    // 2) Negative control: real user edit after Quill splits <p> must still abort submitForm
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-quill-p-edit');
+      const page = mountGeminiDom();
+      page.editor.innerHTML = '<p><br></p>';
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText('<function_result call_id="91">\nLine A\nLine B\n</function_result>', { source: 'tool-result' });
+
+      page.editor.addEventListener('input', () => {
+        setTimeout(() => {
+          splitIntoQuillParagraphs(page.editor);
+          const lastP = page.editor.querySelector('p:last-of-type');
+          if (lastP) lastP.textContent = `${lastP.textContent || ''} edited by user`;
+        }, 50);
+      }, { once: true });
+
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 800 });
+      assert(sent === false, 'Real user edit after Quill <p> split must still abort submitForm');
+      assert(page.sentMessages.length === 0, 'Edited multi-paragraph draft must not be sent');
+    }
+
+    // 3) Chip restore guard: when submit fails AFTER Quill splits flushed multi-line chip into <p>, chips must NOT duplicate-restore
+    {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-quill-chip-restore');
+      const page = mountGeminiDom();
+      page.editor.innerHTML = '<p>User intro</p>';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText('Chunk 1\n\nChunk 2', { source: 'instructions', label: 'MCP Reminder' });
+
+      // On flush input: Quill splits lines into <p> AND Send button disappears so submitForm returns false
+      page.editor.addEventListener('input', () => {
+        setTimeout(() => {
+          splitIntoQuillParagraphs(page.editor);
+          page.btn.style.display = 'none';
+        }, 40);
+      }, { once: true });
+
+      clickTrusted(page.btn);
+      await sleep(4800);
+      assert(page.sentMessages.length === 0, 'Hidden send button should not send');
+      assert(
+        inputChips.hasPendingChips() === false,
+        'Flushed multi-line chip already split into Quill <p> lines must not be duplicate-restored',
+      );
+    }
+  });
+
+  // Test: Out-of-composer send icon / dialog buttons and sidebar media pause controls must never trigger tool execution
+  await runTest('Out-of-composer send icons and sidebar media pause buttons do not arm Gemini turn gate or trigger auto-execute', async () => {
+    const mountIdleComposer = () => {
+      document.body.innerHTML = '';
+      const container = document.createElement('div');
+      container.className = 'input-area-container';
+      const inputArea = document.createElement('div');
+      inputArea.className = 'input-area';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.innerHTML = '<p><br></p>';
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'mdc-icon-button send-button';
+      sendBtn.disabled = true;
+      sendBtn.setAttribute('aria-disabled', 'true');
+      Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      const sendIcon = document.createElement('mat-icon');
+      sendIcon.setAttribute('fonticon', 'send');
+      sendBtn.appendChild(sendIcon);
+      inputArea.append(editor, sendBtn);
+      container.appendChild(inputArea);
+      document.body.appendChild(container);
+      return { container, editor, sendBtn };
+    };
+
+    // 1) Independent modal / popup send icon buttons (including ligature text <mat-icon>send</mat-icon> and modal form) must not arm turn gate
+    for (const [caseName, buildPopup] of [
+      [
+        'dialog with <mat-icon>send</mat-icon> text ligature',
+        () => {
+          const dlg = document.createElement('div');
+          dlg.setAttribute('role', 'dialog');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+          const icon = document.createElement('mat-icon');
+          icon.textContent = 'send';
+          btn.appendChild(icon);
+          dlg.appendChild(btn);
+          return { host: dlg, btn };
+        },
+      ],
+      [
+        'plain standalone popup div with <mat-icon>send</mat-icon>',
+        () => {
+          const popup = document.createElement('div');
+          popup.className = 'standalone-popup';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+          const icon = document.createElement('mat-icon');
+          icon.textContent = 'send';
+          btn.appendChild(icon);
+          popup.appendChild(btn);
+          return { host: popup, btn };
+        },
+      ],
+      [
+        'modal dialog containing its own form, textarea, and Send button',
+        () => {
+          const dlg = document.createElement('div');
+          dlg.setAttribute('role', 'dialog');
+          const form = document.createElement('form');
+          const ta = document.createElement('textarea');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('aria-label', 'Send');
+          Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+          const icon = document.createElement('mat-icon');
+          icon.setAttribute('fonticon', 'send');
+          btn.appendChild(icon);
+          form.append(ta, btn);
+          dlg.appendChild(form);
+          return { host: dlg, btn };
+        },
+      ],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-out-of-composer-send');
+      mountIdleComposer();
+      setupGeminiAdapter();
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+
+      const { host, btn } = buildPopup();
+      document.body.appendChild(host);
+      clickTrusted(btn);
+
+      const { pre } = appendJsonlCard('popup-send-1', 'run_shell', 92, { command: 'echo must-not-run' });
+      assert(renderFunctionCall(pre, { current: false }) === true, `${caseName}: card should render`);
+      await sleep(500);
+      assert(execCount === 0, `${caseName}: clicking out-of-composer send button must NOT arm turn gate, got ${execCount}`);
+    }
+
+    // 2) Sidebar media pause icons (both inside <aside> and plain sidebar <div>) must not trigger Stop or live-stream execution
+    for (const [caseName, tagName] of [
+      ['<aside> sidebar media pause icon', 'aside'],
+      ['plain <div class="media-sidebar"> media pause icon', 'div'],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-sidebar-pause');
+      mountIdleComposer();
+      const adapter = setupGeminiAdapter();
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+
+      const sidebar = document.createElement(tagName);
+      sidebar.className = 'media-sidebar';
+      const pauseBtn = document.createElement('button');
+      pauseBtn.type = 'button';
+      pauseBtn.setAttribute('aria-label', 'Pause');
+      Object.assign(pauseBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      const pauseIcon = document.createElement('mat-icon');
+      pauseIcon.setAttribute('fonticon', 'pause');
+      pauseBtn.appendChild(pauseIcon);
+      sidebar.appendChild(pauseBtn);
+      document.body.appendChild(sidebar);
+
+      assert(adapter.isGenerating() === false, `${caseName}: adapter.isGenerating must be false`);
+      assert(hasVisibleGeminiStopControl() === false, `${caseName}: hasVisibleGeminiStopControl must be false`);
+
+      const mr = document.createElement('model-response');
+      const pre = makeJsonlPre('sidebar-pause-1', 'run_shell', 93, 'echo must-not-run', false);
+      mr.appendChild(pre);
+      document.body.appendChild(mr);
+      assert(renderFunctionCall(pre, { current: false }) === true, `${caseName}: partial card should render`);
+      pre.textContent = makeJsonlPre('sidebar-pause-1', 'run_shell', 93, 'echo must-not-run', true).textContent;
+      assert(renderFunctionCall(pre, { current: false }) === true, `${caseName}: completed card should render`);
+      await sleep(500);
+      assert(execCount === 0, `${caseName}: sidebar media pause icon must NOT unlock live auto-execute, got ${execCount}`);
+    }
+  });
+
+  // Test: Nested button wrapper sharing outer composer container with editor must match in BOTH adapter and turn gate
+  await runTest('Gemini adapter and turn gate agree when icon Send/Stop button sits in a nested wrapper sharing the outer composer container', async () => {
+    for (const [idx, [caseName, innerTag, innerClass]] of (
+      [
+        ['nested .input-area wrapper', 'div', 'input-area'],
+        ['nested <form> wrapper', 'form', 'actions-form'],
+      ] as const
+    ).entries()) {
+      inputChips.teardown();
+      renderedFunctionBlocks.clear();
+      performanceCleanup.clearAllCaches();
+      localStorage.clear();
+      window.__setMockPath(`/app/chat-nested-composer-${idx}`);
+      document.body.innerHTML = '';
+
+      const outer = document.createElement('div');
+      outer.className = 'input-area-container';
+
+      const editorWrap = document.createElement('div');
+      editorWrap.className = 'text-input-field';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.innerHTML = '<p>Hello nested composer</p>';
+      editorWrap.appendChild(editor);
+
+      const btnWrap = document.createElement(innerTag);
+      btnWrap.className = innerClass;
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'mdc-icon-button';
+      Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+      const icon = document.createElement('mat-icon');
+      icon.className = 'mat-icon';
+      icon.setAttribute('fonticon', 'send');
+      sendBtn.appendChild(icon);
+      btnWrap.appendChild(sendBtn);
+
+      outer.append(editorWrap, btnWrap);
+      document.body.appendChild(outer);
+
+      const adapter = setupGeminiAdapter();
+      initializeGeminiTurnGate();
+      resetGeminiTurnGateForTests();
+      let execCount = 0;
+      (window as any).__mcpAutomationState = { autoExecute: true, autoInsert: false, autoSubmit: false, autoDiscovery: true, autoExecuteDelay: 0 };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { execCount++; return 'ok'; } };
+
+      assert(adapter.matchesNativeSendControl(sendBtn) === true, `${caseName}: adapter must recognize nested icon Send`);
+      clickTrusted(sendBtn);
+
+      const { pre } = appendJsonlCard(`nested-send-${idx}`, 'run_shell', 94 + idx, { command: `echo nested-ok-${idx}` });
+      assert(renderFunctionCall(pre, { current: false }) === true, `${caseName}: card must render`);
+      await waitFor(() => execCount === 1, 2000, `${caseName}: turn gate must arm on nested icon Send click`);
+
+      // Switch the same nested button to Stop icon: both adapter and turn gate must see Stop
+      icon.setAttribute('fonticon', 'stop');
+      assert(adapter.isGenerating() === true, `${caseName}: adapter.isGenerating must detect nested Stop`);
+      assert(hasVisibleGeminiStopControl() === true, `${caseName}: turn gate must detect nested Stop`);
+    }
+  });
+
+  // Test: Multi-paragraph existing draft appends chip AFTER the last user paragraph, never between paragraphs
+  await runTest('Gemini appends chip payload after all existing draft paragraphs rather than into the first paragraph', async () => {
+    const splitQuillBlocksInPlace = (editor: HTMLElement) => {
+      const nextNodes: HTMLParagraphElement[] = [];
+      for (const child of Array.from(editor.children)) {
+        const text = readEditableText(child as HTMLElement);
+        for (const line of text.split('\n')) {
+          const p = document.createElement('p');
+          if (line.length === 0) p.appendChild(document.createElement('br'));
+          else p.textContent = line;
+          nextNodes.push(p);
+        }
+      }
+      editor.textContent = '';
+      for (const p of nextNodes) editor.appendChild(p);
+    };
+
+    for (const [caseName, initialHtml] of [
+      ['two user paragraphs', '<p>User paragraph 1</p><p>User paragraph 2</p>'],
+      ['two user paragraphs plus trailing empty line', '<p>User paragraph 1</p><p>User paragraph 2</p><p><br></p>'],
+    ] as const) {
+      inputChips.teardown();
+      window.__setMockPath('/app/chat-multi-paragraph-append');
+      document.body.innerHTML = '';
+
+      const container = document.createElement('div');
+      container.className = 'input-area-container';
+      const inputArea = document.createElement('div');
+      inputArea.className = 'input-area';
+      const editor = document.createElement('div');
+      editor.className = 'ql-editor textarea new-input-ui';
+      editor.setAttribute('contenteditable', 'true');
+      Object.assign(editor.style, { width: '300px', height: '40px', display: 'block' });
+      editor.innerHTML = initialHtml;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'send-button';
+      btn.setAttribute('aria-label', 'Send message');
+      Object.assign(btn.style, { width: '36px', height: '36px', display: 'inline-block' });
+
+      const sentMessages: string[] = [];
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        sentMessages.push(readEditableText(editor));
+        editor.innerHTML = '<p><br></p>';
+      });
+
+      inputArea.append(editor, btn);
+      container.appendChild(inputArea);
+      document.body.appendChild(container);
+
+      const adapter = setupGeminiAdapter();
+      await adapter.insertText('Chip line A\n\nChip line B', { source: 'instructions', label: 'MCP Reminder' });
+
+      editor.addEventListener('input', () => {
+        setTimeout(() => splitQuillBlocksInPlace(editor), 40);
+      }, { once: true });
+
+      clickTrusted(btn);
+      await waitFor(() => sentMessages.length === 1, 2500, `${caseName}: multi-paragraph draft + chip must send once`);
+
+      const msg = sentMessages[0];
+      const idxP1 = msg.indexOf('User paragraph 1');
+      const idxP2 = msg.indexOf('User paragraph 2');
+      const idxChipA = msg.indexOf('Chip line A');
+      const idxChipB = msg.indexOf('Chip line B');
+      assert(
+        idxP1 >= 0 && idxP2 > idxP1 && idxChipA > idxP2 && idxChipB > idxChipA,
+        `${caseName}: expected order P1 -> P2 -> ChipA -> ChipB, got: ${JSON.stringify(msg)}`,
+      );
+    }
   });
 
   window.__testResults = results;

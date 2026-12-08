@@ -1,4 +1,5 @@
 import { CONFIG } from '../core/config';
+import { formatToolCallError } from './toolCallError';
 import { safelySetContent, scheduleWork } from '../utils/index';
 import { storeExecutedFunction, generateContentSignature } from '../mcpexecute/storage';
 import { checkAndDisplayFunctionHistory, createHistoryPanel, updateHistoryPanel } from './functionHistory';
@@ -628,23 +629,8 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       } catch (toolError: any) {
         resetButtonState();
 
-        // Enhanced error handling for connection issues
-        let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const errorMessage = formatToolCallError(toolError, functionName, performance.now() - t0);
         const toolErrorMeta = (toolError as { toolErrorMeta?: McpToolErrorMeta })?.toolErrorMeta;
-        const isStructuredToolError = /MCP error \d{3}|"jsonrpc"|Expected input_schema|invalid arguments|Unknown tool\b/i.test(
-          errorMessage,
-        );
-
-        // Check for connection-related errors and provide better user feedback
-        if (!isStructuredToolError) {
-          if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
-            errorMessage = 'Connection lost. Please check your MCP server connection.';
-          } else if (errorMessage.includes('timeout')) {
-            errorMessage = 'Request timed out. Please try again.';
-          } else if (errorMessage.includes('server unavailable') || errorMessage.includes('SERVER_UNAVAILABLE')) {
-            errorMessage = 'MCP server is unavailable. Please check the server status.';
-          }
-        }
 
         const isContextInvalid = isExtensionContextInvalidError(errorMessage);
         const navigatedAway = hasNavigatedAway();

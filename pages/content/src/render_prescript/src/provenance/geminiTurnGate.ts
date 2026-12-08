@@ -9,15 +9,19 @@ import {
 } from "./spaNavigation";
 import { analyzeJSONSegment, extractJSONParameters, splitJSONFunctionSegments } from "../parser/jsonFunctionParser";
 import { noteGeminiNewUserTask } from "../recovery/geminiRecoveryBudget";
+import {
+  findVisibleGeminiStopControl,
+  isGeminiComposerEditorTarget,
+  isGeminiControlDisabled,
+  isGeminiStopControl,
+  looksLikeGeminiSendControl,
+  resolveActiveGeminiComposer,
+} from "./geminiControls";
 
 export type GeminiSubmissionKind = "user" | "tool-result" | "recovery";
 
 const GEMINI_HOST = "gemini.google.com";
 
-const SEND_HINT_RE =
-  /^(?:send|submit)(?:[ -](?:message|prompt|button))?$|^(?:发送|傳送|送出)(?:消息|訊息|提示)?$|^提交$/i;
-const STOP_OR_NON_SEND_RE =
-  /stop|pause|停止|中止|暫停|暂停|mic|voice|attach|upload|tools?|model|menu|more/i;
 const REGENERATE_CONTROL_RE =
   /\b(?:regenerate|redo|try again)\b|重新生成|重新產生|再试一次|再試一次/i;
 
@@ -615,6 +619,8 @@ const ensureGeminiGateDomObserver = (): void => {
       "hidden",
       "aria-label",
       "disabled",
+      "fonticon",
+      "data-mat-icon-name",
     ],
   });
 };
@@ -637,67 +643,26 @@ export const isGeminiFirstTurnMigrationAllowed = (fromPath: string, toPath: stri
   return migratedTurnOrigin.fromPath === fromPath && migratedTurnOrigin.toPath === toPath;
 };
 
-const isButtonDisabled = (button: HTMLButtonElement): boolean =>
-  button.disabled ||
-  button.getAttribute("disabled") !== null ||
-  button.getAttribute("aria-disabled") === "true" ||
-  button.classList.contains("disabled") ||
-  button.classList.contains("mat-mdc-button-disabled");
-
-const STOP_CONTROL_RE = /(?:^|[\s_-])(?:stop|pause)(?:[\s_-]|$)|停止|中止|暫停|暂停/i;
-
-const isElementVisible = (el: HTMLElement): boolean => {
-  if (!el.isConnected || el.hidden || el.closest("[hidden]")) return false;
-  const rect = el.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return false;
-  const style = window.getComputedStyle(el);
-  return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse";
-};
-
 export const hasVisibleGeminiStopControl = (): boolean => {
   if (!isBrowser()) return false;
-  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button"))) {
-    if (!isElementVisible(btn)) continue;
-    const vocab = [
-      btn.getAttribute("aria-label"),
-      btn.getAttribute("title"),
-      btn.getAttribute("data-test-id"),
-      btn.getAttribute("data-testid"),
-      typeof btn.className === "string" ? btn.className : "",
-      btn.textContent,
-    ]
-      .filter(Boolean)
-      .join(" ");
-    if (STOP_CONTROL_RE.test(vocab)) return true;
-  }
-  return false;
+  const composer = resolveActiveGeminiComposer();
+  if (!composer) return false;
+  return findVisibleGeminiStopControl(composer.root) !== null;
 };
 
-const looksLikeGeminiSendButton = (button: HTMLButtonElement): boolean => {
-  const className = typeof button.className === "string" ? button.className : "";
-  const aria = button.getAttribute("aria-label") ?? "";
-  const title = button.getAttribute("title") ?? "";
-  const testId = button.getAttribute("data-test-id") ?? button.getAttribute("data-testid") ?? "";
-  const vocab = `${aria} ${title} ${testId} ${className}`.trim();
-  if (STOP_OR_NON_SEND_RE.test(vocab)) return false;
-
-  return (
-    /(?:^|\s)send-button(?:\s|$)/.test(className) ||
-    SEND_HINT_RE.test(aria) ||
-    SEND_HINT_RE.test(title) ||
-    SEND_HINT_RE.test(testId)
-  );
-};
+const looksLikeGeminiSendButton = (button: HTMLButtonElement): boolean =>
+  looksLikeGeminiSendControl(button);
 
 const resolveGeminiComposerElement = (hint?: Element | null): Element | null => {
+  const composer = resolveActiveGeminiComposer();
+  if (composer && (!hint || composer.root.contains(hint))) {
+    return composer.input;
+  }
   if (hint) {
     const direct = hint.closest(".ql-editor, [contenteditable=true], textarea");
-    if (direct) return direct;
-    const area = hint.closest(".input-area, .input-area-container, .chat-input-container, .text-input-field, form");
-    const inside = area?.querySelector(".ql-editor, [contenteditable=true], textarea");
-    if (inside) return inside;
+    if (direct && isGeminiComposerEditorTarget(direct)) return direct;
   }
-  return isBrowser() ? document.querySelector(".ql-editor, [contenteditable=true], textarea") : null;
+  return composer?.input ?? null;
 };
 
 export const notifyGeminiSubmission = (
@@ -752,12 +717,13 @@ export const notifyGeminiSubmission = (
 
 const looksLikeGeminiRegenerateControl = (control: Element): boolean => {
   if (control.closest(".function-block, #mcp-input-chips-host")) return false;
-  if (control instanceof HTMLButtonElement && (isButtonDisabled(control) || looksLikeGeminiSendButton(control))) {
+  if (control instanceof HTMLButtonElement && (isGeminiControlDisabled(control) || looksLikeGeminiSendButton(control))) {
     return false;
   }
   if (control.getAttribute("disabled") !== null || control.getAttribute("aria-disabled") === "true") {
     return false;
   }
+  if (isGeminiStopControl(control)) return false;
   const className = typeof (control as HTMLElement).className === "string" ? (control as HTMLElement).className : "";
   const vocab = [
     control.getAttribute("aria-label"),
@@ -769,7 +735,6 @@ const looksLikeGeminiRegenerateControl = (control: Element): boolean => {
   ]
     .filter(Boolean)
     .join(" ");
-  if (STOP_CONTROL_RE.test(vocab)) return false;
   return REGENERATE_CONTROL_RE.test(vocab);
 };
 
@@ -879,7 +844,7 @@ const onWindowKeydown = (e: KeyboardEvent): void => {
   if (!isGeminiHost()) return;
   if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
   const target = e.target instanceof Element ? e.target : null;
-  if (!target?.closest(".ql-editor, [contenteditable=true], textarea")) return;
+  if (!isGeminiComposerEditorTarget(target)) return;
   notifyGeminiSubmission(target);
 };
 
@@ -887,7 +852,7 @@ const onWindowClick = (e: MouseEvent): void => {
   if (!isGeminiHost()) return;
   const target = e.target instanceof Element ? e.target : null;
   const button = target?.closest("button");
-  if (button instanceof HTMLButtonElement && !isButtonDisabled(button) && looksLikeGeminiSendButton(button)) {
+  if (button instanceof HTMLButtonElement && !isGeminiControlDisabled(button) && looksLikeGeminiSendButton(button)) {
     notifyGeminiSubmission(button);
     return;
   }

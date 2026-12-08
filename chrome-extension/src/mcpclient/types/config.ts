@@ -1,3 +1,4 @@
+import { MCP_TOOL_CALL_TIMEOUT_MS } from '@extension/shared';
 import type { TransportType, PluginConfig } from './plugin.js';
 
 export interface GlobalConfig {
@@ -20,6 +21,7 @@ export interface WebSocketPluginConfig extends PluginConfig {
   pongTimeout?: number;
   maxReconnectAttempts?: number;
   binaryType?: 'blob' | 'arraybuffer';
+  readTimeout?: number;
 }
 
 export interface StreamableHttpPluginConfig extends PluginConfig {
@@ -55,7 +57,7 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
     sse: {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: MCP_TOOL_CALL_TIMEOUT_MS,
     },
     websocket: {
       protocols: ['mcp-v1'],
@@ -63,17 +65,18 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
       pongTimeout: 5000,
       maxReconnectAttempts: 3,
       binaryType: 'arraybuffer',
+      readTimeout: MCP_TOOL_CALL_TIMEOUT_MS,
     },
     'streamable-http': {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: MCP_TOOL_CALL_TIMEOUT_MS,
       fallbackToSSE: false,
       maxRetries: 2,
     },
   },
   global: {
-    timeout: 30000,
+    timeout: MCP_TOOL_CALL_TIMEOUT_MS,
     maxRetries: 3,
     reconnectDelay: 2000,
     logLevel: 'info',

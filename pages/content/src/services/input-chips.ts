@@ -7,6 +7,7 @@ import {
   isFirstTurnIdMigration,
   isSameConversationContext,
 } from '../render_prescript/src/provenance/conversationRoute';
+import { readEditableText } from '../render_prescript/src/provenance/geminiControls';
 import { useToolStore } from '../stores/tool.store';
 import { generateBrowserPrimer } from '../components/sidebar/Instructions/instructionGeneratorCompact';
 import { telemetry } from '../utils/telemetry';
@@ -97,12 +98,23 @@ function labelFor(source: ChipSource | undefined, text: string): string {
     case 'unknown':
     default: {
       // Heuristic chain (sidebar + render_prescript callers can't pass a source).
+      const trimmed = text.trimStart();
+      const fr = trimmed.match(/^<function_result\b[^>]*call_id="([^"]+)"/);
+      if (fr) return t('chips.toolResultWithId', { id: fr[1] });
+      if (/^<function_result\b[^>]*>/.test(trimmed)) return t('chips.toolResult');
       const lower = text.toLowerCase();
-      if (lower.includes('[start fresh session from here]') || lower.includes('<system>')) {
+      if (
+        lower.includes('[start fresh session from here]') ||
+        lower.includes('[superassistant operational instructions]') ||
+        lower.includes('[superassistant tools') ||
+        lower.includes('i installed the mcp superassistant browser extension') ||
+        /<system>\s*you (?:have real tools via mcp superassistant|are superassistant)\b/i.test(text)
+      ) {
         return t('chips.mcpInstructions');
       }
-      const fr = text.match(/<function_result call_id="(\d+)"/);
-      if (fr) return t('chips.toolResultWithId', { id: fr[1] });
+      if (lower.includes('[mcp superassistant reminder]')) {
+        return t('chips.mcpReminder');
+      }
       const tabs = text.match(/^Attached (\d+) browser tabs?/);
       if (tabs) {
         return t(tabs[1] === '1' ? 'chips.browserTabSingle' : 'chips.browserTabPlural', { count: tabs[1] });
@@ -646,10 +658,7 @@ class InputChipManager {
   private readNativeDraft(): string | null {
     const input = this.adapter?.getChipAnchors?.()?.input;
     if (!input) return null;
-    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
-      return (input as HTMLTextAreaElement).value;
-    }
-    return input.textContent ?? '';
+    return readEditableText(input);
   }
 
   /**
@@ -661,7 +670,8 @@ class InputChipManager {
   private restoreChipsIfPayloadLost(pending: Chip[]): void {
     if (this.chips.length || !pending.length || !this.adapter) return;
     const draft = this.readNativeDraft();
-    if (draft != null && pending.every(chip => draft.includes(chip.text))) return;
+    const normalizedDraft = draft?.replace(/\r\n?/g, '\n');
+    if (normalizedDraft != null && pending.every(chip => normalizedDraft.includes(chip.text.replace(/\r\n?/g, '\n')))) return;
 
     this.chips = pending;
     this.ensureWatchdog();

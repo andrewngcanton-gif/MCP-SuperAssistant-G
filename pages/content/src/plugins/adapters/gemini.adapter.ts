@@ -4,6 +4,19 @@ import { adapterConfigManager, type AdapterConfig } from './defaultConfigs';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
 import { notifyGeminiSubmission } from '../../render_prescript/src/provenance/geminiTurnGate';
+import {
+  findGeminiChatInputElement,
+  findUsableGeminiSendControl,
+  findVisibleGeminiStopControl,
+  hasGeminiSendLikeControl,
+  isGeminiControlDisabled,
+  isGeminiElementVisible,
+  looksLikeGeminiSendControl,
+  readEditableText,
+  resolveActiveGeminiComposer,
+  resolveGeminiComposerRoot,
+  type GeminiComposerContext,
+} from '../../render_prescript/src/provenance/geminiControls';
 import { isFirstTurnIdMigration, isSameConversationHref } from '../../render_prescript/src/provenance/conversationRoute';
 
 /**
@@ -24,21 +37,6 @@ const SUBMIT_READY_TIMEOUT_MS = 4000;
 const STOP_CLEAR_TIMEOUT_MS = 15000;
 /** Re-evaluation cadence while waiting for the composer to settle. */
 const SUBMIT_POLL_INTERVAL_MS = 120;
-
-/**
- * Words that mean a control is NOT the send action. Checked before any send hint so a control
- * that morphs from Send into Stop (same wrapper) can never be clicked by auto-submit.
- */
-const NON_SEND_CONTROL_RE =
-  /(?:^|[\s_-])(?:stop|microphone|mic|voice|audio|dictation|attach|attachment|upload|add\s*files?|tools?|model|settings|menu|more)(?:[\s_-]|$)/i;
-const STOP_CONTROL_RE = /(?:^|[\s_-])(?:stop|pause)(?:[\s_-]|$)|停止|中止|暫停|暂停/i;
-const SEND_HINT_RE = /^(?:send|submit)(?:[ -](?:message|prompt|button))?$|^(?:发送|傳送|送出)(?:消息|訊息|提示)?$|^提交$/i;
-
-interface GeminiComposerContext {
-  input: HTMLElement;
-  /** Nearest composer wrapper; send controls are only ever searched inside this node. */
-  root: Element;
-}
 
 type GeminiComposerSnapshot = ComposerSnapshot;
 
@@ -229,15 +227,10 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     this.context.logger.debug(`Attempting to insert text into Gemini chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
 
-    let targetElement: HTMLElement | null = null;
-
-    if (options?.targetElement) {
-      targetElement = options.targetElement;
-    } else {
-      targetElement = this.findChatInputElement();
-      if (targetElement) {
-        this.context.logger.debug('Found chat input for Gemini insert');
-      }
+    const explicitTarget = options?.targetElement ?? null;
+    const targetElement = explicitTarget ?? this.findChatInputElement();
+    if (!explicitTarget && targetElement) {
+      this.context.logger.debug('Found chat input for Gemini insert');
     }
 
     if (!targetElement) {
@@ -247,22 +240,64 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      // Store the original value
-      const originalValue = targetElement.textContent || '';
+      const blockEditor = !explicitTarget
+        ? ((targetElement.closest('.ql-editor, [contenteditable="true"]') as HTMLElement | null) ?? null)
+        : null;
+      let originalValue = '';
+      let newContent = '';
+      let dispatchTarget: HTMLElement = targetElement;
 
-      // Focus the input element
-      targetElement.focus();
+      if (blockEditor && blockEditor.children.length > 0) {
+        originalValue = readEditableText(blockEditor);
+        const hasExistingText = originalValue.trim().length > 0;
+        blockEditor.focus();
 
-      // Insert the text by updating the content and dispatching appropriate events
-      // Append the text to the original value on a new line if there's existing content
-      const newContent = originalValue ? originalValue + '\n' + text : text;
-      targetElement.textContent = newContent;
+        const lastChild = blockEditor.lastElementChild as HTMLElement | null;
+        const isLastChildEmptyParagraph =
+          !!lastChild &&
+          lastChild === blockEditor.lastChild &&
+          lastChild.tagName === 'P' &&
+          readEditableText(lastChild).trim().length === 0;
+
+        if (!hasExistingText) {
+          const targetParagraph =
+            (lastChild?.tagName === 'P' ? lastChild : blockEditor.querySelector<HTMLElement>('p')) ?? null;
+          if (targetParagraph) {
+            targetParagraph.textContent = text;
+            dispatchTarget = targetParagraph;
+          } else {
+            const p = document.createElement('p');
+            p.textContent = text;
+            blockEditor.textContent = '';
+            blockEditor.appendChild(p);
+            dispatchTarget = p;
+          }
+          newContent = text;
+        } else if (isLastChildEmptyParagraph && lastChild) {
+          lastChild.textContent = text;
+          dispatchTarget = lastChild;
+          newContent = `${originalValue}\n${text}`;
+        } else {
+          // Append a trailing <p> after all existing draft blocks so inserted payloads never
+          // land inside the first paragraph ahead of subsequent user paragraphs.
+          const p = document.createElement('p');
+          p.textContent = text;
+          blockEditor.appendChild(p);
+          dispatchTarget = p;
+          newContent = `${originalValue}\n${text}`;
+        }
+      } else {
+        originalValue = targetElement.textContent || '';
+        targetElement.focus();
+        newContent = originalValue ? originalValue + '\n' + text : text;
+        targetElement.textContent = newContent;
+      }
 
       // Dispatch events to simulate user typing for better compatibility
-      targetElement.dispatchEvent(new Event('input', { bubbles: true }));
-      targetElement.dispatchEvent(new Event('change', { bubbles: true }));
-      targetElement.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-      targetElement.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+      dispatchTarget.dispatchEvent(new Event('input', { bubbles: true }));
+      dispatchTarget.dispatchEvent(new Event('change', { bubbles: true }));
+      dispatchTarget.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
+      dispatchTarget.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
 
       // Notify submitForm / AutomationService once when our own chip flush writes to the editor
       // so post-flush checks compare against the exact flushed draft (and never re-trigger on a
@@ -318,10 +353,10 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     const control = element.closest('button');
     if (!(control instanceof HTMLButtonElement)) return false;
-    if (!this.looksLikeSendControl(control) || this.isNonSendControl(control)) return false;
 
     const composer = this.resolveComposerContext();
     if (!composer || !composer.root.contains(control)) return false;
+    if (!this.looksLikeSendControl(control)) return false;
     return !this.isControlDisabled(control);
   }
 
@@ -524,47 +559,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    * back to the first connected match (late render / zero-size empty editor).
    */
   private findChatInputElement(): HTMLElement | null {
-    const selectors = this.getSelector('chatInput')
-      .split(',')
-      .map(selector => selector.trim())
-      .filter(Boolean);
-    let firstConnected: HTMLElement | null = null;
-
-    for (const selector of selectors) {
-      let matches: NodeListOf<HTMLElement>;
-      try {
-        matches = document.querySelectorAll<HTMLElement>(selector);
-      } catch {
-        continue;
-      }
-      for (const element of Array.from(matches)) {
-        if (!firstConnected && element.isConnected) firstConnected = element;
-        if (this.isElementVisible(element)) return element;
-      }
-    }
-
-    return firstConnected
-      // Last resort for an empty editor that no configured selector matched (legacy chip fallback).
-      ?? (document.querySelector('.ql-editor') as HTMLElement | null);
+    return findGeminiChatInputElement(this.getSelector('chatInput'));
   }
 
   /**
-   * Nearest known composer wrapper around the editor. If that wrapper has no send-like control
-   * yet, keep climbing known wrappers so a late-rendered button is still found. Never probes the
-   * document or body.
+   * Nearest known composer wrapper around the editor. Shares the exact composer resolution with
+   * geminiTurnGate so adapter and turn gate always agree on Send/Stop scope.
    */
   private resolveComposerRoot(input: HTMLElement): Element {
-    const knownSelector = '.input-area-container, .chat-input-container, .input-area, .text-input-field, form';
-    let firstKnown: Element | null = null;
-    let node: Element | null = input.parentElement;
-
-    for (let depth = 0; node && depth < 10 && node !== document.body; depth++, node = node.parentElement) {
-      if (!node.matches(knownSelector)) continue;
-      if (!firstKnown) firstKnown = node;
-      if (this.hasSendLikeControl(node) || this.findVisibleStopControl(node)) return node;
-    }
-
-    return firstKnown ?? input.parentElement ?? input;
+    return resolveGeminiComposerRoot(input, this.getSelector('submitButton'));
   }
 
   /**
@@ -598,18 +601,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private resolveComposerContext(): GeminiComposerContext | null {
-    const found = this.findChatInputElement();
-    if (!found) return null;
-    // Track the editor wrapper so the draft check covers every paragraph, not just the first.
-    const input = ((found.closest('.ql-editor') as HTMLElement | null) ?? found);
-    return { input, root: this.resolveComposerRoot(input) };
+    return resolveActiveGeminiComposer({
+      chatInputSelector: this.getSelector('chatInput'),
+      extraSubmitSelector: this.getSelector('submitButton'),
+    });
   }
 
   private readDraft(input: HTMLElement): string {
-    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
-      return (input as HTMLTextAreaElement).value;
-    }
-    return input.textContent ?? '';
+    return readEditableText(input);
   }
 
   private normalizeDraft(text: string): string {
@@ -632,81 +631,31 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private isElementVisible(element: HTMLElement): boolean {
-    if (!element.isConnected || element.hidden) return false;
-    if (element.closest('[hidden]')) return false;
-    const rect = element.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    const style = window.getComputedStyle(element);
-    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse';
+    return isGeminiElementVisible(element);
   }
 
   private isControlDisabled(button: HTMLButtonElement): boolean {
-    return button.disabled
-      || button.getAttribute('disabled') !== null
-      || button.getAttribute('aria-disabled') === 'true'
-      || button.classList.contains('disabled')
-      || button.classList.contains('mat-mdc-button-disabled');
-  }
-
-  private controlVocabulary(control: Element): string {
-    const className = typeof control.className === 'string' ? control.className : '';
-    return [
-      control.getAttribute('aria-label'),
-      control.getAttribute('title'),
-      control.getAttribute('data-test-id'),
-      control.getAttribute('data-testid'),
-      className,
-      control.textContent,
-    ].filter(Boolean).join(' ');
-  }
-
-  private isNonSendControl(control: Element): boolean {
-    return NON_SEND_CONTROL_RE.test(this.controlVocabulary(control));
+    return isGeminiControlDisabled(button);
   }
 
   private looksLikeSendControl(control: Element): boolean {
-    if (!(control instanceof HTMLButtonElement)) return false;
-    if (this.isNonSendControl(control) || /feedback|反馈|意見回饋|麦克风|麥克風|语音|語音/i.test(this.controlVocabulary(control))) return false;
-
-    const className = typeof control.className === 'string' ? control.className : '';
-    const testId = control.getAttribute('data-test-id')
-      ?? control.getAttribute('data-testid')
-      ?? '';
-    const ariaLabel = control.getAttribute('aria-label') ?? '';
-    const title = control.getAttribute('title') ?? '';
-
-    return /(?:^|\s)send-button(?:\s|$)/.test(className)
-      || SEND_HINT_RE.test(testId)
-      || SEND_HINT_RE.test(ariaLabel)
-      || SEND_HINT_RE.test(title)
-      || control.matches(this.getSelector('submitButton'));
-  }
-
-  private isUsableSendControl(control: Element): control is HTMLButtonElement {
-    return control instanceof HTMLButtonElement
-      && this.looksLikeSendControl(control)
-      && !this.isControlDisabled(control)
-      && this.isElementVisible(control);
+    return looksLikeGeminiSendControl(control, {
+      extraSelector: this.getSelector('submitButton'),
+      insideComposer: true,
+    });
   }
 
   /** First usable send control in document order; hidden/disabled candidates are skipped. */
   private findUsableSendControl(root: Element): HTMLButtonElement | null {
-    for (const control of Array.from(root.querySelectorAll('button'))) {
-      if (this.isUsableSendControl(control)) return control;
-    }
-    return null;
+    return findUsableGeminiSendControl(root, this.getSelector('submitButton'));
   }
 
   private findVisibleStopControl(root: Element): HTMLButtonElement | null {
-    for (const control of Array.from(root.querySelectorAll('button'))) {
-      if (!this.isElementVisible(control)) continue;
-      if (STOP_CONTROL_RE.test(this.controlVocabulary(control))) return control;
-    }
-    return null;
+    return findVisibleGeminiStopControl(root);
   }
 
   private hasSendLikeControl(root: Element): boolean {
-    return Array.from(root.querySelectorAll('button')).some(control => this.looksLikeSendControl(control));
+    return hasGeminiSendLikeControl(root, this.getSelector('submitButton'));
   }
 
   private describeControl(control: HTMLButtonElement): string {

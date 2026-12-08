@@ -39,6 +39,25 @@ export interface ContextBridgeConfig {
   retryDelay?: number;
 }
 
+export type ContextBridgeErrorKind = 'timeout' | 'ipc_undelivered' | 'ipc_error' | 'response_error';
+
+export interface ContextBridgeError extends Error {
+  bridgeErrorKind?: ContextBridgeErrorKind;
+  toolErrorMeta?: any;
+}
+
+export interface SendMessageOptions {
+  timeout?: number;
+  retries?: number;
+  /** Optional caller-supplied predicate; when provided, only matching errors are retried. */
+  shouldRetry?: (error: ContextBridgeError) => boolean;
+}
+
+const UNDELIVERED_IPC_PATTERN = /could not establish connection|receiving end does not exist/i;
+
+export const isUndeliveredIpcError = (error: ContextBridgeError): boolean =>
+  error.bridgeErrorKind === 'ipc_undelivered';
+
 class ContextBridge {
   private initialized = false;
   private messageListeners = new Map<string, Array<(message: ContextMessage) => void>>();
@@ -46,6 +65,7 @@ class ContextBridge {
   private config: ContextBridgeConfig;
   private isExtensionContextValid = true;
   private lastHealthCheck = 0;
+  private healthCheckInterval: ReturnType<typeof setInterval> | null = null;
   private readonly HEALTH_CHECK_INTERVAL = 30000; // 30 seconds
 
   constructor(config: ContextBridgeConfig = {}) {
@@ -186,7 +206,10 @@ class ContextBridge {
     performHealthCheck();
 
     // Set up periodic health checks
-    setInterval(performHealthCheck, this.HEALTH_CHECK_INTERVAL);
+    if (this.healthCheckInterval !== null) {
+      clearInterval(this.healthCheckInterval);
+    }
+    this.healthCheckInterval = setInterval(performHealthCheck, this.HEALTH_CHECK_INTERVAL);
   }
 
   /**
@@ -229,7 +252,10 @@ class ContextBridge {
         }
 
         if (message.error) {
-          pending.reject(new Error(message.error));
+          const error = new Error(message.error) as ContextBridgeError;
+          error.bridgeErrorKind = 'response_error';
+          if (message.errorMeta) error.toolErrorMeta = message.errorMeta;
+          pending.reject(error);
         } else {
           // Return the payload if it exists, otherwise the whole message
           pending.resolve(message.payload !== undefined ? message.payload : message);
@@ -326,7 +352,7 @@ class ContextBridge {
     target: 'background' | 'popup' | 'options' | 'content',
     type: string,
     payload?: any,
-    options: { timeout?: number; retries?: number } = {}
+    options: SendMessageOptions = {}
   ): Promise<any> {
     // Check if extension context is valid
     if (!this.isExtensionContextValid) {
@@ -337,20 +363,22 @@ class ContextBridge {
       throw new Error('ContextBridge not initialized');
     }
 
-    const maxRetries = options.retries ?? this.config.maxRetries ?? 3;
+    const maxRetries = Math.max(0, options.retries ?? this.config.maxRetries ?? 3);
     const timeout = options.timeout || 5000;
 
-    let lastError: Error | null = null;
+    let lastError: ContextBridgeError | null = null;
+    let attemptsMade = 0;
 
     // Retry logic
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attemptsMade = attempt;
       try {
         return await this.attemptSendMessage(target, type, payload, timeout);
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
+        lastError = (error instanceof Error ? error : new Error(String(error))) as ContextBridgeError;
 
-        // Don't retry on certain types of errors
-        if (this.isNonRetryableError(lastError)) {
+        // Don't retry on certain types of errors or when the caller's retry predicate declines
+        if (this.isNonRetryableError(lastError) || (options.shouldRetry && !options.shouldRetry(lastError))) {
           throw lastError;
         }
 
@@ -365,8 +393,18 @@ class ContextBridge {
       }
     }
 
+    // If no retries were attempted (e.g. retries: 0), preserve the original error directly
+    if (attemptsMade === 0 && lastError) {
+      throw lastError;
+    }
+
     // If we get here, all retries failed
-    throw new Error(`Failed to send message after ${maxRetries} retries: ${lastError?.message}`);
+    const finalError = new Error(
+      `Failed to send message after ${maxRetries} retries: ${lastError?.message}`
+    ) as ContextBridgeError;
+    if (lastError?.bridgeErrorKind) finalError.bridgeErrorKind = lastError.bridgeErrorKind;
+    if (lastError?.toolErrorMeta) finalError.toolErrorMeta = lastError.toolErrorMeta;
+    throw finalError;
   }
 
   /**
@@ -394,7 +432,11 @@ class ContextBridge {
     return new Promise((resolve, reject) => {
       const timeoutHandle = setTimeout(() => {
         this.pendingRequests.delete(messageId);
-        reject(new Error(`Message timeout after ${timeout}ms for ${type} to ${target}`));
+        const timeoutError = new Error(
+          `Message timeout after ${timeout}ms for ${type} to ${target}`
+        ) as ContextBridgeError;
+        timeoutError.bridgeErrorKind = 'timeout';
+        reject(timeoutError);
       }, timeout);
 
       this.pendingRequests.set(messageId, { resolve, reject, timeout: timeoutHandle });
@@ -414,19 +456,25 @@ class ContextBridge {
 
             // Handle chrome.runtime.lastError
             if (chrome.runtime.lastError) {
-              const errorMsg = `Chrome runtime error: ${chrome.runtime.lastError.message}`;
+              const rawRuntimeMessage = chrome.runtime.lastError.message || 'Unknown Chrome runtime error';
+              const errorMsg = `Chrome runtime error: ${rawRuntimeMessage}`;
               if (this.config.enableLogging) {
                 logger.error(errorMsg);
               }
-              reject(new Error(errorMsg));
+              const runtimeError = new Error(errorMsg) as ContextBridgeError;
+              runtimeError.bridgeErrorKind = UNDELIVERED_IPC_PATTERN.test(rawRuntimeMessage)
+                ? 'ipc_undelivered'
+                : 'ipc_error';
+              reject(runtimeError);
               return;
             }
 
             // Handle successful response
             if (response) {
               if (response.error) {
-                const error = new Error(response.error);
-                if (response.errorMeta) (error as any).toolErrorMeta = response.errorMeta;
+                const error = new Error(response.error) as ContextBridgeError;
+                error.bridgeErrorKind = 'response_error';
+                if (response.errorMeta) error.toolErrorMeta = response.errorMeta;
                 reject(error);
               } else {
                 resolve(response.payload !== undefined ? response.payload : response);
@@ -444,18 +492,24 @@ class ContextBridge {
             this.pendingRequests.delete(messageId);
 
             if (chrome.runtime.lastError) {
-              const errorMsg = `Chrome runtime error: ${chrome.runtime.lastError.message}`;
+              const rawRuntimeMessage = chrome.runtime.lastError.message || 'Unknown Chrome runtime error';
+              const errorMsg = `Chrome runtime error: ${rawRuntimeMessage}`;
               if (this.config.enableLogging) {
                 logger.error(errorMsg);
               }
-              reject(new Error(errorMsg));
+              const runtimeError = new Error(errorMsg) as ContextBridgeError;
+              runtimeError.bridgeErrorKind = UNDELIVERED_IPC_PATTERN.test(rawRuntimeMessage)
+                ? 'ipc_undelivered'
+                : 'ipc_error';
+              reject(runtimeError);
               return;
             }
 
             if (response) {
               if (response.error) {
-                const error = new Error(response.error);
-                if (response.errorMeta) (error as any).toolErrorMeta = response.errorMeta;
+                const error = new Error(response.error) as ContextBridgeError;
+                error.bridgeErrorKind = 'response_error';
+                if (response.errorMeta) error.toolErrorMeta = response.errorMeta;
                 reject(error);
               } else {
                 resolve(response.payload !== undefined ? response.payload : response);
@@ -626,6 +680,11 @@ class ContextBridge {
 
     // Clear listeners
     this.messageListeners.clear();
+
+    if (this.healthCheckInterval !== null) {
+      clearInterval(this.healthCheckInterval);
+      this.healthCheckInterval = null;
+    }
 
     this.initialized = false;
     logger.debug('[ContextBridge] Cleaned up');
