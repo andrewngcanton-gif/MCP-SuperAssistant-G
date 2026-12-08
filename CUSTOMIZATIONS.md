@@ -53,6 +53,24 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.9（2026-12-08）
+
+- **分层 MCP 工具调用超时（120s）、定向 MV3 IPC 重试与防误判断连：**
+  - 新增 `packages/shared/lib/mcpToolTimeout.ts`（经 `packages/shared/index.mts` 导出），建立由内向外严格递增的超时预算：`MCP_TOOL_CALL_TIMEOUT_MS = 120_000`（SDK `callTool`）+ `MCP_HEALTH_PING_TIMEOUT_MS = 8_000`（出错后 `ping` 探活）< `MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS = 133_000`（content ↔ background IPC 桥接）< `MCP_TOOL_CALL_SETTLE_TIMEOUT_MS = 138_000`（`functionBlock.ts` 串行队列 `waitForSettled` 兜底）。
+  - 更新 `chrome-extension/src/mcpclient/config/defaults.ts`、`types/config.ts`、`core/McpClient.ts` 及 `plugins/{sse/SSEPlugin,streamable-http/StreamableHttpPlugin,websocket/WebSocketPlugin}.ts`：将各传输插件默认 `readTimeout` 与 `GLOBAL_DEFAULTS.timeout` 统一对齐至 `MCP_TOOL_CALL_TIMEOUT_MS`，并在 `client.callTool({ name, arguments }, undefined, { timeout })` 中显式透传超时（覆盖 `@modelcontextprotocol/sdk` 默认的 60 秒）；`McpClient.isHealthy()` 使用 `MCP_HEALTH_PING_TIMEOUT_MS` 做出错后探活。
+  - 更新 `pages/content/src/core/context-bridge.ts` 与 `pages/content/src/core/mcp-client.ts`：引入结构化 `ContextBridgeError`（`bridgeErrorKind`: `'timeout' | 'ipc_undelivered' | 'ipc_error' | 'response_error'`）、`SendMessageOptions.shouldRetry` 谓词及 `isUndeliveredIpcError()`（仅匹配 `could not establish connection` / `receiving end does not exist`），并在 `retries: 0` 时原样保留底层错误与 `toolErrorMeta`、在重初始化时清理旧 `healthCheckInterval`；`mcp-client.ts` 的 `callTool()` 改用 `MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS` 且仅在 `isUndeliveredIpcError`（MV3 Service Worker 冷启动未就绪）时最多重试 1 次，彻底消除旧版 30 秒 IPC 超时后重复向服务端派发慢命令的问题；`isConnectionError()` 显式排除 `MCP error -32001`、HTTP `400`、`isRecoverableToolErrorMeta()` 与桥接 `timeout`/`ipc_error`，避免单次慢调用超时误将扩展置为断连。
+  - 新增 `pages/content/src/render_prescript/src/renderer/toolCallError.ts`（接入 `components.ts` 与 `functionHistory.ts`）：统一 `formatToolCallError(error, toolName, elapsedMs)`，在继续原样保留结构化 MCP / JSON-RPC / `Expected input_schema` / `Unknown tool` 错误的前提下，对 `-32001` 及普通超时输出工具名、实际等待秒数及“工具可能仍在运行，重试前请先检查状态或输出”的提示。
+- **防 `<system>` / 引用关闭标签误折叠与 Gemini 指令/提醒气泡去重修复：**
+  - 更新 `pages/content/src/render_prescript/src/renderer/functionResult.ts` 与 `pages/content/src/services/input-chips.ts`：用显式正则 `SUPERASSISTANT_SYSTEM_CONTEXT_RE`、`SUPERASSISTANT_REMINDER_RE` 与 `SYSTEM_MESSAGE_SPLIT_RE` 替代松散的 `<system>`/`</system>` 子串匹配，并新增 `stripFunctionResultSpan()`（先剥离首个 `<function_result>` 到末尾 `</function_result>` 之间的工具输出区间再判别系统上下文，同时保证前置真实恢复指令仍可命中）与 `parseFunctionResults()`（每个顶层块匹配到下一个块起始前的最后一个 `</function_result>`，防止搜码输出里出现的字面 `</function_result>` 截断正文）；`input-chips.ts` 的 `labelFor()` 优先识别 `<function_result>` 且要求命中真实 SuperAssistant 指令头。
+  - 针对 Gemini 纯 MCP Instructions / MCP Reminder 用户气泡（`div.query-content`）：`renderFunctionResult()` 扩展至对 `SUPERASSISTANT_SYSTEM_CONTEXT_RE` / `SUPERASSISTANT_REMINDER_RE` 气泡同样执行 `readGeminiResultText()`，`readGeminiResultText()` 在可见段落命中指令/提醒头时过滤 `.screen-reader-user-query-label`（消除重复的 `你说 ...` / `You said ...` 前缀）并还原 `<p class="query-text-line">` 段落换行；`renderSystemMessageBox()` 改为用 `/\r?\n[ \t]*---+[ \t]*(?:\r?\n|$)/g` 切分用户正文与折叠区，剔除残留的独立 `---` 分隔线。
+- **Gemini 多语言 Send/Stop 控件识别、严格输入框作用域与多段草稿保留：**
+  - 新增共享模块 `pages/content/src/render_prescript/src/provenance/geminiControls.ts` 并由 `pages/content/src/plugins/adapters/gemini.adapter.ts` 与 `pages/content/src/render_prescript/src/provenance/geminiTurnGate.ts` 共同复用：
+    - 优先通过 Material 图标元数据（`fonticon`、`data-mat-icon-name`、`svgicon`、`mat-icon` 连字名）、结构槽位（`.stop-icon`、`.send-button-icon`、`.send-button-container`）及多语言（EN/ZH/JA/KO/FR/DE/ES/PT/IT/RU）标签识别发送/停止/非发送按钮（麦克风、语音、上传、工具菜单等），并在 `geminiTurnGate.ts` 的属性观察列表中补充 `fonticon` 与 `data-mat-icon-name`。
+    - 统一 `findGeminiChatInputElement()`、`resolveGeminiComposerRoot()`、`resolveActiveGeminiComposer()`、`isInsideGeminiComposer()` 与 `isGeminiComposerEditorTarget()`，将 Send / Stop 判定严格限定在当前活动输入容器内并排除弹窗、浮层、导航、侧栏及对话气泡（`NON_COMPOSER_CHROME_SELECTOR`），防止侧栏暂停图标或弹窗发送图标误触发流式自动执行或劫持提交。
+    - 新增 `readEditableText()` 保留 Quill `<p>` 与 `<p><br></p>` 多段草稿换行（接入 `GeminiAdapter.readDraft()` 与 `InputChipManager.readNativeDraft()` / `restoreChipsIfPayloadLost()` 并统一 `\r\n`）；更新 `GeminiAdapter.insertText()`，向已有文本的块级编辑器追加内容时复用末尾空 `<p><br></p>` 或在末尾新建 `<p>`，避免把芯片插进第一段和第二段之间。
+- **单测与无头 Chrome DOM 回归覆盖：**
+  - 新增单元测试 `chrome-extension/src/mcpclient/toolCallTimeout.test.ts` 与 `pages/content/src/core/contextBridgeRetry.test.ts`（接入 `package.json` `test:unit`，单测总计 `140/140` 通过）；扩展 `scripts/dom-tests/mcp-error-propagation.test.ts`（`3 → 10` 项）与 `scripts/dom-tests/gemini.test.ts`（`80 → 87` 项，覆盖 `<system>` 不误折叠、多语言 Send/Stop、严格输入容器作用域、多段草稿追加以及 Gemini 指令/提醒气泡去重与换行还原；全部 6 个 DOM 套件 `144/144` 通过）；同步更新 `docs/testing.md` 单次超时回归用例描述。
+
 ### v0.2.8（2026-12-07）
 
 - **可信 MCP 工具错误分类与端到端传播（含 HTTP 400 / `-32602`）：**

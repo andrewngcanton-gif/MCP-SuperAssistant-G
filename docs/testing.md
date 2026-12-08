@@ -42,7 +42,7 @@ pnpm test:dom
 | 历史对话刷新与失败调用防重放 | 刷新已包含历史或之前失败工具卡的 Gemini 对话；随后发起新提问（含 `/app` 首轮跳转到 `/app/<id>`）并测试流式重新生成。 | 刷新或切回旧对话时历史/失败卡片均不自动执行（仍可手动 **Run**），失败调用写入执行记录，只有当前轮次和实时流式生成的新卡片自动执行。 |
 | `run_shell` 换行与正则转义保持 | 用 `pnpm test:unit` 验证 `jsonFunctionParser.test.ts` 与 Compact 指令长度预算，并在实机观察带 `<<'EOF'` / `\r?\n` 脚本调用。 | 兜底反转义不吃掉 `\r?\n`、`\\s` 等转义，WebCodex 引导切换至单引号 heredoc/字面量替换且 Compact 首轮总长仍 `< 3,020`。 |
 | 同条消息多调用 JSONL 并发收尾（短/长参数） | 在 Gemini 与 AI Studio 新会话同一 `jsonl` 内并发发起 2 个调用（如 `search_project_texts` + 多文件长参数 `read_files`），让其中一个较晚完成。观察第 2 张卡闭合与结果合批回传，再展开用户消息中的 **工具结果**。 | 第 1 张卡先完成后第 2 张卡不卡转圈，完整展示参数并生成 **运行** 按钮。两张卡各自动执行一次，慢调用完成后只发送一条结果消息（不触发 60 秒阻塞）。展开后，两份输出按回传顺序各出现一次，并能对应各自的调用。 |
-| 结构化 MCP 400 错误原文保留 | 对含 `timeout_secs` 等字段的 WebCodex 工具（如 `search_project_texts` / `read_files`）触发参数校验 400，同时对比普通超时请求（DOM 单测/实机）。 | `MCP error 400` / JSON-RPC `-32602` 与 `Expected input_schema` 原文保留给模型自纠，不被误改写为 `Request timed out. Please try again.`；普通超时仍显示超时提示。 |
+| 结构化 MCP 400 与单次工具超时 | 对含 `timeout_secs` 等字段的工具触发参数校验 400，再让一个只读工具超时，随后调用一次快速工具。 | 400 结果保留原文和 `Expected input_schema`。超时结果包含工具名、等待时长和重试前检查状态的提示。服务端仅收到一次慢调用，后续快速工具正常返回。 |
 | 精简签名对象数组必填键与脚本入口选择 | 在 Compact 模式下点 **Insert** 后直调 `search_project_texts`，并让 Gemini 通过脚本工具执行只读统计。 | 首轮签名透出 `queries: {pattern}[]` 减少猜参 400；较长或含嵌套引号的脚本优先用已启用的 `run_script`，或 `run_shell` 显式 `shell:"bash"` + `<<'EOF'`（默认 PowerShell 用多行 here-string 管道给 `python -`）；不使用长/带引号的 `python -c`，无 `\vert{}` 或 `\_` 转义损坏。 |
 | Build / Apps 首页按钮位置与工作区结果折叠 | 打开 `/app/apps` 观察 `+` 号旁 MCP 按钮对齐；进入 `/apps/<id>` 触发工具回传或发送 `Remind`。 | `/app/apps` MCP 按钮位于 `+` 号右侧同一行；`/apps/<id>` 左侧用户气泡内 `<function_result>` 与提醒自动折叠并可展开。 |
 | `Remind` + 用户提问折叠与展开 | 在 Gemini、AI Studio Playground 与 Build / Apps 点击 **Remind**，输入简短提问并发送，再点击折叠条展开查看。 | 用户提问完整保留在折叠条上方，折叠条标题为 **MCP提醒** / **MCP Reminder**（非 `工具结果`），点击可展开提醒正文；正文单独提及 `<function_result>` 不被误折叠。 |
@@ -68,6 +68,7 @@ pnpm test:dom
 | v0.2.6 · 开源合规、权限门控与清除卸载链接 | 产物包含 GPL/MIT/第三方声明（覆盖直接/传递 JS 依赖与 Tailwind 3.4.19 原文）且无 `Cover*`；GA 权限与统计卡片按密钥门控；Chrome 省略 `gecko`、Firefox 保留自有 ID；启动与更新主动清除旧卸载链接。 | [许可证单测]、[Manifest 单测]、[遥测单测] 中的 `clearUninstallUrl` |
 | v0.2.7 · 自定义指令持久化与导入导出 | 自定义指令改由后台串行写入 chrome.storage.local，旧 localStorage 一次性迁移并清理页面副本，跨标签实时同步；导入/导出支持 JSON/纯文本及大小/格式校验，禁用态也可一键导入。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测] |
 | v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
+| v0.2.9 · 120s 分层超时、`<system>` 防误折叠与 Gemini 多语言控件/气泡修复 | 单次调用 120s + 8s 探活 + 133s IPC 桥 + 138s 队列兜底，仅 `ipc_undelivered` 重试一次且超时/400 不误判断连；字面 `<system>` 与引用 `</function_result>` 不误折叠或截断；Gemini 控件按图标与输入容器作用域跨语种识别、保留多段草稿并末尾追加芯片，纯指令/提醒气泡去重并还原换行。 | [工具超时单测]、[桥接重试单测]、[错误传播 DOM]、[Gemini DOM] 中的 `mentioning <system>`、`non-EN/ZH locales`、`icon-based Stop`、`Quill <p>-split`、`Out-of-composer`、`nested wrapper`、`appends chip payload` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
@@ -87,10 +88,22 @@ pnpm test:dom
 [自定义指令跨上下文单测]: ../pages/content/src/stores/customInstructionsCrossContext.test.ts
 [后台错误分类单测]: ../chrome-extension/src/background/tool-call-error.test.ts
 [SDK 错误元数据单测]: ../chrome-extension/src/mcpclient/toolErrorMeta.test.ts
+[工具超时单测]: ../chrome-extension/src/mcpclient/toolCallTimeout.test.ts
+[桥接重试单测]: ../pages/content/src/core/contextBridgeRetry.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.2.9（2026-12-08）
+
+- 变更与验证记录：
+  - 构建：`pnpm build` 13/13 通过（`dist/manifest.json` 版本 `0.2.9` / `v0.2.9`，`dist/THIRD_PARTY_NOTICES.txt` 收录 22 个打包依赖并包含 `.../tree/v0.2.9`）；`pnpm type-check` 11/11 通过。
+  - 测试：`pnpm test:unit` 140/140 通过（新增 `toolCallTimeout.test.ts` 与 `contextBridgeRetry.test.ts`）；`pnpm test:dom` 144/144 通过（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 87/87、`gemini-navigation.test.ts` 2/2、`chatgpt.test.ts` 10/10、`mcp-error-propagation.test.ts` 10/10）。
+- 用户实机 Chrome 验证（Windows 11 Chrome，配合本地 WebCodex + `@srbhptl39/mcp-superassistant-proxy@0.1.9`）：
+  - Gemini 实测 70 秒慢命令（`webcodex.run_shell` 转后台 Job + `observe_jobs` 55s 等待 + 后续 `echo ok`），在 Service Worker 控制台抓包确认新版仅发送 **1 次** `observe_jobs`（不再在 30 秒触发重复发送），后续命令正常执行并回传。
+  - Gemini 实测纯 MCP Instructions / Reminder 气泡恢复干净展示，不再重复渲染读屏前缀（`你说 ...` / `You said ...`）、合并段落换行或残留独立 `---` 分隔线。
+- 尚未实测范围：AI Studio Playground / Build Apps 真机 Chrome 手测（本次发布时 AI Studio 暂无法访问，已由无头 Chrome DOM 回归 `aistudio.test.ts` 19/19 与 `aistudio-apps.test.ts` 16/16 覆盖）、Gemini 非中英文界面（`?hl=ja`/`?hl=fr`）与多段草稿 / 字面 `<system>` 实机手测（已由无头 Chrome DOM `gemini.test.ts` 87/87 覆盖）、本次更新版本号后重新构建的 `v0.2.9` `dist/` 二次 Chrome 手测、macOS Chrome 手测（由 GitHub Actions `macos-latest` CI 覆盖构建、单测、DOM 测试与 ZIP 校验）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.8（2026-12-07）
 
