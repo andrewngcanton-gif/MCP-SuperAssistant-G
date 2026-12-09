@@ -68,6 +68,10 @@ export const hasShortRunShellTimeout = (defaultTimeoutSecs: number | undefined):
   defaultTimeoutSecs > 0 &&
   defaultTimeoutSecs <= SHORT_RUN_SHELL_TIMEOUT_SECS;
 
+export const hasExplicitWebCodexNamespace = (
+  tools: ReadonlyArray<{ name?: string }> | undefined,
+): boolean => !!tools?.some(tool => /^(?:mcp__)?webcodex(?:\.|__).+/i.test(tool?.name?.trim() ?? ''));
+
 const BASE_NAMES = [
   'edit_project_files',
   'run_shell',
@@ -128,13 +132,11 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
   // there. Fall back only to an unqualified local server that advertises run_shell together with
   // work_on_project or both list_projects and edit_project_files (matching rtkInstructions and
   // compact partitioning so generic unqualified `list_projects` + `run_shell` servers are ignored).
-  const hasExplicitWebCodexNamespace = tools.some(tool =>
-    /^(?:mcp__)?webcodex(?:\.|__)/i.test(tool?.name?.trim() ?? ''),
-  );
+  const explicitNamespace = hasExplicitWebCodexNamespace(tools);
   const named = [...servers.entries()]
     .filter(([prefix, group]) => /^(?:mcp__)?webcodex$/i.test(prefix) && hasGuidedTool(group))
     .map(([, group]) => group);
-  const fallback = hasExplicitWebCodexNamespace
+  const fallback = explicitNamespace
     ? []
     : [...servers.entries()]
         .filter(

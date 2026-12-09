@@ -11,6 +11,8 @@
  * identified by an explicit WebCodex namespace or a matching pair of project tools.
  */
 
+import { hasExplicitWebCodexNamespace } from './webcodexInstructions';
+
 export interface AdvertisedTool {
   name: string;
   schema?: string;
@@ -47,7 +49,8 @@ const matchBaseName = (advertised: string, base: BaseName): { prefix: string; fu
 
 /**
  * Resolve the WebCodex tool names to reference, or null when this tool set has no
- * WebCodex surface. Prefer an explicit namespace even when project setup is disabled.
+ * WebCodex surface. Prefer an explicit namespace even when project setup or runner
+ * tools are disabled there, so unrelated unqualified servers are never picked up.
  */
 export const resolveWebCodexRtkTools = (tools: AdvertisedTool[] | undefined): WebCodexRtkTools | null => {
   if (!tools || tools.length === 0) return null;
@@ -74,14 +77,16 @@ export const resolveWebCodexRtkTools = (tools: AdvertisedTool[] | undefined): We
   const named = [...servers.entries()]
     .filter(([prefix, group]) => /^(?:mcp__)?webcodex$/i.test(prefix) && hasRunner(group))
     .map(([, group]) => group);
-  const fallback = [...servers.entries()]
-    .filter(
-      ([prefix, group]) =>
-        prefix === '' &&
-        hasRunner(group) &&
-        (group.has('work_on_project') || (group.has('list_projects') && group.has('edit_project_files'))),
-    )
-    .map(([, group]) => group);
+  const fallback = hasExplicitWebCodexNamespace(tools)
+    ? []
+    : [...servers.entries()]
+        .filter(
+          ([prefix, group]) =>
+            prefix === '' &&
+            hasRunner(group) &&
+            (group.has('work_on_project') || (group.has('list_projects') && group.has('edit_project_files'))),
+        )
+        .map(([, group]) => group);
   const candidates = named.length ? named : fallback;
   if (candidates.length !== 1) return null;
 

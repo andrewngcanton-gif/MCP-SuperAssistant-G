@@ -4,6 +4,7 @@ import { geminiCompactInstructions } from './website_specific_instruction/gemini
 import { buildRtkInstructions, resolveWebCodexRtkTools } from './rtkInstructions';
 import {
   buildWebCodexFileEditGuidance,
+  hasExplicitWebCodexNamespace,
   hasShortRunShellTimeout,
   resolveWebCodexFileTools,
 } from './webcodexInstructions';
@@ -212,8 +213,9 @@ const splitToolNamespace = (name: string): { prefix: string; base: string } => {
   return { prefix: '', base: name };
 };
 
-const isWebCodexGroup = (prefix: string, bases: Set<string>): boolean => {
+const isWebCodexGroup = (prefix: string, bases: Set<string>, blockUnqualifiedFallback = false): boolean => {
   if (/^(?:mcp__)?webcodex(?:\.|__)$/i.test(prefix)) return true;
+  if (blockUnqualifiedFallback) return false;
   return (
     prefix === '' &&
     bases.has('run_shell') &&
@@ -236,9 +238,11 @@ export const partitionToolsForCompactIndex = <T extends CompactToolInput>(tools:
     groups.set(prefix, list);
   }
 
+  const blockUnqualifiedWebCodexFallback = hasExplicitWebCodexNamespace(tools);
   const hasLargeWebCodex = [...groups.entries()].some(
     ([prefix, items]) =>
-      isWebCodexGroup(prefix, new Set(items.map(i => i.base))) && items.length > WEBCODEX_CORE_ORDER.length,
+      isWebCodexGroup(prefix, new Set(items.map(i => i.base)), blockUnqualifiedWebCodexFallback) &&
+      items.length > WEBCODEX_CORE_ORDER.length,
   );
   if (tools.length <= 10 && !hasLargeWebCodex) {
     return { core: [...tools], deferredGroups: [] };
@@ -249,7 +253,7 @@ export const partitionToolsForCompactIndex = <T extends CompactToolInput>(tools:
 
   for (const [prefix, items] of groups.entries()) {
     const bases = new Set(items.map(i => i.base));
-    if (isWebCodexGroup(prefix, bases)) {
+    if (isWebCodexGroup(prefix, bases, blockUnqualifiedWebCodexFallback)) {
       const byBase = new Map(items.map(i => [i.base, i.tool]));
       const picked = new Set<string>();
       for (const base of WEBCODEX_CORE_ORDER) {

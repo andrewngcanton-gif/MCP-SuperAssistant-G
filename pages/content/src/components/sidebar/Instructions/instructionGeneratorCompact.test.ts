@@ -11,7 +11,7 @@ import {
   oneLiner,
   partitionToolsForCompactIndex,
 } from './instructionGeneratorCompact';
-import { buildRtkInstructions } from './rtkInstructions';
+import { buildRtkInstructions, resolveWebCodexRtkTools } from './rtkInstructions';
 import {
   buildWebCodexFileEditGuidance,
   readRunShellDefaultTimeoutSecs,
@@ -813,16 +813,75 @@ test('readRunShellDefaultTimeoutSecs and short-timeout guidance handle schema ed
     assert.ok(!reminderOut.includes('WebCodex'));
   }
 
-  // When an explicit webcodex namespace exists (even with all guided tools disabled), never fall
-  // back to unrelated unqualified tools that happen to share WebCodex base names.
-  const disabledNamedWithUnqualified = [
-    { name: 'webcodex.observe_jobs', schema: '{}', description: 'Observe background jobs.' },
-    { name: 'list_projects', schema: '{}', description: 'List projects.' },
-    { name: 'edit_project_files', schema: '{}', description: 'Edit files.' },
-    { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
-  ];
-  assert.equal(resolveWebCodexFileTools(disabledNamedWithUnqualified), null);
-  assert.equal(buildWebCodexFileEditGuidance(disabledNamedWithUnqualified), '');
+  // When an explicit webcodex namespace exists (even with all guided/runner tools disabled),
+  // never fall back to unrelated unqualified tools that happen to share WebCodex base names.
+  for (const prefix of ['webcodex.', 'mcp__webcodex__']) {
+    const disabledNamedWithUnqualified = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'edit_project_files', schema: '{}', description: 'Edit files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ];
+    assert.equal(resolveWebCodexFileTools(disabledNamedWithUnqualified), null);
+    assert.equal(buildWebCodexFileEditGuidance(disabledNamedWithUnqualified), '');
+    assert.equal(resolveWebCodexRtkTools(disabledNamedWithUnqualified), null);
+    assert.equal(buildRtkInstructions(disabledNamedWithUnqualified), '');
+
+    const compactIsolated = withHost('gemini.google.com', () =>
+      generateInstructionsCompact(disabledNamedWithUnqualified, '', false, true),
+    );
+    assert.ok(!compactIsolated.includes('WEBCODEX RULES'));
+    assert.ok(!compactIsolated.includes('Default `timeout_secs`'));
+    assert.ok(!compactIsolated.includes('RTK OUTPUT COMPRESSION'));
+
+    const fullIsolated = withHost('gemini.google.com', () =>
+      generateInstructionsForMode('full', disabledNamedWithUnqualified, '', false, true),
+    );
+    assert.ok(!fullIsolated.includes('WEBCODEX RULES'));
+    assert.ok(!fullIsolated.includes('Default `timeout_secs`'));
+    assert.ok(!fullIsolated.includes('RTK OUTPUT COMPRESSION'));
+
+    const reminderIsolated = generateInstructionReminder(disabledNamedWithUnqualified, true);
+    assert.ok(!reminderIsolated.includes('timeout_secs'));
+    assert.ok(!reminderIsolated.includes('WebCodex'));
+    assert.ok(!reminderIsolated.includes('RTK:'));
+
+    // Also block unqualified fallback when explicit WebCodex exposes only non-runner guided tools
+    // or when the unqualified server advertises work_on_project + run_shell/run_process.
+    const editOnlyNamedWithUnqualified = [
+      { name: `${prefix}edit_project_files`, schema: '{}', description: 'Edit files.' },
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'edit_project_files', schema: '{}', description: 'Other edit files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ];
+    assert.deepEqual(resolveWebCodexFileTools(editOnlyNamedWithUnqualified), {
+      editProjectFiles: `${prefix}edit_project_files`,
+    });
+    assert.equal(resolveWebCodexRtkTools(editOnlyNamedWithUnqualified), null);
+    assert.equal(buildRtkInstructions(editOnlyNamedWithUnqualified), '');
+    const reminderEditOnly = generateInstructionReminder(editOnlyNamedWithUnqualified, true);
+    assert.ok(!reminderEditOnly.includes('RTK:'));
+    assert.ok(!reminderEditOnly.includes('timeout_secs'));
+
+    const namedWithUnqualifiedV050 = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      { name: 'work_on_project', schema: '{}', description: 'Open project session.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+      { name: 'run_process', schema: '{}', description: 'Run a process.' },
+    ];
+    assert.equal(resolveWebCodexFileTools(namedWithUnqualifiedV050), null);
+    assert.equal(resolveWebCodexRtkTools(namedWithUnqualifiedV050), null);
+
+    // Compact partitioning also ignores unrelated unqualified groups when an explicit WebCodex
+    // namespace is present (10 total tools stay inline instead of triggering WebCodex deferral).
+    const mixedPartitionTools = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      ...makeWebCodex051CliTools(''),
+    ];
+    const mixedPartition = partitionToolsForCompactIndex(mixedPartitionTools);
+    assert.equal(mixedPartition.core.length, mixedPartitionTools.length);
+    assert.deepEqual(mixedPartition.deferredGroups, []);
+  }
 
   // Unqualified real WebCodex surfaces (v0.5.0 with work_on_project, or v0.5.1 with
   // list_projects + edit_project_files) still detect 60s vs 600s accurately.
