@@ -2,7 +2,11 @@
 import { chatgptInstructions } from './website_specific_instruction/chatgpt';
 import { geminiCompactInstructions } from './website_specific_instruction/gemini';
 import { buildRtkInstructions, resolveWebCodexRtkTools } from './rtkInstructions';
-import { buildWebCodexFileEditGuidance, resolveWebCodexFileTools } from './webcodexInstructions';
+import {
+  buildWebCodexFileEditGuidance,
+  hasShortRunShellTimeout,
+  resolveWebCodexFileTools,
+} from './webcodexInstructions';
 
 /**
  * Token-efficient instruction generator (tiered progressive discovery).
@@ -15,6 +19,7 @@ import { buildWebCodexFileEditGuidance, resolveWebCodexFileTools } from './webco
 export interface CompactToolInput {
   name: string;
   schema?: string;
+  input_schema?: unknown;
   description?: string;
 }
 
@@ -364,15 +369,22 @@ export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWit
   const deferredCount = deferredGroups.reduce((sum, g) => sum + g.names.length, 0);
   const wcFiles = resolveWebCodexFileTools(tools);
 
+  const shortTimeoutFull = hasShortRunShellTimeout(wcFiles?.runShellDefaultTimeoutSecs)
+    ? `; slow tests/builds: pass timeout_secs (default ${wcFiles.runShellDefaultTimeoutSecs}s)`
+    : '';
+  const shortTimeoutCompact = hasShortRunShellTimeout(wcFiles?.runShellDefaultTimeoutSecs)
+    ? `; timeout_secs>${wcFiles.runShellDefaultTimeoutSecs}s for slow tests`
+    : '';
+
   let wcHintFull = '';
   let wcHintCompact = '';
   if (wcFiles?.editProjectFiles) {
     if (wcFiles.runScript && wcFiles.runShell) {
-      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
-      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...')${shortTimeoutFull}.`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...')${shortTimeoutCompact}.`;
     } else if (wcFiles.runShell) {
-      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd).`;
-      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd).`;
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd)${shortTimeoutFull}.`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd)${shortTimeoutCompact}.`;
     } else if (wcFiles.runScript) {
       wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; use ${wcFiles.runScript}.`;
       wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; use ${wcFiles.runScript}.`;
@@ -381,11 +393,11 @@ export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWit
       wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; stop.`;
     }
   } else if (wcFiles?.runScript && wcFiles.runShell) {
-    wcHintFull = `\nWebCodex scripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
-    wcHintCompact = `\nScripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+    wcHintFull = `\nWebCodex scripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...')${shortTimeoutFull}.`;
+    wcHintCompact = `\nScripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...')${shortTimeoutCompact}.`;
   } else if (wcFiles?.runShell) {
-    wcHintFull = `\nWebCodex scripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd).`;
-    wcHintCompact = `\nScripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd).`;
+    wcHintFull = `\nWebCodex scripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd)${shortTimeoutFull}.`;
+    wcHintCompact = `\nScripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd)${shortTimeoutCompact}.`;
   } else if (wcFiles?.runScript) {
     wcHintFull = `\nWebCodex scripts: use ${wcFiles.runScript} (raw r'...' for backslashes).`;
     wcHintCompact = `\nScripts: ${wcFiles.runScript} (r'...' for backslashes).`;

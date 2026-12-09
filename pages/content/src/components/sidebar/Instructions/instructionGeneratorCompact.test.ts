@@ -12,7 +12,11 @@ import {
   partitionToolsForCompactIndex,
 } from './instructionGeneratorCompact';
 import { buildRtkInstructions } from './rtkInstructions';
-import { buildWebCodexFileEditGuidance } from './webcodexInstructions';
+import {
+  buildWebCodexFileEditGuidance,
+  readRunShellDefaultTimeoutSecs,
+  resolveWebCodexFileTools,
+} from './webcodexInstructions';
 import { generateInstructionsForMode } from './instructionPipeline';
 
 const makeWebCodexTools = () => [
@@ -664,4 +668,127 @@ test('Full prompt keeps WebCodex-only rules out of non-WebCodex servers even whe
   assert.ok(!full.includes('WEBCODEX RULES'));
   assert.ok(!full.includes('RTK OUTPUT COMPRESSION'));
   assert.ok(!full.includes('webcodex.'));
+});
+
+const makeRunShellSchema = (defaultTimeoutSecs?: unknown) =>
+  JSON.stringify({
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Configured project id.' },
+      command: { type: 'string', description: 'Shell command to run.' },
+      timeout_secs:
+        defaultTimeoutSecs === undefined
+          ? { type: 'integer', minimum: 1 }
+          : { type: 'integer', default: defaultTimeoutSecs, minimum: 1 },
+    },
+    required: ['project', 'command'],
+  });
+
+const withRunShellTimeout = <T extends { name: string; schema: string }>(
+  tools: T[],
+  defaultTimeoutSecs?: unknown,
+): T[] =>
+  tools.map(tool =>
+    /(?:^|\.|__)run_shell$/.test(tool.name)
+      ? { ...tool, schema: makeRunShellSchema(defaultTimeoutSecs) }
+      : tool,
+  );
+
+test('WebCodex run_shell short default timeout (v0.5.0 = 60s) adds timeout_secs guidance across Compact, Full, and Reminder', () => {
+  const v050Tools = withRunShellTimeout(makeWebCodexTools(), 60);
+
+  const resolved = resolveWebCodexFileTools(v050Tools);
+  assert.equal(resolved?.runShellDefaultTimeoutSecs, 60);
+
+  const guidance = buildWebCodexFileEditGuidance(v050Tools);
+  assert.ok(
+    guidance.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+
+  const compact = withHost('gemini.google.com', () => generateInstructionsCompact(v050Tools, '', false, false));
+  assert.ok(
+    compact.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+  assert.ok(compact.length < 3200, `expected v0.5.0 compact prompt < 3200 chars, got ${compact.length}`);
+
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', v050Tools, '', false, false));
+  assert.ok(
+    full.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+
+  const reminderNoRtk = generateInstructionReminder(v050Tools, false);
+  assert.ok(reminderNoRtk.includes('timeout_secs') && reminderNoRtk.includes('60s'));
+  assert.ok(reminderNoRtk.length < 760, `expected v0.5.0 reminder (no RTK) < 760 chars, got ${reminderNoRtk.length}`);
+
+  const reminderWithRtk = generateInstructionReminder(v050Tools, true);
+  assert.ok(reminderWithRtk.includes('timeout_secs') && reminderWithRtk.includes('60s'));
+  assert.ok(reminderWithRtk.length < 850, `expected v0.5.0 reminder (RTK) < 850 chars, got ${reminderWithRtk.length}`);
+});
+
+test('WebCodex v0.5.1+ cli default timeout (600s) omits the short-timeout guidance with zero extra overhead', () => {
+  const prefixedV051 = withRunShellTimeout(makeWebCodex051CliTools('webcodex.'), 600);
+  const unqualifiedV051 = withRunShellTimeout(makeWebCodex051CliTools(''), 600);
+
+  for (const tools of [prefixedV051, unqualifiedV051]) {
+    const resolved = resolveWebCodexFileTools(tools);
+    assert.equal(resolved?.runShellDefaultTimeoutSecs, 600);
+
+    const guidance = buildWebCodexFileEditGuidance(tools);
+    assert.ok(!guidance.includes('timeout_secs'), '600s default should not add short-timeout warning');
+
+    const compact = withHost('gemini.google.com', () => generateInstructionsCompact(tools, '', false, false));
+    assert.ok(!compact.includes('Default `timeout_secs`'));
+
+    const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+    assert.ok(!full.includes('Default `timeout_secs`'));
+
+    const reminder = generateInstructionReminder(tools, true);
+    assert.ok(!reminder.includes('timeout_secs'));
+  }
+});
+
+test('readRunShellDefaultTimeoutSecs and short-timeout guidance handle schema edge cases and non-WebCodex isolation', () => {
+  // Custom short default uses the schema value verbatim; boundary 61s does not trigger.
+  const custom30 = withRunShellTimeout(makeWebCodexTools(), 30);
+  assert.ok(buildWebCodexFileEditGuidance(custom30).includes('Default `timeout_secs` is 30s;'));
+  const boundary61 = withRunShellTimeout(makeWebCodexTools(), 61);
+  assert.ok(!buildWebCodexFileEditGuidance(boundary61).includes('timeout_secs'));
+
+  // Falls back to input_schema object when schema string is absent or malformed JSON.
+  const fallbackTool = {
+    name: 'webcodex.run_shell',
+    schema: '{invalid json',
+    input_schema: {
+      type: 'object',
+      properties: { timeout_secs: { type: 'integer', default: 60 } },
+    },
+  };
+  assert.equal(readRunShellDefaultTimeoutSecs(fallbackTool), 60);
+  assert.ok(
+    buildWebCodexFileEditGuidance([
+      { name: 'webcodex.list_projects', schema: '{}', description: 'List projects.' },
+      fallbackTool,
+    ]).includes('Default `timeout_secs` is 60s;'),
+  );
+
+  // Missing / invalid / non-positive defaults stay silent and never throw.
+  for (const badDefault of [undefined, 0, -5, '60', null, true]) {
+    const badTools = withRunShellTimeout(makeWebCodexTools(), badDefault);
+    assert.equal(resolveWebCodexFileTools(badTools)?.runShellDefaultTimeoutSecs, undefined);
+    assert.ok(!buildWebCodexFileEditGuidance(badTools).includes('timeout_secs'));
+  }
+  assert.equal(readRunShellDefaultTimeoutSecs({ name: 'webcodex.run_shell', schema: '{broken' }), undefined);
+
+  // Disabled run_shell never mentions timeout_secs.
+  const noRunShell = withRunShellTimeout(makeWebCodexTools(), 60).filter(t => t.name !== 'webcodex.run_shell');
+  assert.ok(!buildWebCodexFileEditGuidance(noRunShell).includes('timeout_secs'));
+
+  // Non-WebCodex server with a 60s run_shell remains completely unaffected.
+  assert.equal(
+    buildWebCodexFileEditGuidance([
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+      { name: 'read_file', schema: '{}', description: 'Read a file.' },
+    ]),
+    '',
+  );
 });

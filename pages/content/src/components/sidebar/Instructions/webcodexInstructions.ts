@@ -10,19 +10,63 @@
  * model to stop/report rather than inventing a tool or naming another server.
  */
 
+export const SHORT_RUN_SHELL_TIMEOUT_SECS = 60;
+
 export interface AdvertisedTool {
   name: string;
   schema?: string;
+  input_schema?: unknown;
   description?: string;
 }
 
 export interface WebCodexFileTools {
   editProjectFiles?: string;
   runShell?: string;
+  runShellDefaultTimeoutSecs?: number;
   runScript?: string;
   searchProjectTexts?: string;
   readFiles?: string;
 }
+
+const parseToolSchemaObject = (tool: AdvertisedTool | undefined): Record<string, unknown> | null => {
+  if (!tool) return null;
+  if (typeof tool.schema === 'string' && tool.schema.trim()) {
+    try {
+      const parsed = JSON.parse(tool.schema);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall back to input_schema if available.
+    }
+  }
+  if (tool.input_schema && typeof tool.input_schema === 'object' && !Array.isArray(tool.input_schema)) {
+    return tool.input_schema as Record<string, unknown>;
+  }
+  return null;
+};
+
+/**
+ * Extract a positive finite `properties.timeout_secs.default` from a tool's JSON Schema.
+ * WebCodex v0.5.0 (and non-cli surfaces) advertises `default: 60`, while v0.5.1+ cli
+ * raises it to `600`.
+ */
+export const readRunShellDefaultTimeoutSecs = (tool: AdvertisedTool | undefined): number | undefined => {
+  const schema = parseToolSchemaObject(tool);
+  const props = schema?.properties;
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return undefined;
+  const timeoutProp = (props as Record<string, unknown>).timeout_secs;
+  if (!timeoutProp || typeof timeoutProp !== 'object' || Array.isArray(timeoutProp)) return undefined;
+  const rawDefault = (timeoutProp as Record<string, unknown>).default;
+  if (typeof rawDefault !== 'number' || !Number.isFinite(rawDefault) || rawDefault <= 0) return undefined;
+  return rawDefault;
+};
+
+export const hasShortRunShellTimeout = (defaultTimeoutSecs: number | undefined): defaultTimeoutSecs is number =>
+  typeof defaultTimeoutSecs === 'number' &&
+  Number.isFinite(defaultTimeoutSecs) &&
+  defaultTimeoutSecs > 0 &&
+  defaultTimeoutSecs <= SHORT_RUN_SHELL_TIMEOUT_SECS;
 
 const BASE_NAMES = [
   'edit_project_files',
@@ -53,21 +97,24 @@ const matchBaseName = (advertised: string, base: BaseName): { prefix: string; fu
 export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): WebCodexFileTools | null => {
   if (!tools || tools.length === 0) return null;
 
-  // server prefix -> base name -> advertised full name
-  const servers = new Map<string, Map<BaseName, string>>();
+  // server prefix -> base name -> matched advertised tool entry
+  const servers = new Map<string, Map<BaseName, { full: string; tool: AdvertisedTool }>>();
   for (const tool of tools) {
     const name = tool?.name?.trim();
     if (!name) continue;
     for (const base of BASE_NAMES) {
       const match = matchBaseName(name, base);
       if (!match) continue;
-      const group = servers.get(match.prefix) ?? new Map<BaseName, string>();
-      if (!group.has(base) || name < group.get(base)!) group.set(base, match.full);
+      const group = servers.get(match.prefix) ?? new Map<BaseName, { full: string; tool: AdvertisedTool }>();
+      const existing = group.get(base);
+      if (!existing || name < existing.full) group.set(base, { full: match.full, tool });
       servers.set(match.prefix, group);
     }
   }
 
-  const hasGuidedTool = (group: Map<BaseName, string> | undefined): group is Map<BaseName, string> =>
+  const hasGuidedTool = (
+    group: Map<BaseName, { full: string; tool: AdvertisedTool }> | undefined,
+  ): group is Map<BaseName, { full: string; tool: AdvertisedTool }> =>
     !!(
       group &&
       (group.has('edit_project_files') ||
@@ -95,16 +142,19 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
   if (candidates.length !== 1) return null;
 
   const group = candidates[0];
-  const edit = group.get('edit_project_files');
-  const shell = group.get('run_shell');
-  const script = group.get('run_script');
-  const search = group.get('search_project_texts');
-  const read = group.get('read_files');
+  const edit = group.get('edit_project_files')?.full;
+  const shellEntry = group.get('run_shell');
+  const shell = shellEntry?.full;
+  const runShellDefaultTimeoutSecs = readRunShellDefaultTimeoutSecs(shellEntry?.tool);
+  const script = group.get('run_script')?.full;
+  const search = group.get('search_project_texts')?.full;
+  const read = group.get('read_files')?.full;
   if (!edit && !shell && !script && !search && !read) return null;
 
   return {
     ...(edit ? { editProjectFiles: edit } : {}),
     ...(shell ? { runShell: shell } : {}),
+    ...(runShellDefaultTimeoutSecs !== undefined ? { runShellDefaultTimeoutSecs } : {}),
     ...(script ? { runScript: script } : {}),
     ...(search ? { searchProjectTexts: search } : {}),
     ...(read ? { readFiles: read } : {}),
@@ -143,8 +193,11 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
     const scriptHint = names.runScript
       ? `Large/nested-quote scripts (read/parse/edit): \`${names.runScript}\`.`
       : 'Split long scripts.';
+    const timeoutHint = hasShortRunShellTimeout(names.runShellDefaultTimeoutSecs)
+      ? ` Default \`timeout_secs\` is ${names.runShellDefaultTimeoutSecs}s; pass \`timeout_secs\` (e.g. 300-1800) for slow tests/builds.`
+      : '';
     bullets.push(
-      `- ${scriptHint} \`${names.runShell}\`: \`shell:"bash"\`+\`<<'EOF'\`. Default PowerShell: omit \`shell\`, use a multiline single-quoted here-string (col-0 \`'@\`) to write files or pipe to \`python -\`. No long/quoted \`python -c\`. \`replace/split/join\` or \`r'...'\`; verify edits in same call.`,
+      `- ${scriptHint} \`${names.runShell}\`: \`shell:"bash"\`+\`<<'EOF'\`. Default PowerShell: omit \`shell\`, use a multiline single-quoted here-string (col-0 \`'@\`) to write files or pipe to \`python -\`. No long/quoted \`python -c\`. \`replace/split/join\` or \`r'...'\`; verify edits in same call.${timeoutHint}`,
     );
   } else if (names.runScript) {
     bullets.push(
