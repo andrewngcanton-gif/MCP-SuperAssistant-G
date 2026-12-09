@@ -90,7 +90,7 @@ export const WEBSITE_CONFIGS: Array<{
         // streamingContainerSelectors: ['.code-block'],
         targetSelectors: ['pre'],
         streamingContainerSelectors: ['pre'],
-        function_result_selector: ['div.query-content'],
+        function_result_selector: ['div.query-content', 'div[data-testid="user-prompt-content"]'],
       },
     },
     {

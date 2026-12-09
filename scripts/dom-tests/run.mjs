@@ -226,7 +226,7 @@ const poll = setInterval(() => {
 }
 
 const suites = process.argv.slice(2);
-const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts'];
+const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'gemini-capsule-compat.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts'];
 const chromePath = findChromeBinary();
 
 let grandTotal = 0;

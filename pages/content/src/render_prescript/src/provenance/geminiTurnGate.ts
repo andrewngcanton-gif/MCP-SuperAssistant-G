@@ -17,6 +17,18 @@ import {
   looksLikeGeminiSendControl,
   resolveActiveGeminiComposer,
 } from "./geminiControls";
+import {
+  GEMINI_MODEL_RESPONSE_SELECTOR,
+  GEMINI_MODEL_RESPONSE_TURN_ID_ATTR,
+  GEMINI_TURN_WRAPPER_BOUNDARY_SELECTOR,
+  GEMINI_USER_QUERY_SELECTOR,
+  closestGeminiModelResponse,
+  collectGeminiModelResponseIds,
+  countGeminiUserQueries,
+  isInsideGeminiUserMessage,
+  queryGeminiModelResponses,
+  queryGeminiUserQueries,
+} from "./geminiDom";
 
 export type GeminiSubmissionKind = "user" | "tool-result" | "recovery";
 
@@ -140,7 +152,7 @@ export const markGeminiToolResultSent = (detail: {
     callId: detail.callId ?? null,
     token: ++toolResultSentSequence,
     userQueryCountAtSend:
-      detail.userQueryCountAtSend ?? (isBrowser() ? document.querySelectorAll('user-query').length : 0),
+      detail.userQueryCountAtSend ?? (isBrowser() ? countGeminiUserQueries() : 0),
   };
 };
 
@@ -159,21 +171,109 @@ const isSameGeminiLandingToConcrete = (fromPath: string, toPath: string): boolea
   isGeminiNewChatPath(fromPath) &&
   isGeminiConcreteChatPath(toPath);
 
-const snapshotExistingDomAsHistorical = (): void => {
+const hasIncompleteToolCallText = (raw: string | null | undefined): boolean => {
+  const text = raw ?? "";
+  if (!text) return false;
+  const jsonStarts = (text.match(/function_call_start/g) || []).length;
+  const jsonEnds = (text.match(/function_call_end/g) || []).length;
+  if (jsonStarts > jsonEnds) return true;
+  if (text.includes("<function_calls>") && !text.includes("</function_calls>")) return true;
+  if (text.includes("<invoke") && !text.includes("</invoke>")) return true;
+  return false;
+};
+
+const hasCompleteToolCallText = (raw: string | null | undefined): boolean => {
+  const text = raw ?? "";
+  if (!text) return false;
+  const jsonStarts = (text.match(/function_call_start/g) || []).length;
+  const jsonEnds = (text.match(/function_call_end/g) || []).length;
+  if (jsonStarts > 0 && jsonEnds >= jsonStarts) return true;
+  if (text.includes("<function_calls>") && text.includes("</function_calls>")) return true;
+  if (text.includes("<invoke") && text.includes("</invoke>")) return true;
+  return false;
+};
+
+const snapshotExistingDomAsHistorical = (
+  preserveLiveStreaming = false,
+  baselineResponses: WeakSet<Element> = submissionBaselineResponses,
+): void => {
   if (!isBrowser()) return;
-  document.querySelectorAll("model-response").forEach(el => historicalResponses.add(el));
-  document.querySelectorAll("pre, code, .function-block").forEach(el => historicalBlocks.add(el));
+  const liveResponses = new WeakSet<Element>();
+  const liveBlocks = new WeakSet<Element>();
+  const liveBlockIds = new Set<string>();
+  if (preserveLiveStreaming && hasVisibleGeminiStopControl()) {
+    for (const mr of queryGeminiModelResponses()) {
+      if (historicalResponses.has(mr) || baselineResponses.has(mr)) continue;
+      if (hasSubsequentUserQuery(mr)) continue;
+      if (mr.getAttribute("data-turn-status") === "settled") continue;
+
+      const blocks = Array.from(mr.querySelectorAll("pre, code")).filter(
+        el => !el.closest(".function-block") && !(el.tagName === "CODE" && el.closest("pre")),
+      );
+      const hasCompletedCard = Boolean(mr.querySelector(".function-block.function-complete"));
+      const hasAnyCompleteBlock = hasCompletedCard || blocks.some(el => hasCompleteToolCallText(el.textContent));
+      const hasAnyIncompleteBlock = blocks.some(
+        el => !historicalBlocks.has(el) && hasIncompleteToolCallText(el.textContent),
+      );
+
+      // Spare a fresh generating response shell (empty/prose/empty-<pre>) or a response
+      // actively streaming an incomplete call so subsequent live updates can still be verified
+      // by observeGeminiBlock. Because `armed` is cleared on invalidation, a spared shell still
+      // cannot auto-execute unless a real incomplete -> complete stream is observed under Stop.
+      if (!hasAnyCompleteBlock || hasAnyIncompleteBlock) {
+        liveResponses.add(mr);
+        for (const el of blocks) {
+          if (historicalBlocks.has(el)) continue;
+          if (hasCompleteToolCallText(el.textContent)) continue;
+          liveBlocks.add(el);
+          const blockId = el.getAttribute("data-block-id");
+          if (blockId) liveBlockIds.add(blockId);
+        }
+      }
+    }
+
+    // Defensive: only spare an actively streaming incomplete block outside any model-response
+    // container (blocks inside a model-response are already classified exclusively above).
+    document.querySelectorAll("pre, code").forEach(el => {
+      if (el.closest(".function-block") || (el.tagName === "CODE" && el.closest("pre"))) return;
+      if (historicalBlocks.has(el) || liveBlocks.has(el)) return;
+      if (isInsideGeminiUserMessage(el)) return;
+      if (closestGeminiModelResponse(el)) return;
+      if (!hasIncompleteToolCallText(el.textContent)) return;
+      if (hasSubsequentUserQuery(el)) return;
+      liveBlocks.add(el);
+      const blockId = el.getAttribute("data-block-id");
+      if (blockId) liveBlockIds.add(blockId);
+    });
+  }
+  queryGeminiModelResponses().forEach(el => {
+    if (liveResponses.has(el)) return;
+    historicalResponses.add(el);
+  });
+  document.querySelectorAll("pre, code, .function-block").forEach(el => {
+    if (liveBlocks.has(el)) return;
+    const src = (el as any)._mcpSource as Element | undefined;
+    if (src && liveBlocks.has(src)) return;
+    const elBlockId = el.getAttribute("data-block-id");
+    if (
+      elBlockId &&
+      Array.from(liveBlockIds).some(id => elBlockId === id || elBlockId.startsWith(`${id}-s`))
+    ) {
+      return;
+    }
+    historicalBlocks.add(el);
+  });
 };
 
 const snapshotSubmissionBaselineResponses = (): void => {
   submissionBaselineResponses = new WeakSet<Element>();
   if (!isBrowser()) return;
-  document.querySelectorAll("model-response").forEach(el => submissionBaselineResponses.add(el));
+  queryGeminiModelResponses().forEach(el => submissionBaselineResponses.add(el));
 };
 
 const hasFreshModelResponseSinceLastSubmit = (): boolean => {
   if (!isBrowser()) return false;
-  for (const mr of Array.from(document.querySelectorAll("model-response"))) {
+  for (const mr of queryGeminiModelResponses()) {
     if (!submissionBaselineResponses.has(mr)) return true;
   }
   return false;
@@ -184,9 +284,9 @@ const normalizeText = (text: string | null | undefined): string =>
 
 const findPrecedingUserQuery = (target: Element): Element | null => {
   if (!isBrowser()) return null;
-  const queries = document.querySelectorAll("user-query");
+  const queries = queryGeminiUserQueries();
   let lastBefore: Element | null = null;
-  for (const q of Array.from(queries)) {
+  for (const q of queries) {
     if (q === target || q.contains(target)) return null;
     if ((q.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
       lastBefore = q;
@@ -197,8 +297,7 @@ const findPrecedingUserQuery = (target: Element): Element | null => {
   return lastBefore;
 };
 
-const NON_TURN_WRAPPER_SELECTOR =
-  "body, html, main, [role='main'], .chat-web, .chat-history, .main-content, infinite-scroller";
+const NON_TURN_WRAPPER_SELECTOR = GEMINI_TURN_WRAPPER_BOUNDARY_SELECTOR;
 const COMPOSER_DESCENDANT_SELECTOR =
   ".ql-editor, .input-area, .input-area-container, .chat-input-container, textarea, [contenteditable='true']";
 const GENERIC_WRAPPER_ID_RE =
@@ -207,8 +306,8 @@ const GENERIC_WRAPPER_ID_RE =
 const isSingleTurnContainer = (el: Element | null): el is Element => {
   if (!el || el.matches(NON_TURN_WRAPPER_SELECTOR)) return false;
   if (el.querySelector(COMPOSER_DESCENDANT_SELECTOR)) return false;
-  if (el.querySelectorAll("model-response").length > 1) return false;
-  if (el.querySelectorAll("user-query").length > 1) return false;
+  if (el.querySelectorAll(GEMINI_MODEL_RESPONSE_SELECTOR).length > 1) return false;
+  if (el.querySelectorAll(GEMINI_USER_QUERY_SELECTOR).length > 1) return false;
   return true;
 };
 
@@ -232,30 +331,8 @@ const resolveTurnContainer = (mr: Element | null): Element | null => {
   return null;
 };
 
-const collectTurnIds = (mr: Element | null, container: Element | null): string[] => {
-  const inner = mr?.querySelector("message-content[id], response-container[id]") ?? null;
-  const candidates = [
-    mr?.getAttribute("id"),
-    mr?.getAttribute("data-response-id"),
-    mr?.getAttribute("data-turn-id"),
-    mr?.getAttribute("data-message-id"),
-    inner?.getAttribute("id"),
-    container?.getAttribute("id"),
-    container?.getAttribute("data-turn-id"),
-    container?.getAttribute("data-response-id"),
-    container?.getAttribute("data-message-id"),
-  ];
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const value of candidates) {
-    const trimmed = value?.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      ids.push(trimmed);
-    }
-  }
-  return ids;
-};
+const collectTurnIds = (mr: Element | null, container: Element | null): string[] =>
+  collectGeminiModelResponseIds(mr, container);
 
 const blockSnapshotKeys = (element: Element): string[] => {
   const content = element.textContent ?? "";
@@ -322,9 +399,10 @@ const snapshotPendingSubmissionState = (excludeResponse?: Element | null): void 
     baselineResponseCount = 0;
     return;
   }
-  baselineUserQueryCount = document.querySelectorAll("user-query").length;
-  baselineResponseCount = document.querySelectorAll("model-response").length;
-  for (const mr of Array.from(document.querySelectorAll("model-response"))) {
+  baselineUserQueryCount = countGeminiUserQueries();
+  const responses = queryGeminiModelResponses();
+  baselineResponseCount = responses.length;
+  for (const mr of responses) {
     if (excludeResponse && mr === excludeResponse) continue;
     const prevUq = findPrecedingUserQuery(mr);
     const prevUqText = prevUq ? normalizeText(prevUq.textContent) : null;
@@ -401,13 +479,13 @@ const isHistoricalRemountForPendingSubmission = (
       return true;
     }
     if (prevUq) {
-      return document.querySelectorAll("user-query").length <= baselineUserQueryCount &&
+      return countGeminiUserQueries() <= baselineUserQueryCount &&
         matchesDisconnectedHistoricalSnapshot(source, isStreamingCall, prevUqText, {
           unidentifiedOnly: true, requireMatchingQueryText: true,
         });
     }
     return baselineResponseCount > 0 &&
-      document.querySelectorAll("model-response").length <= baselineResponseCount &&
+      queryGeminiModelResponses().length <= baselineResponseCount &&
       matchesDisconnectedHistoricalSnapshot(source, isStreamingCall, null, {
         unidentifiedOnly: true, requireMatchingQueryText: false,
       });
@@ -418,14 +496,14 @@ const isHistoricalRemountForPendingSubmission = (
   }
 
   if (prevUq) {
-    const currentUqCount = document.querySelectorAll("user-query").length;
+    const currentUqCount = countGeminiUserQueries();
     if (currentUqCount <= baselineUserQueryCount && prevUqText && answeredUserQueryTexts.has(prevUqText)) {
       return true;
     }
   }
 
   if (!prevUq && baselineResponseCount > 0) {
-    const currentResponseCount = document.querySelectorAll("model-response").length;
+    const currentResponseCount = queryGeminiModelResponses().length;
     if (
       currentResponseCount <= baselineResponseCount &&
       matchesDisconnectedHistoricalSnapshot(source, isStreamingCall, null, {
@@ -442,7 +520,7 @@ const isHistoricalRemountForPendingSubmission = (
 
 const hasSubsequentUserQuery = (target: Element): boolean => {
   if (!target.isConnected) return false;
-  const queries = document.querySelectorAll("user-query");
+  const queries = queryGeminiUserQueries();
   if (queries.length === 0) return false;
   const last = queries[queries.length - 1];
   return (target.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
@@ -450,7 +528,7 @@ const hasSubsequentUserQuery = (target: Element): boolean => {
 
 const hasForeignModelResponse = (origin: { baselineResponses?: WeakSet<Element>; modelResponses: Set<Element> }): boolean => {
   if (origin.modelResponses.size === 0) return false;
-  for (const mr of Array.from(document.querySelectorAll("model-response"))) {
+  for (const mr of queryGeminiModelResponses()) {
     if (origin.modelResponses.has(mr)) continue;
     if (origin.baselineResponses?.has(mr)) continue;
     if (historicalResponses.has(mr)) return true;
@@ -465,7 +543,12 @@ const areOriginElementsIntact = (
   modelResponses: Set<Element>,
   baselineResponses?: WeakSet<Element>,
 ): boolean => {
-  if (composer && !composer.isConnected) return false;
+  const composerIntact = !composer || composer.isConnected;
+  // Replacing the landing composer/editor during /app -> /app/<id> is only allowed to
+  // preserve migration when this submission's own modelResponse already mounted on /app
+  // and remains connected with no foreign responses.
+  const hasSurvivingOriginResponse = modelResponses.size > 0;
+  if (!composerIntact && !hasSurvivingOriginResponse) return false;
   for (const mr of modelResponses) {
     if (!mr.isConnected || hasSubsequentUserQuery(mr)) return false;
   }
@@ -477,7 +560,8 @@ const areOriginElementsIntact = (
   return true;
 };
 
-const invalidateMigratedTurn = (): void => {
+const invalidateMigratedTurn = (preserveLiveStreaming = false): void => {
+  const prevBaseline = submissionBaselineResponses;
   migratedTurnOrigin = null;
   landingOrigin = null;
   armed = false;
@@ -487,13 +571,14 @@ const invalidateMigratedTurn = (): void => {
   clearPendingSubmissionTracking();
   autoClaims.clear();
   sessionGeneration++;
-  snapshotExistingDomAsHistorical();
+  snapshotExistingDomAsHistorical(preserveLiveStreaming, prevBaseline);
 };
 
 const verifyMigratedTurnOrigin = (): void => {
   if (!migratedTurnOrigin) return;
+  const userInitiated = wasUserInitiatedRouteChange(migratedTurnOrigin.fromPath, migratedTurnOrigin.toPath);
   if (
-    wasUserInitiatedRouteChange(migratedTurnOrigin.fromPath, migratedTurnOrigin.toPath) ||
+    userInitiated ||
     !areOriginElementsIntact(
       migratedTurnOrigin.composer,
       migratedTurnOrigin.turnElements,
@@ -501,7 +586,7 @@ const verifyMigratedTurnOrigin = (): void => {
       migratedTurnOrigin.baselineResponses,
     )
   ) {
-    invalidateMigratedTurn();
+    invalidateMigratedTurn(!userInitiated);
   }
 };
 
@@ -529,13 +614,16 @@ const syncGeminiUrl = (): void => {
   const nextPath = location.pathname + location.search;
   if (nextPath === currentPath) return;
 
+  const userInitiated = wasUserInitiatedRouteChange(currentPath, nextPath);
+  const isLandingToConcrete = isSameGeminiLandingToConcrete(currentPath, nextPath);
+
   const canMigrate =
     armed &&
     !migratedTurnOrigin &&
     landingOrigin !== null &&
     landingOrigin.path === currentPath &&
-    isSameGeminiLandingToConcrete(currentPath, nextPath) &&
-    !wasUserInitiatedRouteChange(currentPath, nextPath) &&
+    isLandingToConcrete &&
+    !userInitiated &&
     areOriginElementsIntact(
       landingOrigin.composer,
       landingOrigin.turnElements,
@@ -557,6 +645,7 @@ const syncGeminiUrl = (): void => {
     return;
   }
 
+  const prevBaseline = submissionBaselineResponses;
   sessionGeneration++;
   armed = false;
   activeSubmissionTurnId = null;
@@ -566,7 +655,7 @@ const syncGeminiUrl = (): void => {
   autoClaims.clear();
   landingOrigin = null;
   migratedTurnOrigin = null;
-  snapshotExistingDomAsHistorical();
+  snapshotExistingDomAsHistorical(isLandingToConcrete && !userInitiated, prevBaseline);
   currentPath = nextPath;
 };
 
@@ -592,7 +681,8 @@ const ensureGeminiGateDomObserver = (): void => {
             (m.attributeName === "id" ||
               m.attributeName === "data-response-id" ||
               m.attributeName === "data-turn-id" ||
-              m.attributeName === "data-message-id")),
+              m.attributeName === "data-message-id" ||
+              m.attributeName === GEMINI_MODEL_RESPONSE_TURN_ID_ATTR)),
       );
       if (relevant) {
         deferredTurnListeners.forEach(listener => {
@@ -614,6 +704,9 @@ const ensureGeminiGateDomObserver = (): void => {
       "data-response-id",
       "data-turn-id",
       "data-message-id",
+      GEMINI_MODEL_RESPONSE_TURN_ID_ATTR,
+      "data-test-id",
+      "data-testid",
       "class",
       "style",
       "hidden",
@@ -702,7 +795,7 @@ export const notifyGeminiSubmission = (
   }
   if (isGeminiNewChatPath(currentPath)) {
     const baselineResponses = new WeakSet<Element>();
-    document.querySelectorAll("model-response").forEach(el => baselineResponses.add(el));
+    queryGeminiModelResponses().forEach(el => baselineResponses.add(el));
     landingOrigin = {
       path: currentPath,
       composer: resolveGeminiComposerElement(composerHint),
@@ -748,20 +841,31 @@ export const notifyGeminiRegeneration = (controlHint?: Element | null): void => 
   }
   syncGeminiUrl();
 
-  let targetResponse: Element | null = controlHint?.closest("model-response") || null;
+  let targetResponse: Element | null = closestGeminiModelResponse(controlHint ?? null);
   if (!targetResponse && controlHint) {
     const turnContainer = controlHint.closest(
-      ".conversation-container, [data-turn-id], [data-response-id], [data-message-id]",
+      ".conversation-container, [data-turn-id], [data-response-id], [data-message-id], [data-testid='latest-turn-exchange']",
     );
-    targetResponse = turnContainer?.querySelector("model-response") || null;
+    targetResponse = turnContainer?.querySelector(GEMINI_MODEL_RESPONSE_SELECTOR) || null;
+  }
+  if (!targetResponse && controlHint) {
+    let parent = controlHint.parentElement;
+    for (let depth = 0; parent && depth < 4; depth++, parent = parent.parentElement) {
+      if (!isSingleTurnContainer(parent)) break;
+      const found = parent.querySelector(GEMINI_MODEL_RESPONSE_SELECTOR);
+      if (found) {
+        targetResponse = found;
+        break;
+      }
+    }
   }
   if (!targetResponse && isBrowser()) {
-    const allResponses = document.querySelectorAll("model-response");
+    const allResponses = queryGeminiModelResponses();
     targetResponse = allResponses.length > 0 ? allResponses[allResponses.length - 1] : null;
   }
 
   if (isBrowser()) {
-    document.querySelectorAll("model-response").forEach(el => {
+    queryGeminiModelResponses().forEach(el => {
       if (el !== targetResponse) historicalResponses.add(el);
     });
     document.querySelectorAll("pre, code, .function-block").forEach(el => historicalBlocks.add(el));
@@ -890,7 +994,7 @@ export const observeGeminiBlock = (
   syncGeminiUrl();
   syncActiveTurnStopCleared();
   if (!isComplete && !isPreExistingIncomplete && (armed || hasVisibleGeminiStopControl())) {
-    const modelResponse = block.closest("model-response");
+    const modelResponse = closestGeminiModelResponse(block);
     if (
       historicalBlocks.has(block) ||
       (modelResponse && historicalResponses.has(modelResponse)) ||
@@ -964,7 +1068,7 @@ export const getGeminiTurnIdentity = (element: HTMLElement | null): GeminiTurnId
   syncGeminiUrl();
 
   const source = (element as any)._mcpSource instanceof HTMLElement ? (element as any)._mcpSource : element;
-  const modelResponse = source.closest("model-response") || element.closest("model-response");
+  const modelResponse = closestGeminiModelResponse(source) || closestGeminiModelResponse(element);
 
   if (hasSubsequentUserQuery(modelResponse || source)) {
     historicalBlocks.add(source);
@@ -1030,7 +1134,7 @@ export const getGeminiTurnIdentity = (element: HTMLElement | null): GeminiTurnId
  */
 export const isGeminiResponseHistorical = (element: HTMLElement | null): boolean => {
   if (!isGeminiHost() || !element) return true;
-  const modelResponse = element.closest("model-response") || element;
+  const modelResponse = closestGeminiModelResponse(element) || element;
   if (hasSubsequentUserQuery(modelResponse)) return true;
   if (historicalBlocks.has(element) || historicalBlocks.has(modelResponse)) return true;
   return historicalResponses.has(modelResponse);
@@ -1040,7 +1144,7 @@ export const isGeminiTurnDeferred = (element: HTMLElement | null): boolean => {
   if (!isGeminiHost() || !armed || !element) return false;
   syncGeminiUrl();
   const source = (element as any)._mcpSource instanceof HTMLElement ? (element as any)._mcpSource : element;
-  const modelResponse = source.closest("model-response") || element.closest("model-response");
+  const modelResponse = closestGeminiModelResponse(source) || closestGeminiModelResponse(element);
   if (
     hasSubsequentUserQuery(modelResponse || source) ||
     historicalBlocks.has(source) ||

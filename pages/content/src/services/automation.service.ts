@@ -24,6 +24,7 @@ import {
 } from '../render_prescript/src/provenance/conversationRoute';
 import { getKnownAdvertisedToolNames, isLocalMetaTool } from '../render_prescript/src/utils/metaToolNames';
 import { isGeminiHost, markGeminiToolResultSent } from '../render_prescript/src/provenance/geminiTurnGate';
+import { countGeminiUserQueries } from '../render_prescript/src/provenance/geminiDom';
 import { canAutoRecover, consumeAutoRecovery } from '../render_prescript/src/recovery/geminiRecoveryBudget';
 import { showGeminiRecoveryManualEntry } from '../render_prescript/src/recovery/geminiShorthandRecovery';
 import { takeGeminiRecoveryAuthority, type GeminiRecoveryAuthority } from '../render_prescript/src/recovery/geminiRecoveryAuthority';
@@ -1905,7 +1906,7 @@ export class AutomationService {
       }
 
       const userQueryCountBeforeSend =
-        typeof document !== 'undefined' ? document.querySelectorAll('user-query').length : 0;
+        typeof document !== 'undefined' ? countGeminiUserQueries() : 0;
 
       try {
         let busy = false;

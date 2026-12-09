@@ -69,8 +69,10 @@ pnpm test:dom
 | v0.2.7 · 自定义指令持久化与导入导出 | 自定义指令改由后台串行写入 chrome.storage.local，旧 localStorage 一次性迁移并清理页面副本，跨标签实时同步；导入/导出支持 JSON/纯文本及大小/格式校验，禁用态也可一键导入。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测] |
 | v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
 | v0.2.9 · 120s 分层超时、`<system>` 防误折叠与 Gemini 多语言控件/气泡修复 | 单次调用 120s + 8s 探活 + 133s IPC 桥 + 138s 队列兜底，仅 `ipc_undelivered` 重试一次且超时/400 不误判断连；字面 `<system>` 与引用 `</function_result>` 不误折叠或截断；Gemini 控件按图标与输入容器作用域跨语种识别、保留多段草稿并末尾追加芯片，纯指令/提醒气泡去重并还原换行。 | [工具超时单测]、[桥接重试单测]、[错误传播 DOM]、[Gemini DOM] 中的 `mentioning <system>`、`non-EN/ZH locales`、`icon-based Stop`、`Quill <p>-split`、`Out-of-composer`、`nested wrapper`、`appends chip payload` |
+| 待发布（Issue #11）· Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容 | 旧版 Angular/Quill 与新版 React/Lexical 共用单适配器与同一组行为测试；新版 32px MCP 按钮挂入左侧 `+` 行内、芯片栏置于三列 Grid 上方；Lexical 合成粘贴防重/防跨会话泄漏/内部空白改稿保护/验证清空；轮次门禁、用户气泡防误触发、简写自愈接入统一 `geminiDom.ts`；新版用户气泡采用 React 安全非破坏性兄弟挂载折叠并支持空壳晚到、前后混排与块间正文保序。 | [Gemini 胶囊兼容 DOM]（50 项双 DOM 用例，已接入默认 `pnpm test:dom`） |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
+[Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
 [Apps DOM]: ../scripts/dom-tests/aistudio-apps.test.ts
 [ChatGPT DOM]: ../scripts/dom-tests/chatgpt.test.ts
@@ -94,6 +96,17 @@ pnpm test:dom
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### fix/gemini-capsule-ui（Issue #11 Draft PR，2026-12-09）
+
+- 变更与验证记录（独立 worktree `fix/gemini-capsule-ui`，基线 `676333d` / `v0.2.9`）：
+  - 构建：`pnpm build` 13/13 通过（产出 `dist/`，`dist/THIRD_PARTY_NOTICES.txt` 收录全部 22 个打包依赖）；`pnpm type-check` 11/11 通过。
+  - DOM 集成测试：`pnpm test:dom` 默认 7 套共 **194/194 通过**（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 87/87、`gemini-navigation.test.ts` 2/2、`gemini-capsule-compat.test.ts` 50/50、`chatgpt.test.ts` 10/10、`mcp-error-propagation.test.ts` 10/10）。
+  - 单元测试：`pnpm test:unit` **139/140 通过**（唯一失败为既有的 Windows `core.autocrlf=true` 检出换行差异：`scripts/licenses/generate-third-party-notices.test.ts:166` 对 `cfworker__json-schema@4.1.6.LICENSE` 未做换行归一化；`dist/THIRD_PARTY_NOTICES.txt` 与基线逐字一致；macOS CI 结果待 Draft PR 实跑后补充登记）。
+- 用户实机 Chrome 验证（Windows 11 + Chrome `156.0.8078.47`，加载本次构建产物 `dist/`，配合本地 WebCodex）：
+  - **AI Studio Playground**：实测 3 组新会话（每组连续 2 轮工具调用，首轮 `list_projects` + 第 2 轮只读工具）：第 1 组第 1 轮因中途疑似点击页面别处未自动执行，手动点击 **Run** 后正常回传并自动完成第 2 轮（1/1）；第 2、3 组均连续两轮各自动执行 1 次、各自动回传 1 次（未复现问题）；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
+  - **旧版 Gemini Web**：MCP 按钮、悬浮菜单与侧栏显隐正常；连续两轮工具调用各自动执行 1 次、各自动回传 1 次；指令与工具结果气泡折叠/展开正常；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
+- 尚未实测范围：新版灰度 Gemini（React + Base UI + StyleX + Lexical 单行胶囊页面，当前维护者账号尚未灰度，待 Draft PR 产出 `extension-chrome-zip` 后交由 Issue #11 报告者实机验证）、macOS CI 构建/单测/DOM 测试结果（待 Draft PR 实际运行后登记）、AI Studio Build / Apps 与 ChatGPT 本轮实机页面复测（已由无头 DOM 套件覆盖）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.9（2026-12-08）
 

@@ -45,6 +45,10 @@ import {
   type GeminiTurnIdentity,
 } from '../provenance/geminiTurnGate';
 import {
+  GEMINI_USER_PROMPT_BUBBLE_SELECTOR,
+  GEMINI_USER_QUERY_SELECTOR,
+} from '../provenance/geminiDom';
+import {
   canAistudioAppsAutoExecute,
   claimAistudioAppsAutoExecution,
   isAistudioAppsHost,
@@ -61,7 +65,8 @@ const USER_MESSAGE_SELECTOR = [
   '[data-content-search-unit-key$=":user"]', // ChatGPT (Nov 2026)
   '[data-testid="user-message"]', // Claude, OpenRouter
   '[data-message-bubble="right"]', // Perplexity
-  'user-query', // Gemini
+  GEMINI_USER_QUERY_SELECTOR, // Gemini (legacy + capsule)
+  GEMINI_USER_PROMPT_BUBBLE_SELECTOR, // Gemini capsule user prompt bubble
   '[data-turn-role="User"]', // AI Studio
   '[class*="UserMessage__"]', // GitHub Copilot
   '[class*="group/user"]', // Grok on X
