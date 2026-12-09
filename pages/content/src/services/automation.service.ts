@@ -25,6 +25,7 @@ import {
 import { getKnownAdvertisedToolNames, isLocalMetaTool } from '../render_prescript/src/utils/metaToolNames';
 import { isGeminiHost, markGeminiToolResultSent } from '../render_prescript/src/provenance/geminiTurnGate';
 import { isAistudioAppsHost } from '../render_prescript/src/provenance/aistudioAppsTurnGate';
+import { countGeminiUserQueries } from '../render_prescript/src/provenance/geminiDom';
 import {
   hasNonBrowserToolName,
   isUnknownCatalogReady,
@@ -2138,7 +2139,7 @@ export class AutomationService {
       }
 
       const userQueryCountBeforeSend =
-        typeof document !== 'undefined' ? document.querySelectorAll('user-query').length : 0;
+        typeof document !== 'undefined' ? countGeminiUserQueries() : 0;
 
       try {
         let busy = false;

@@ -299,6 +299,31 @@ class InputChipManager {
   private listenerHost: Window | Document | null = null;
   private openPreviewChipId: string | null = null;
   private themeVars: Record<string, string> = {};
+  /** Monotonic epoch bumped on teardown or adapter switch so stale async flushes never mutate a newer session. */
+  private sessionEpoch = 0;
+  /** Monotonic identifier for the currently active flushBeforeSubmit call. */
+  private activeFlushId = 0;
+  /** Identifies the exact insertText(payload) invocation issued by flushBeforeSubmit and whether it is a new write or a confirm-only check. */
+  private activeFlushCall: {
+    id: number;
+    adapter: AdapterPlugin;
+    payload: string;
+    mode: 'write' | 'confirm';
+  } | null = null;
+  /**
+   * Tracks chips already handed to adapter.insertText() in an unconfirmed (failed/timed-out) flush
+   * within the same conversation/editor so retries confirm that batch first and only append newly
+   * captured chips instead of re-sending the whole batch.
+   */
+  private pendingUnconfirmedBatch: {
+    epoch: number;
+    adapter: AdapterPlugin;
+    input: HTMLElement | null;
+    href: string;
+    sessionId: number | null;
+    chips: Chip[];
+    payload: string;
+  } | null = null;
 
   constructor() {
     subscribeI18n(() => {
@@ -310,12 +335,33 @@ class InputChipManager {
 
   /** Called from pilot insertText. Returns true if the payload was captured as a chip (→ caller returns early). */
   tryCapture(adapter: AdapterPlugin, text: string, options?: CaptureOptions): boolean {
-    if (this.flushing) return false;
+    if (
+      this.flushing &&
+      this.activeFlushCall?.adapter === adapter &&
+      this.activeFlushCall?.payload === text &&
+      !options?.source &&
+      !options?.targetElement &&
+      !options?.label &&
+      !options?.key
+    ) {
+      return false;
+    }
     const anchors = adapter.getChipAnchors?.();
     if (!anchors) return false;
     // Defensive: an explicit non-input target means a caller wants a specific element — leave it raw.
     if (options?.targetElement && options.targetElement !== anchors.input && !anchors.input.contains(options.targetElement)) {
       return false;
+    }
+    const nowHref = typeof window !== 'undefined' ? window.location.href : '';
+    const nowSessionId = getCurrentConversationSessionId();
+    if (this.adapter && this.adapter !== adapter) {
+      this.sessionEpoch++;
+      this.pendingUnconfirmedBatch = null;
+    } else if (
+      this.pendingUnconfirmedBatch &&
+      !isSameConversationContext(this.pendingUnconfirmedBatch.href, nowHref, this.pendingUnconfirmedBatch.sessionId)
+    ) {
+      this.pendingUnconfirmedBatch = null;
     }
     this.chips.push({
       id: crypto.randomUUID(),
@@ -323,8 +369,8 @@ class InputChipManager {
       customLabel: options?.label,
       text,
       source: options?.source ?? 'unknown',
-      href: typeof window !== 'undefined' ? window.location.href : '',
-      sessionId: getCurrentConversationSessionId(),
+      href: nowHref,
+      sessionId: nowSessionId,
       key: options?.key,
     });
     this.adapter = adapter;
@@ -333,6 +379,32 @@ class InputChipManager {
     this.ensureWatchdog();
     telemetry('chip');
     return true;
+  }
+
+  /**
+   * Returns `'write'` or `'confirm'` only for the exact adapter.insertText(payload) call
+   * currently issued by flushBeforeSubmit; returns `null` for all other callers.
+   * Adapters use `'confirm'` to verify an already-dispatched batch without ever dispatching a new paste.
+   */
+  getActiveFlushCallMode(adapter: AdapterPlugin, text: string): 'write' | 'confirm' | null {
+    if (
+      !this.flushing ||
+      this.activeFlushCall?.adapter !== adapter ||
+      this.activeFlushCall?.payload !== text
+    ) {
+      return null;
+    }
+    return this.activeFlushCall.mode;
+  }
+
+  /** True only for the exact adapter.insertText(payload) invocation issued by flushBeforeSubmit. */
+  isCurrentFlushCall(adapter: AdapterPlugin, text: string): boolean {
+    return this.getActiveFlushCallMode(adapter, text) !== null;
+  }
+
+  /** True while flushBeforeSubmit is actively writing composed chip text into the adapter. */
+  isFlushing(): boolean {
+    return this.flushing;
   }
 
   /** True while payloads are waiting to be merged on the next send. */
@@ -357,35 +429,154 @@ class InputChipManager {
   async flushBeforeSubmit(adapter: AdapterPlugin): Promise<boolean> {
     if (!this.chips.length || adapter !== this.adapter) return true;
 
-    const flushed = this.chips;
-    const payload = this.composePayload(flushed);
-    this.chips = [];
-    this.renderBar(); // bar empties immediately
+    const flushId = ++this.activeFlushId;
+    const flushEpoch = this.sessionEpoch;
+    const flushInput = adapter.getChipAnchors?.()?.input ?? null;
+    const flushHref = typeof window !== 'undefined' ? window.location.href : '';
+    const flushSessionId = getCurrentConversationSessionId();
+
+    const stillOwnsConversation = (): boolean => {
+      if (this.sessionEpoch !== flushEpoch || this.adapter !== adapter) return false;
+      const nowHref = typeof window !== 'undefined' ? window.location.href : '';
+      return isSameConversationContext(flushHref, nowHref, flushSessionId);
+    };
+
+    // Determine whether an earlier unconfirmed batch still belongs to this exact conversation/editor
+    // and partition any newly captured chips so only unwritten chips are appended after confirmation.
+    const unconfirmed = this.pendingUnconfirmedBatch;
+    const canReuseUnconfirmed =
+      !!unconfirmed &&
+      unconfirmed.epoch === flushEpoch &&
+      unconfirmed.adapter === adapter &&
+      unconfirmed.input !== null &&
+      unconfirmed.input.isConnected &&
+      unconfirmed.input === flushInput &&
+      isSameConversationContext(unconfirmed.href, flushHref, unconfirmed.sessionId) &&
+      unconfirmed.chips.length > 0 &&
+      unconfirmed.chips.every(u => this.chips.some(c => c.id === u.id));
+
+    let alreadyDispatched: Chip[] = [];
+    let alreadyDispatchedPayload = '';
+    let unwrittenNewChips: Chip[] = [];
+
+    if (canReuseUnconfirmed && unconfirmed) {
+      const dispatchedIds = new Set(unconfirmed.chips.map(c => c.id));
+      alreadyDispatched = unconfirmed.chips;
+      alreadyDispatchedPayload = unconfirmed.payload;
+      unwrittenNewChips = this.chips.filter(c => !dispatchedIds.has(c.id));
+    } else {
+      this.pendingUnconfirmedBatch = null;
+      unwrittenNewChips = this.chips.slice();
+    }
+
+    const flushChipIds = new Set([...alreadyDispatched, ...unwrittenNewChips].map(c => c.id));
+    this.chips = this.chips.filter(c => !flushChipIds.has(c.id));
+    this.renderBar(); // bar empties immediately for the chips being flushed
+
+    const restoreIfStillSameConversation = (
+      chipsToRestore: Chip[],
+      nextUnconfirmed: { chips: Chip[]; payload: string } | null,
+    ): void => {
+      if (!stillOwnsConversation()) {
+        logger.debug('Skipping chip restore: conversation or session changed during async flush');
+        return;
+      }
+      const existingIds = new Set(this.chips.map(c => c.id));
+      this.chips = [
+        ...chipsToRestore.filter(c => !existingIds.has(c.id)),
+        ...this.chips,
+      ];
+      this.pendingUnconfirmedBatch = nextUnconfirmed
+        ? {
+            epoch: flushEpoch,
+            adapter,
+            input: flushInput,
+            href: flushHref,
+            sessionId: flushSessionId,
+            chips: nextUnconfirmed.chips,
+            payload: nextUnconfirmed.payload,
+          }
+        : null;
+      const anchors = adapter.getChipAnchors?.();
+      if (anchors && this.chips.length) {
+        this.ensureUI(anchors);
+        this.ensureListeners();
+        this.ensureWatchdog();
+      } else {
+        this.renderBar();
+      }
+    };
 
     this.flushing = true;
     try {
-      const ok = await adapter.insertText?.(payload);
-      if (ok === false) {
-        // Don't silently lose the payload — restore the chips so the user can retry.
-        logger.error('Chip flush insertText returned false; restoring chips');
-        this.chips = flushed;
-        this.renderBar();
+      if (alreadyDispatched.length > 0) {
+        this.activeFlushCall = { id: flushId, adapter, payload: alreadyDispatchedPayload, mode: 'confirm' };
+        const okDispatched = await adapter.insertText?.(alreadyDispatchedPayload);
+        if (okDispatched === false) {
+          logger.error('Chip flush confirmation returned false; restoring unconfirmed batch if still in same conversation');
+          restoreIfStillSameConversation(
+            [...alreadyDispatched, ...unwrittenNewChips],
+            { chips: alreadyDispatched, payload: alreadyDispatchedPayload },
+          );
+          return false;
+        }
+        this.pendingUnconfirmedBatch = null;
+        if (alreadyDispatched.some(c => c.source === 'instructions')) instructionsFlushedThisSession = true;
+
+        if (!stillOwnsConversation()) {
+          return false;
+        }
+
+        if (unwrittenNewChips.length > 0) {
+          const continuationPayload = this.composeContinuationPayload(unwrittenNewChips);
+          this.activeFlushCall = { id: flushId, adapter, payload: continuationPayload, mode: 'write' };
+          const okNew = await adapter.insertText?.(continuationPayload);
+          if (okNew === false) {
+            logger.error('New-chip continuation insertText returned false; restoring only unwritten chips');
+            restoreIfStillSameConversation(unwrittenNewChips, {
+              chips: unwrittenNewChips,
+              payload: continuationPayload,
+            });
+            return false;
+          }
+          if (unwrittenNewChips.some(c => c.source === 'instructions')) instructionsFlushedThisSession = true;
+        }
+      } else {
+        const payload = this.composePayload(unwrittenNewChips);
+        this.activeFlushCall = { id: flushId, adapter, payload, mode: 'write' };
+        const ok = await adapter.insertText?.(payload);
+        if (ok === false) {
+          logger.error('Chip flush insertText returned false; restoring chips if still in same conversation');
+          restoreIfStillSameConversation(unwrittenNewChips, {
+            chips: unwrittenNewChips,
+            payload,
+          });
+          return false;
+        }
+        this.pendingUnconfirmedBatch = null;
+        if (unwrittenNewChips.some(c => c.source === 'instructions')) instructionsFlushedThisSession = true;
+      }
+
+      if (!stillOwnsConversation()) {
         return false;
       }
-      // Mark instructions as delivered for the session only after a successful insert, so the
-      // browser primer stops appearing once the model has the real instructions.
-      if (flushed.some(c => c.source === 'instructions')) instructionsFlushedThisSession = true;
+
       await new Promise(r => setTimeout(r, 300));
     } finally {
-      this.flushing = false;
+      if (this.activeFlushId === flushId) {
+        this.flushing = false;
+      }
+      if (this.activeFlushCall?.id === flushId) {
+        this.activeFlushCall = null;
+      }
     }
 
-    if (!this.chips.length) {
+    if (stillOwnsConversation() && !this.chips.length) {
       if (!this.sending) this.removeListeners();
       this.stopWatchdog();
       this.removeUI();
     }
-    return true;
+    return stillOwnsConversation();
   }
 
   /**
@@ -395,7 +586,7 @@ class InputChipManager {
    * Section order: 1) instructions, 2) browser primer (conditional), 3) context (tab-content then
    * capture), 4) tool-results. Within a section: insertion order.
    */
-  private composePayload(flushed: Chip[]): string {
+  private composeBody(flushed: Chip[]): string {
     const bySource = (s: ChipSource): Chip[] => flushed.filter(c => c.source === s);
     const sections: string[] = [];
 
@@ -423,9 +614,19 @@ class InputChipManager {
     const other = bySource('unknown');
     if (other.length) sections.push(other.map(c => c.text).join('\n\n'));
 
-    const body = sections.join('\n\n');
+    return sections.join('\n\n');
+  }
+
+  private composePayload(flushed: Chip[]): string {
+    const body = this.composeBody(flushed);
     // Single neutral divider so the model can tell the typed query from the appended context.
     return body ? `\n\n---\n${body}` : '';
+  }
+
+  /** Continuation payload for newly arrived chips appended after an earlier batch already landed. */
+  private composeContinuationPayload(flushed: Chip[]): string {
+    const body = this.composeBody(flushed);
+    return body ? `\n\n${body}` : '';
   }
 
   /** Migrate chips captured on `fromHref` to `toHref` (e.g. first-turn formal ID allocation). */
@@ -488,6 +689,12 @@ class InputChipManager {
     this.chips = this.chips.filter(chip => !predicate(chip));
     const removed = before - this.chips.length;
     if (!removed) return 0;
+    if (this.pendingUnconfirmedBatch) {
+      const remainingIds = new Set(this.chips.map(c => c.id));
+      if (!this.pendingUnconfirmedBatch.chips.every(c => remainingIds.has(c.id))) {
+        this.pendingUnconfirmedBatch = null;
+      }
+    }
     if (this.openPreviewChipId && !this.chips.some(c => c.id === this.openPreviewChipId)) {
       this.openPreviewChipId = null;
       this.removeOutsideClose();
@@ -506,7 +713,10 @@ class InputChipManager {
 
   /** Called from pilot deactivate()/cleanup(): clears chips, removes UI + listeners + watchdog. */
   teardown(): void {
+    this.sessionEpoch++;
     this.chips = [];
+    this.pendingUnconfirmedBatch = null;
+    this.activeFlushCall = null;
     this.openPreviewChipId = null;
     this.removeUI();
     this.removeListeners();
@@ -781,6 +991,9 @@ class InputChipManager {
 
   private removeChip(chipId: string): void {
     this.chips = this.chips.filter(c => c.id !== chipId);
+    if (this.pendingUnconfirmedBatch?.chips.some(c => c.id === chipId)) {
+      this.pendingUnconfirmedBatch = null;
+    }
     if (this.openPreviewChipId === chipId) {
       this.openPreviewChipId = null;
       this.removeOutsideClose();

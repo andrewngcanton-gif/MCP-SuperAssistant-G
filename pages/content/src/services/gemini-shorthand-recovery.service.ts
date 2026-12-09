@@ -16,6 +16,12 @@ import {
   isGeminiHost,
   isGeminiResponseHistorical,
 } from '../render_prescript/src/provenance/geminiTurnGate';
+import { clearGeminiEditorText } from '../render_prescript/src/provenance/geminiEditor';
+import {
+  countGeminiUserQueries,
+  queryGeminiModelResponses,
+  queryGeminiUserQueries,
+} from '../render_prescript/src/provenance/geminiDom';
 import { isSameConversationContext, isSameConversationHref } from '../render_prescript/src/provenance/conversationRoute';
 import { instructionsState } from '../components/sidebar/Instructions/instructionsState';
 import { generateInstructionsForPreferences } from '../components/sidebar/Instructions/instructionPipeline';
@@ -94,12 +100,12 @@ const claimTrustedSend = (): boolean => {
   const sent = getGeminiToolResultSent();
   if (!sent) return false;
   if (!isSameConversationContext(sent.href, currentHref(), sent.sessionId)) return false;
-  return document.querySelectorAll('user-query').length <= sent.userQueryCountAtSend + 1;
+  return countGeminiUserQueries() <= sent.userQueryCountAtSend + 1;
 };
 
 const isResponseStillCurrent = (response: Element | null | undefined): boolean => {
   if (!response || !response.isConnected) return false;
-  const responses = document.querySelectorAll('model-response');
+  const responses = queryGeminiModelResponses();
   if (responses.length === 0 || responses[responses.length - 1] !== response) return false;
   return !isGeminiResponseHistorical(response as HTMLElement);
 };
@@ -111,10 +117,10 @@ const isResponseStillCurrent = (response: Element | null | undefined): boolean =
  */
 const isManualRecoveryStillCurrent = (guard?: GeminiRecoveryGuard): boolean => {
   if (!guard || !guard.response.isConnected) return false;
-  const responses = document.querySelectorAll('model-response');
+  const responses = queryGeminiModelResponses();
   if (responses.length === 0 || responses[responses.length - 1] !== guard.response) return false;
 
-  const queries = Array.from(document.querySelectorAll('user-query'));
+  const queries = queryGeminiUserQueries();
   if (queries.length < guard.baselineUserQueries) return false;
   const added = queries.slice(guard.baselineUserQueries);
   if (added.length > 1) return false;
@@ -143,16 +149,10 @@ const clearOwnPrompt = async (
     .replace(/(?:^|\s)---(?:\s|$)/g, ' ')
     .trim();
   if (remainder.length > 0) return; // the user added text after our write
-  const input = snapshot.input;
-  if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
-    (input as HTMLTextAreaElement).value = '';
-  } else if (input.classList.contains('ql-editor')) {
-    input.innerHTML = '<p><br></p>';
-  } else {
-    input.textContent = '';
+  const cleared = await clearGeminiEditorText(snapshot.input);
+  if (!cleared) {
+    logger.warn('Failed to verify Gemini editor clear after recovery abort');
   }
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  input.dispatchEvent(new Event('change', { bubbles: true }));
 };
 
 const notifyResult = (detail: RetryDetail, ok: boolean, reason?: string): void => {

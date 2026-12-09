@@ -5,18 +5,25 @@ import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
 import { notifyGeminiSubmission } from '../../render_prescript/src/provenance/geminiTurnGate';
 import {
+  findGeminiCapsuleButtonInsertionPoint,
   findGeminiChatInputElement,
   findUsableGeminiSendControl,
   findVisibleGeminiStopControl,
   hasGeminiSendLikeControl,
   isGeminiControlDisabled,
   isGeminiElementVisible,
+  isGeminiLexicalEditor,
   looksLikeGeminiSendControl,
   readEditableText,
   resolveActiveGeminiComposer,
   resolveGeminiComposerRoot,
   type GeminiComposerContext,
 } from '../../render_prescript/src/provenance/geminiControls';
+import {
+  clearGeminiPendingWrite,
+  trimEdgeNewlines,
+  writeGeminiEditorText,
+} from '../../render_prescript/src/provenance/geminiEditor';
 import { isFirstTurnIdMigration, isSameConversationHref } from '../../render_prescript/src/provenance/conversationRoute';
 
 /**
@@ -56,7 +63,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   // Legacy selectors as fallbacks (will be removed once config system is stable)
   private readonly fallbackSelectors = {
-    CHAT_INPUT: 'div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]',
+    CHAT_INPUT: 'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]',
     SUBMIT_BUTTON: 'button.send-button, button.mat-mdc-icon-button.send-button, button[aria-label*="Send"], button[data-test-id="send-button"], button[data-testid="send-button"]',
     FILE_UPLOAD_BUTTON: 'button[aria-label="Add files"], button[aria-label*="attach"]',
     FILE_INPUT: 'input[type="file"]',
@@ -83,8 +90,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   
   // Instance tracking for debugging
   private static instanceCount = 0;
-  // Active callback invoked synchronously when flushBeforeSubmit writes chips into the editor.
-  private onFlushSnapshot: ((snapshot: ComposerSnapshot | null) => void) | null = null;
+  // Scoped flush binding claimed synchronously by the single insertText() call triggered by
+  // flushBeforeSubmit(), preventing concurrent insertText calls from hijacking async Lexical flushes.
+  private pendingFlush: {
+    token: number;
+    targetInput: HTMLElement | null;
+    href: string;
+    callback: (snapshot: ComposerSnapshot | null) => void;
+  } | null = null;
+  private flushSequence = 0;
   private instanceId: number;
   
   // Styling state tracking
@@ -228,6 +242,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     this.context.logger.debug(`Attempting to insert text into Gemini chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
 
     const explicitTarget = options?.targetElement ?? null;
+    // Match only the exact insertText(payload) call triggered by flushBeforeSubmit so concurrent
+    // insertText calls cannot hijack or overwrite this submit's bound flush snapshot callback.
+    const flushMode = !explicitTarget ? inputChips.getActiveFlushCallMode(this, text) : null;
+    const activeFlush = flushMode !== null ? this.pendingFlush : null;
+
     const targetElement = explicitTarget ?? this.findChatInputElement();
     if (!explicitTarget && targetElement) {
       this.context.logger.debug('Found chat input for Gemini insert');
@@ -240,83 +259,60 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      const blockEditor = !explicitTarget
-        ? ((targetElement.closest('.ql-editor, [contenteditable="true"]') as HTMLElement | null) ?? null)
-        : null;
-      let originalValue = '';
-      let newContent = '';
-      let dispatchTarget: HTMLElement = targetElement;
+      const resolvedEditor = !explicitTarget
+        ? ((targetElement.closest('.ql-editor, [data-lexical-editor="true"], [contenteditable="true"]') as HTMLElement | null) ?? targetElement)
+        : targetElement;
 
-      if (blockEditor && blockEditor.children.length > 0) {
-        originalValue = readEditableText(blockEditor);
-        const hasExistingText = originalValue.trim().length > 0;
-        blockEditor.focus();
-
-        const lastChild = blockEditor.lastElementChild as HTMLElement | null;
-        const isLastChildEmptyParagraph =
-          !!lastChild &&
-          lastChild === blockEditor.lastChild &&
-          lastChild.tagName === 'P' &&
-          readEditableText(lastChild).trim().length === 0;
-
-        if (!hasExistingText) {
-          const targetParagraph =
-            (lastChild?.tagName === 'P' ? lastChild : blockEditor.querySelector<HTMLElement>('p')) ?? null;
-          if (targetParagraph) {
-            targetParagraph.textContent = text;
-            dispatchTarget = targetParagraph;
-          } else {
-            const p = document.createElement('p');
-            p.textContent = text;
-            blockEditor.textContent = '';
-            blockEditor.appendChild(p);
-            dispatchTarget = p;
-          }
-          newContent = text;
-        } else if (isLastChildEmptyParagraph && lastChild) {
-          lastChild.textContent = text;
-          dispatchTarget = lastChild;
-          newContent = `${originalValue}\n${text}`;
-        } else {
-          // Append a trailing <p> after all existing draft blocks so inserted payloads never
-          // land inside the first paragraph ahead of subsequent user paragraphs.
-          const p = document.createElement('p');
-          p.textContent = text;
-          blockEditor.appendChild(p);
-          dispatchTarget = p;
-          newContent = `${originalValue}\n${text}`;
-        }
-      } else {
-        originalValue = targetElement.textContent || '';
-        targetElement.focus();
-        newContent = originalValue ? originalValue + '\n' + text : text;
-        targetElement.textContent = newContent;
+      if (activeFlush?.targetInput && resolvedEditor !== activeFlush.targetInput) {
+        this.context.logger.warn('Aborted Gemini chip flush: target editor changed before write');
+        this.emitExecutionFailed('insertText', 'Target editor changed before chip flush');
+        return false;
       }
 
-      // Dispatch events to simulate user typing for better compatibility
-      dispatchTarget.dispatchEvent(new Event('input', { bubbles: true }));
-      dispatchTarget.dispatchEvent(new Event('change', { bubbles: true }));
-      dispatchTarget.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-      dispatchTarget.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+      const originHref = activeFlush?.href ?? (typeof window !== 'undefined' ? window.location.href : '');
+      const writeResult = await writeGeminiEditorText({
+        targetElement,
+        explicitTarget: Boolean(explicitTarget),
+        text,
+        originHref,
+        isSameConversation: (from, to) => isSameConversationHref(from, to),
+        confirmOnly: flushMode === 'confirm',
+        onDiagnostic: (msg) => this.context.logger.debug(`[GeminiEditor] ${msg}`),
+      });
 
-      // Notify submitForm / AutomationService once when our own chip flush writes to the editor
-      // so post-flush checks compare against the exact flushed draft (and never re-trigger on a
-      // concurrent raw insert during the 300ms settle window after a user edit).
-      if (this.onFlushSnapshot) {
-        const callback = this.onFlushSnapshot;
-        this.onFlushSnapshot = null;
-        callback(this.captureComposerSnapshot());
+      if (!writeResult.ok) {
+        const reason = writeResult.reason || 'Gemini editor write verification failed';
+        this.context.logger.warn(`Gemini insertText failed (${writeResult.method}): ${reason}`);
+        this.emitExecutionFailed('insertText', reason);
+        return false;
+      }
+
+      // Notify submitForm / AutomationService after our bound chip flush has reconciled in
+      // the target editor so post-flush checks compare against the exact landed draft.
+      if (activeFlush && this.pendingFlush?.token === activeFlush.token) {
+        const snapshot = this.captureComposerSnapshot();
+        if (
+          !snapshot ||
+          (activeFlush.targetInput && snapshot.input !== activeFlush.targetInput) ||
+          !isSameConversationHref(activeFlush.href, snapshot.href)
+        ) {
+          this.context.logger.warn('Aborted Gemini chip flush snapshot: composer or conversation changed after write');
+          this.emitExecutionFailed('insertText', 'Composer changed after chip flush');
+          return false;
+        }
+        activeFlush.callback(snapshot);
       }
 
       // Emit success event to the new event system
       this.emitExecutionCompleted('insertText', { text }, {
         success: true,
-        originalLength: originalValue.length,
+        method: writeResult.method,
+        originalLength: writeResult.originalValue.length,
         newLength: text.length,
-        totalLength: newContent.length
+        totalLength: writeResult.finalValue.length
       });
 
-      this.context.logger.debug(`Text inserted successfully. Original: ${originalValue.length}, Added: ${text.length}, Total: ${newContent.length}`);
+      this.context.logger.debug(`Text inserted successfully (${writeResult.method}). Original: ${writeResult.originalValue.length}, Added: ${text.length}, Total: ${writeResult.finalValue.length}`);
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -329,8 +325,8 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   getChipAnchors(): ChipAnchors | null {
     const found = this.findChatInputElement();
     if (!found) return null;
-    // Keep anchoring on the editor wrapper (legacy behaviour) while resolving the visible editor.
-    const input = ((found.closest('.ql-editor') as HTMLElement | null) ?? found);
+    // Keep anchoring on the editor wrapper (legacy & Lexical) while resolving the visible editor.
+    const input = ((found.closest('.ql-editor, [data-lexical-editor="true"]') as HTMLElement | null) ?? found);
     const container = this.resolveChipContainer(input);
     if (!container) return null;
     return { input, container, submitButtonSelector: this.getSelector('submitButton') };
@@ -445,16 +441,25 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         if (preFlushChange) return this.abortSubmit(`Composer changed before chip flush (${preFlushChange})`);
       }
 
+      const flushTargetComposer = this.resolveComposerContext();
+      const flushToken = ++this.flushSequence;
       let flushedSnapshot: GeminiComposerSnapshot | null = null;
-      this.onFlushSnapshot = (snap) => {
-        flushedSnapshot = snap;
-        options?.onChipsFlushed?.(snap);
+      this.pendingFlush = {
+        token: flushToken,
+        targetInput: options?.composerSnapshot?.input ?? flushTargetComposer?.input ?? null,
+        href: window.location.href,
+        callback: (snap) => {
+          flushedSnapshot = snap;
+          options?.onChipsFlushed?.(snap);
+        },
       };
       let flushed = false;
       try {
         flushed = await inputChips.flushBeforeSubmit(this);
       } finally {
-        this.onFlushSnapshot = null;
+        if (this.pendingFlush?.token === flushToken) {
+          this.pendingFlush = null;
+        }
       }
       if (!flushed) {
         // flushBeforeSubmit restores the chips on failure. Sending now could submit a partial draft.
@@ -522,6 +527,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
             if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Original composer changed before click');
 
             notifyGeminiSubmission(undefined, options?.submissionKind ?? 'user');
+            clearGeminiPendingWrite(snapshot.input);
             submitButton.click();
             this.emitExecutionCompleted('submitForm', {
               formElement: options?.formElement?.tagName || 'unknown'
@@ -611,7 +617,10 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return readEditableText(input);
   }
 
-  private normalizeDraft(text: string): string {
+  private normalizeDraft(text: string, editor?: HTMLElement): string {
+    if (editor && isGeminiLexicalEditor(editor)) {
+      return trimEdgeNewlines(text);
+    }
     return text.replace(/\s+/g, ' ').trim();
   }
 
@@ -624,7 +633,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
     }
     if (!snapshot.input.isConnected) return 'editor node replaced';
-    if (this.normalizeDraft(this.readDraft(snapshot.input)) !== this.normalizeDraft(snapshot.draft)) {
+    if (this.normalizeDraft(this.readDraft(snapshot.input), snapshot.input) !== this.normalizeDraft(snapshot.draft, snapshot.input)) {
       return 'draft text changed';
     }
     return null;
@@ -1016,6 +1025,42 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         z-index: 1;
       }
 
+      /* Compact 32px pill integration for Gemini's rolled-out single-row capsule composer */
+      #mcp-popover-container[data-mcp-gemini-capsule="true"] {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+        margin: 0 2px 0 4px;
+      }
+
+      #mcp-popover-container[data-mcp-gemini-capsule="true"] .mcp-gemini-button-base {
+        min-width: 32px;
+        height: 32px;
+        padding: 0 10px;
+        margin: 0;
+        border-radius: 16px;
+        font-size: 13px;
+        line-height: 18px;
+      }
+
+      #mcp-popover-container[data-mcp-gemini-capsule="true"] .mcp-gemini-button-text {
+        font-size: 13px;
+        line-height: 18px;
+      }
+
+      #mcp-popover-container[data-mcp-gemini-capsule="true"] .mcp-button-icon {
+        width: 18px;
+        height: 18px;
+        font-size: 18px;
+      }
+
+      /* Keep pending chips clear of the single-row capsule border and message action bar */
+      form:has([data-lexical-editor="true"]) > #mcp-input-chips-host {
+        margin-bottom: 6px;
+        position: relative;
+        z-index: 2;
+      }
+
       /* Match the exact styling of toolbox drawer items when in sidebar */
       .toolbox-drawer-item-button .mcp-gemini-button-base,
       .mcp-gemini-button-base.toolbox-style {
@@ -1289,7 +1334,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
   }
 
-  private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null } | null {
+  private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null; isCapsule?: boolean } | null {
     this.context.logger.debug('Finding button insertion point for MCP popover');
 
     // Try primary selector first using getSelector method
@@ -1321,11 +1366,18 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
     }
 
+    // Rolled-out floating capsule composer: mount in the leading horizontal column next to `+`
+    const capsulePoint = findGeminiCapsuleButtonInsertionPoint(this.getSelector('chatInput'));
+    if (capsulePoint) {
+      this.context.logger.debug('Found capsule composer button insertion point');
+      return capsulePoint;
+    }
+
     this.context.logger.debug('Could not find suitable insertion point for MCP popover');
     return null;
   }
 
-  private injectMCPPopover(insertionPoint: { container: Element; insertAfter: Element | null }): void {
+  private injectMCPPopover(insertionPoint: { container: Element; insertAfter: Element | null; isCapsule?: boolean }): void {
     this.context.logger.debug('Injecting MCP popover into Gemini interface');
 
     try {
@@ -1338,8 +1390,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       // Create container for the popover
       const reactContainer = document.createElement('div');
       reactContainer.id = 'mcp-popover-container';
-      reactContainer.style.display = 'inline-block';
-      reactContainer.style.margin = '0 4px';
+      if (insertionPoint.isCapsule) {
+        reactContainer.setAttribute('data-mcp-gemini-capsule', 'true');
+        reactContainer.style.display = 'inline-flex';
+        reactContainer.style.alignItems = 'center';
+        reactContainer.style.flexShrink = '0';
+        reactContainer.style.margin = '0 2px 0 4px';
+      } else {
+        reactContainer.style.display = 'inline-block';
+        reactContainer.style.margin = '0 4px';
+      }
 
       // Insert at appropriate location
       const { container, insertAfter } = insertionPoint;

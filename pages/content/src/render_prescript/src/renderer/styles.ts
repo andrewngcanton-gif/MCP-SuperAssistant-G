@@ -1631,7 +1631,8 @@ const baseStyles = `
   .function-block.function-result-container .expand-button { min-width: 22px; height: 22px; }
   .function-block .system-message-content,
   .function-block .function-result-content { max-height: 320px; font-size: 12px !important; }
-  .system-message-user-text { white-space: pre-wrap; word-break: break-word; }
+  .system-message-user-text,
+  .function-result-user-text { white-space: pre-wrap; word-break: break-word; }
 `;
 
 export const styles = baseStyles + (HOST_OVERRIDES[location.hostname] ?? '');

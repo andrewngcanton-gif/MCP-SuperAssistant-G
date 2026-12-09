@@ -7,20 +7,27 @@
  * consistent across locales, icon-only Angular Material controls, and Quill <p> layouts.
  */
 
+import {
+  GEMINI_MODEL_RESPONSE_SELECTOR,
+  GEMINI_USER_QUERY_SELECTOR,
+} from './geminiDom';
+
 export const GEMINI_COMPOSER_ROOT_SELECTOR =
   '.input-area-container, .chat-input-container, .input-area, .text-input-field, input-area-v2, input-container, form';
 
 export const DEFAULT_GEMINI_CHAT_INPUT_SELECTOR =
-  'div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]';
+  'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]';
 
-const GEMINI_EDITOR_SELECTOR = '.ql-editor, [contenteditable="true"], textarea';
+const GEMINI_EDITOR_SELECTOR = '[data-lexical-editor="true"], .ql-editor, [contenteditable="true"], textarea';
 
 const EXTENSION_UI_SELECTOR =
   '.function-block, #mcp-input-chips-host, #mcp-popover-container, .mcp-sidebar';
 
+const MESSAGE_BUBBLE_SELECTOR = `${GEMINI_MODEL_RESPONSE_SELECTOR}, ${GEMINI_USER_QUERY_SELECTOR}`;
+
 const NON_COMPOSER_CHROME_SELECTOR = [
-  'model-response',
-  'user-query',
+  GEMINI_MODEL_RESPONSE_SELECTOR,
+  GEMINI_USER_QUERY_SELECTOR,
   'nav',
   'aside',
   'header',
@@ -33,7 +40,7 @@ const NON_COMPOSER_CHROME_SELECTOR = [
 ].join(', ');
 
 const NON_COMPOSER_BOUNDARY_SELECTOR =
-  'main, [role="main"], .chat-web, .main-content, .conversation-container';
+  'main, [role="main"], article, .chat-web, .main-content, .conversation-container';
 
 export interface GeminiComposerContext {
   input: HTMLElement;
@@ -361,7 +368,7 @@ export function resolveGeminiComposerRoot(
     depth++, node = node.parentElement
   ) {
     if (node.matches(NON_COMPOSER_CHROME_SELECTOR) || node.matches(NON_COMPOSER_BOUNDARY_SELECTOR)) break;
-    if (node.querySelector('model-response, user-query')) break;
+    if (node.querySelector(MESSAGE_BUBBLE_SELECTOR)) break;
     if (!node.matches(GEMINI_COMPOSER_ROOT_SELECTOR)) continue;
     if (!firstKnown) firstKnown = node;
     if (hasGeminiSendLikeControl(node, extraSubmitSelector) || findVisibleGeminiStopControl(node)) {
@@ -382,13 +389,92 @@ export function resolveGeminiComposerRoot(
   return input;
 }
 
+export function isGeminiLexicalEditor(element: Element | null): boolean {
+  if (!element) return false;
+  return element.getAttribute('data-lexical-editor') === 'true' || Boolean(element.closest('[data-lexical-editor="true"]'));
+}
+
+export function isGeminiCapsuleComposer(element: Element | null): boolean {
+  if (!element) return false;
+  if (isGeminiLexicalEditor(element)) return Boolean(element.closest('form'));
+  if (element.matches('form')) {
+    return Boolean(
+      element.querySelector('[data-lexical-editor="true"], [data-test-id="prompt-input"], [data-testid="prompt-input"]'),
+    );
+  }
+  const form = element.closest('form');
+  return Boolean(
+    form &&
+    form.querySelector('[data-lexical-editor="true"], [data-test-id="prompt-input"], [data-testid="prompt-input"]'),
+  );
+}
+
+/**
+ * Locate the leading horizontal action column next to the `+` menu trigger inside Gemini's
+ * rolled-out floating capsule `<form>` without relying on hashed StyleX class names.
+ */
+export function findGeminiCapsuleButtonInsertionPoint(
+  chatInputSelector: string = DEFAULT_GEMINI_CHAT_INPUT_SELECTOR,
+): { container: Element; insertAfter: Element | null; isCapsule: true } | null {
+  const found = findGeminiChatInputElement(chatInputSelector);
+  if (!found) return null;
+  const editor =
+    (found.closest('[data-lexical-editor="true"], [data-test-id="prompt-input"], [data-testid="prompt-input"]') as HTMLElement | null) ??
+    found;
+  if (!isGeminiLexicalEditor(editor) && !editor.matches('[data-test-id="prompt-input"], [data-testid="prompt-input"]')) {
+    return null;
+  }
+
+  const form = editor.closest('form');
+  if (!form || form.closest(NON_COMPOSER_CHROME_SELECTOR) || form.closest(EXTENSION_UI_SELECTOR)) {
+    return null;
+  }
+
+  const menuCandidates = Array.from(form.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')).filter(
+    btn =>
+      !btn.closest(EXTENSION_UI_SELECTOR) &&
+      !isGeminiStopControl(btn) &&
+      !looksLikeGeminiSendControl(btn, { insideComposer: true }),
+  );
+  const menuBtn = menuCandidates.find(btn => isGeminiElementVisible(btn)) ?? menuCandidates[0] ?? null;
+  if (!menuBtn) return null;
+
+  // Walk up from menuBtn to find the lowest common ancestor (the 3-column grid row) shared with editor.
+  let lca: Element | null = menuBtn.parentElement;
+  let columnEl: Element = menuBtn;
+  while (lca && lca !== form.parentElement) {
+    if (lca.contains(editor)) break;
+    columnEl = lca;
+    lca = lca.parentElement;
+  }
+
+  if (!lca || !lca.contains(editor) || columnEl === menuBtn) {
+    const fallbackContainer = menuBtn.parentElement;
+    if (!fallbackContainer || !form.contains(fallbackContainer)) return null;
+    return { container: fallbackContainer, insertAfter: menuBtn, isCapsule: true };
+  }
+
+  // Insert directly after the top-level child wrapper inside columnEl that owns menuBtn so
+  // the injected MCP button stays on the same horizontal flex row as the `+` trigger.
+  let directChild: Element | null = menuBtn;
+  while (directChild && directChild.parentElement !== columnEl) {
+    directChild = directChild.parentElement;
+  }
+
+  return {
+    container: columnEl,
+    insertAfter: directChild && directChild.parentElement === columnEl ? directChild : null,
+    isCapsule: true,
+  };
+}
+
 export function resolveActiveGeminiComposer(options?: {
   chatInputSelector?: string;
   extraSubmitSelector?: string;
 }): GeminiComposerContext | null {
   const found = findGeminiChatInputElement(options?.chatInputSelector);
   if (!found) return null;
-  const input = (found.closest('.ql-editor') as HTMLElement | null) ?? found;
+  const input = (found.closest('.ql-editor, [data-lexical-editor="true"]') as HTMLElement | null) ?? found;
   return {
     input,
     root: resolveGeminiComposerRoot(input, options?.extraSubmitSelector),
