@@ -783,12 +783,57 @@ test('readRunShellDefaultTimeoutSecs and short-timeout guidance handle schema ed
   const noRunShell = withRunShellTimeout(makeWebCodexTools(), 60).filter(t => t.name !== 'webcodex.run_shell');
   assert.ok(!buildWebCodexFileEditGuidance(noRunShell).includes('timeout_secs'));
 
-  // Non-WebCodex server with a 60s run_shell remains completely unaffected.
-  assert.equal(
-    buildWebCodexFileEditGuidance([
+  // Non-WebCodex server with a 60s run_shell (even alongside generic list_projects / read_files)
+  // remains completely unaffected across Compact, Full, and Reminder.
+  for (const nonWebCodex of [
+    [
       { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
       { name: 'read_file', schema: '{}', description: 'Read a file.' },
-    ]),
-    '',
-  );
+    ],
+    [
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ],
+    [
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'read_files', schema: '{}', description: 'Read files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ],
+  ]) {
+    assert.equal(resolveWebCodexFileTools(nonWebCodex), null);
+    assert.equal(buildWebCodexFileEditGuidance(nonWebCodex), '');
+    const compactOut = withHost('gemini.google.com', () => generateInstructionsCompact(nonWebCodex, '', false, false));
+    assert.ok(!compactOut.includes('WEBCODEX RULES'));
+    assert.ok(!compactOut.includes('Default `timeout_secs`'));
+    const fullOut = withHost('gemini.google.com', () => generateInstructionsForMode('full', nonWebCodex, '', false, false));
+    assert.ok(!fullOut.includes('WEBCODEX RULES'));
+    assert.ok(!fullOut.includes('Default `timeout_secs`'));
+    const reminderOut = generateInstructionReminder(nonWebCodex, true);
+    assert.ok(!reminderOut.includes('timeout_secs'));
+    assert.ok(!reminderOut.includes('WebCodex'));
+  }
+
+  // When an explicit webcodex namespace exists (even with all guided tools disabled), never fall
+  // back to unrelated unqualified tools that happen to share WebCodex base names.
+  const disabledNamedWithUnqualified = [
+    { name: 'webcodex.observe_jobs', schema: '{}', description: 'Observe background jobs.' },
+    { name: 'list_projects', schema: '{}', description: 'List projects.' },
+    { name: 'edit_project_files', schema: '{}', description: 'Edit files.' },
+    { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+  ];
+  assert.equal(resolveWebCodexFileTools(disabledNamedWithUnqualified), null);
+  assert.equal(buildWebCodexFileEditGuidance(disabledNamedWithUnqualified), '');
+
+  // Unqualified real WebCodex surfaces (v0.5.0 with work_on_project, or v0.5.1 with
+  // list_projects + edit_project_files) still detect 60s vs 600s accurately.
+  const unqualifiedV050 = [
+    { name: 'work_on_project', schema: '{}', description: 'Open project session.' },
+    { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+  ];
+  assert.equal(resolveWebCodexFileTools(unqualifiedV050)?.runShellDefaultTimeoutSecs, 60);
+  assert.ok(buildWebCodexFileEditGuidance(unqualifiedV050).includes('Default `timeout_secs` is 60s;'));
+
+  const unqualified60 = withRunShellTimeout(makeWebCodex051CliTools(''), 60);
+  assert.equal(resolveWebCodexFileTools(unqualified60)?.runShellDefaultTimeoutSecs, 60);
+  assert.ok(buildWebCodexFileEditGuidance(unqualified60).includes('Default `timeout_secs` is 60s;'));
 });

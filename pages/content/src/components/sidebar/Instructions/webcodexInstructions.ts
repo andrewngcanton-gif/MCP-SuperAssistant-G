@@ -124,20 +124,28 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
         group.has('run_script'))
     );
 
-  // Prefer an explicit WebCodex namespace, even when run_shell is disabled there. Fall back only
-  // to an unqualified local server that also advertises work_on_project or list_projects with run_shell.
+  // Prefer an explicit WebCodex namespace, even when run_shell (or all guided tools) is disabled
+  // there. Fall back only to an unqualified local server that advertises run_shell together with
+  // work_on_project or both list_projects and edit_project_files (matching rtkInstructions and
+  // compact partitioning so generic unqualified `list_projects` + `run_shell` servers are ignored).
+  const hasExplicitWebCodexNamespace = tools.some(tool =>
+    /^(?:mcp__)?webcodex(?:\.|__)/i.test(tool?.name?.trim() ?? ''),
+  );
   const named = [...servers.entries()]
     .filter(([prefix, group]) => /^(?:mcp__)?webcodex$/i.test(prefix) && hasGuidedTool(group))
     .map(([, group]) => group);
-  const fallback = [...servers.entries()]
-    .filter(
-      ([prefix, group]) =>
-        prefix === '' &&
-        hasGuidedTool(group) &&
-        !!group.has('run_shell') &&
-        (group.has('work_on_project') || group.has('list_projects')),
-    )
-    .map(([, group]) => group);
+  const fallback = hasExplicitWebCodexNamespace
+    ? []
+    : [...servers.entries()]
+        .filter(
+          ([prefix, group]) =>
+            prefix === '' &&
+            hasGuidedTool(group) &&
+            !!group.has('run_shell') &&
+            (group.has('work_on_project') ||
+              (group.has('list_projects') && group.has('edit_project_files'))),
+        )
+        .map(([, group]) => group);
   const candidates = named.length ? named : fallback;
   if (candidates.length !== 1) return null;
 
