@@ -144,7 +144,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
       ? `Large/nested-quote scripts (read/parse/edit): \`${names.runScript}\`.`
       : 'Split long scripts.';
     bullets.push(
-      `- ${scriptHint} \`${names.runShell}\`: \`shell:"bash"\`+\`<<'EOF'\`. Default PowerShell: omit \`shell\`, pipe a multiline here-string to \`python -\`. No long/quoted \`python -c\`. \`replace/split/join\` or \`r'...'\`; verify edits in same call.`,
+      `- ${scriptHint} \`${names.runShell}\`: \`shell:"bash"\`+\`<<'EOF'\`. Default PowerShell: omit \`shell\`, use a multiline single-quoted here-string (col-0 \`'@\`) to write files or pipe to \`python -\`. No long/quoted \`python -c\`. \`replace/split/join\` or \`r'...'\`; verify edits in same call.`,
     );
   } else if (names.runScript) {
     bullets.push(

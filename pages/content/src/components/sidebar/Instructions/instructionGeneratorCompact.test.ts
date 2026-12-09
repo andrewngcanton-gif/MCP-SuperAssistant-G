@@ -95,7 +95,7 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
   (globalThis as any).location = { hostname: 'gemini.google.com' };
   try {
     const out = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
-    assert.ok(out.length < 3020, `expected compact prompt < 3020 chars, got ${out.length}`);
+    assert.ok(out.length < 3070, `expected compact prompt < 3070 chars, got ${out.length}`);
     assert.ok(out.includes('WEBCODEX RULES'));
     assert.ok(
       out.includes(
@@ -116,7 +116,11 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
     assert.ok(out.includes("omit optional params you don't need (e.g. purpose)"));
     assert.ok(out.includes('More webcodex.* (12):'));
     assert.ok(out.includes('`shell:"bash"`+`<<\'EOF\'`'));
-    assert.ok(out.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+    assert.ok(
+      out.includes(
+        "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+      ),
+    );
   } finally {
     (globalThis as any).location = prevLocation;
   }
@@ -497,7 +501,11 @@ test('WebCodex search/read/edit rules adapt independently to disabled tools and 
   assert.ok(!guidanceNoScript.includes('run_script'), 'disabled run_script must not be referenced');
   assert.ok(guidanceNoScript.includes('Split long scripts.'));
   assert.ok(guidanceNoScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(guidanceNoScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    guidanceNoScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
   assert.ok(guidanceNoScript.includes('verify edits in same call') && !guidanceNoScript.includes("@'...'@"));
 
   assert.equal(
@@ -567,7 +575,11 @@ test('Full prompt run_script guidance switches with availability and keeps long/
   const withScript = withHost('gemini.google.com', () => generateInstructionsForMode('full', fullModeTools(), '', false, false));
   assert.ok(withScript.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`.'));
   assert.ok(withScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(withScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    withScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
   assert.ok(withScript.includes('No long/quoted `python -c`'));
   assert.ok(withScript.includes("`replace/split/join` or `r'...'`; verify edits in same call"));
   assert.ok(!withScript.includes('prefer python -c'));
@@ -584,7 +596,11 @@ test('Full prompt run_script guidance switches with availability and keeps long/
   assert.ok(withoutScript.includes('Split long scripts.'));
   assert.ok(!withoutScript.includes('webcodex.run_script'), 'disabled run_script must never be named');
   assert.ok(withoutScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(withoutScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    withoutScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
 });
 
 test('Full prompt RTK section follows the RTK toggle and the run_process-only / slow-build / failure-log rules', () => {
