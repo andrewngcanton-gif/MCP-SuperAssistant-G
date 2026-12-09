@@ -18,6 +18,13 @@ import {
   isGeminiHost,
   isGeminiResponseHistorical,
 } from '../provenance/geminiTurnGate';
+import {
+  GEMINI_USER_PROMPT_BUBBLE_SELECTOR,
+  GEMINI_USER_QUERY_SELECTOR,
+  closestGeminiModelResponse,
+  countGeminiUserQueries,
+  queryGeminiModelResponses,
+} from '../provenance/geminiDom';
 import { getKnownAdvertisedToolNames } from '../utils/metaToolNames';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 import { canAutoRecover, consumeAutoRecovery } from './geminiRecoveryBudget';
@@ -112,7 +119,7 @@ const isKnownTool = (tool: string): boolean => advertisedTools().includes(tool);
 const isEnabledTool = (tool: string): boolean => enabledTools().includes(tool);
 
 const lastModelResponse = (): Element | null => {
-  const responses = document.querySelectorAll('model-response');
+  const responses = queryGeminiModelResponses();
   return responses.length > 0 ? responses[responses.length - 1] : null;
 };
 
@@ -146,6 +153,7 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
         'code',
         'code-block',
         '.code-block',
+        '[data-testid="code-block"]',
         '[class*="code-block" i]',
         'button',
         '[role="button"]',
@@ -181,16 +189,22 @@ const trustedSendMatches = (): boolean => {
   if (!isSameConversationContext(sent.href, window.location.href, sent.sessionId)) return false;
   // The extension's send adds one user bubble (the result). More than that means the user has
   // already moved on to another turn, which this repair must not answer.
-  return document.querySelectorAll('user-query').length <= sent.userQueryCountAtSend + 1;
+  return countGeminiUserQueries() <= sent.userQueryCountAtSend + 1;
 };
 
 const findMatch = (element: HTMLElement): GeminiShorthandMatch | null => {
   if (!(element instanceof HTMLPreElement)) return null;
   if (isInsideRecoveryUi(element)) return null;
   if (element.parentElement?.closest('pre')) return null;
-  if (element.closest('user-query, blockquote, q, [class*="quote" i]')) return null;
+  if (
+    element.closest(
+      `${GEMINI_USER_QUERY_SELECTOR}, ${GEMINI_USER_PROMPT_BUBBLE_SELECTOR}, blockquote, q, [class*="quote" i]`,
+    )
+  ) {
+    return null;
+  }
 
-  const response = element.closest('model-response');
+  const response = closestGeminiModelResponse(element);
   if (!response) return null;
   if (response !== lastModelResponse()) return null;
   if (isGeminiResponseHistorical(element)) return null;
@@ -257,7 +271,7 @@ const createHint = (match: GeminiShorthandMatch): HTMLElement => {
   });
 
   hint.append(label, button);
-  const anchor = pre.closest('code-block, .code-block') ?? pre;
+  const anchor = pre.closest('code-block, .code-block, [data-testid="code-block"]') ?? pre;
   anchor.parentNode?.insertBefore(hint, anchor.nextSibling);
   hintOrigins.set(hint, {
     href: typeof location !== 'undefined' ? window.location.href : '',
@@ -323,7 +337,7 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
  */
 export const scanGeminiShorthandRecovery = (element: HTMLElement): void => {
   if (!isGeminiHost()) return;
-  const response = element.closest('model-response');
+  const response = closestGeminiModelResponse(element);
   if (response && (response.querySelector(`[${SHORTHAND_HINT_ATTR}]`) || handledResponses.has(response))) return;
   if (hasVisibleGeminiStopControl()) {
     if (parseGeminiShorthand(element.textContent || '')) scheduleIdleRescan();
@@ -345,7 +359,7 @@ if (typeof document !== 'undefined' && !(document as any).__mcpGeminiShorthandRe
     const hint =
       detail?.hint instanceof HTMLElement
         ? detail.hint
-        : element.closest('model-response')?.querySelector<HTMLElement>(`[${SHORTHAND_HINT_ATTR}]`) ?? null;
+        : closestGeminiModelResponse(element)?.querySelector<HTMLElement>(`[${SHORTHAND_HINT_ATTR}]`) ?? null;
     if (!hint) return;
     if (detail?.ok) hint.remove();
     else setHintState(hint, HINT_STATE_FAILED);
@@ -363,11 +377,11 @@ export const showGeminiRecoveryManualEntry = (
   baselineUserQueries: number,
 ): void => {
   if (!isGeminiHost() || !block || !block.isConnected) return;
-  const response = block.closest('model-response');
+  const response = closestGeminiModelResponse(block);
   if (!response) return;
   // A new failure supersedes older turns' entries; only the current failure turn keeps one.
   document.querySelectorAll(`[${GEMINI_MANUAL_RECOVERY_ATTR}]`).forEach(node => {
-    if (node.closest('model-response') !== response) node.remove();
+    if (closestGeminiModelResponse(node) !== response) node.remove();
   });
   if (
     response.querySelector(`[${GEMINI_MANUAL_RECOVERY_ATTR}]`) ||
@@ -421,7 +435,7 @@ export const showGeminiRecoveryManualEntry = (
     };
     const handled = requestGeminiRecovery({
       element: block,
-      response: block.closest('model-response'),
+      response: closestGeminiModelResponse(block),
       hint: entry,
       manual: true,
       mode: 'error-manual',

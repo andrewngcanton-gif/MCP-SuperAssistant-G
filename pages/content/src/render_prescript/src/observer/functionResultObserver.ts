@@ -1,5 +1,10 @@
 import { CONFIG } from '../core/config';
-import { renderFunctionResult, processedResultElements } from '../renderer/functionResult';
+import {
+  FOLDED_MOUNT_ATTR,
+  cleanupOrphanedFoldedMounts,
+  releaseRemovedFoldedHost,
+  renderFunctionResult,
+} from '../renderer/functionResult';
 import { createLogger } from '@extension/shared/lib/logger';
 
 // State for processing and observers
@@ -22,25 +27,28 @@ export const processFunctionResults = (): number => {
 };
 
 /**
- * Check for unprocessed function results in the document
- * @returns Number of processed function results
+ * Check for unprocessed or updated function results in the document (or a targeted subset).
+ * @returns Number of processed/updated function results
  */
-export const checkForUnprocessedFunctionResults = (): number => {
+export const checkForUnprocessedFunctionResults = (candidates?: Iterable<HTMLElement>): number => {
   if (!CONFIG.function_result_selector || CONFIG.function_result_selector.length === 0) {
     return 0;
   }
 
-  const targetElements = getTargetElements();
+  if (!candidates) {
+    cleanupOrphanedFoldedMounts(document);
+  }
+
+  const targetElements = candidates ? Array.from(candidates) : getTargetElements();
   let processedCount = 0;
 
-  // Process each target element
+  // Reconcile each target element; renderFunctionResult fast-paths unchanged mounts.
   for (const element of targetElements) {
-    if (!processedResultElements.has(element)) {
-      const isProcessingRef = { current: isProcessing };
-      const success = renderFunctionResult(element, isProcessingRef);
-      if (success) {
-        processedCount++;
-      }
+    if (!element.isConnected) continue;
+    const isProcessingRef = { current: isProcessing };
+    const success = renderFunctionResult(element, isProcessingRef);
+    if (success) {
+      processedCount++;
     }
   }
 
@@ -180,12 +188,50 @@ const handleFallbackSelector = (selector: string, elements: HTMLElement[]): void
   }
 };
 
-/**
- * Handle DOM changes by checking for new function results
- */
-// Runs inside the MutationObserver callback (before paint) so raw text is never shown.
-const handleDomChanges = (): void => {
-  processFunctionResults();
+const findEnclosingTarget = (node: Node | null, selectors: string[]): { target: HTMLElement | null; selectorError: boolean } => {
+  const el = node instanceof Element ? node : node?.parentElement ?? null;
+  if (!el || el.closest(`[${FOLDED_MOUNT_ATTR}="1"]`)) {
+    return { target: null, selectorError: false };
+  }
+  let selectorError = false;
+  for (const selector of selectors) {
+    try {
+      const matched = el.closest(selector);
+      if (matched instanceof HTMLElement) {
+        return { target: matched, selectorError: false };
+      }
+    } catch {
+      selectorError = true;
+    }
+  }
+  return { target: null, selectorError };
+};
+
+const collectMatchingTargetsWithin = (
+  root: Element,
+  selectors: string[],
+  out: Set<HTMLElement>,
+): boolean => {
+  if (root.getAttribute(FOLDED_MOUNT_ATTR) === '1' || root.closest(`[${FOLDED_MOUNT_ATTR}="1"]`)) {
+    return false;
+  }
+  let selectorError = false;
+  for (const selector of selectors) {
+    try {
+      if (root instanceof HTMLElement && root.matches(selector)) {
+        out.add(root);
+      }
+      const descendants = root.querySelectorAll(selector);
+      for (const desc of descendants) {
+        if (desc instanceof HTMLElement && !desc.closest(`[${FOLDED_MOUNT_ATTR}="1"]`)) {
+          out.add(desc);
+        }
+      }
+    } catch {
+      selectorError = true;
+    }
+  }
+  return selectorError;
 };
 
 /**
@@ -207,75 +253,67 @@ export const startFunctionResultMonitoring = (): void => {
     logger.debug('Starting function result monitoring');
   }
 
-  // Initial processing
+  // Initial processing discovers existing bubbles across the page.
   processFunctionResults();
 
-  // Create a new mutation observer
+  // Subsequent mutations only re-check bubbles actually touched by this batch.
   functionResultObserver = new MutationObserver(mutations => {
-    let shouldProcess = false;
-    let potentialFunctionResult = false;
+    const selectors = CONFIG.function_result_selector;
+    if (!selectors || selectors.length === 0) return;
 
-    // Check if any mutation might contain a function result
+    const affectedTargets = new Set<HTMLElement>();
+    const removedElements: Element[] = [];
+    let needsFullScanFallback = false;
+
     for (const mutation of mutations) {
-      if (mutation.type === 'childList') {
-        for (const node of Array.from(mutation.addedNodes)) {
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const element = node as Element;
+      const targetEl =
+        mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+      if (targetEl?.closest(`[${FOLDED_MOUNT_ATTR}="1"]`)) {
+        continue;
+      }
 
-            // Short-circuit; querySelector stops at the first match and textContent is read once.
-            const matchesOrContains = (selector: string): boolean => {
-              try {
-                return element.matches(selector) || element.querySelector(selector) !== null;
-              } catch {
-                return false;
+      if (mutation.type === 'characterData') {
+        const { target, selectorError } = findEnclosingTarget(mutation.target, selectors);
+        if (target) affectedTargets.add(target);
+        if (selectorError) needsFullScanFallback = true;
+      } else if (mutation.type === 'childList') {
+        const { target, selectorError } = findEnclosingTarget(mutation.target, selectors);
+        if (target) affectedTargets.add(target);
+        if (selectorError) needsFullScanFallback = true;
+
+        for (const removed of Array.from(mutation.removedNodes)) {
+          if (removed instanceof Element) {
+            removedElements.push(removed);
+            if (
+              removed.getAttribute(FOLDED_MOUNT_ATTR) === '1' &&
+              mutation.target instanceof Element
+            ) {
+              if (collectMatchingTargetsWithin(mutation.target, selectors, affectedTargets)) {
+                needsFullScanFallback = true;
               }
-            };
-            const text = element.textContent || '';
-            if (
-              CONFIG.function_result_selector?.some(matchesOrContains) ||
-              text.includes('<function_result') ||
-              text.includes('</function_result>') ||
-              text.includes('[MCP SuperAssistant reminder]')
-            ) {
-              potentialFunctionResult = true;
-              shouldProcess = true;
-              break;
-            }
-          } else if (node.nodeType === Node.TEXT_NODE) {
-            // Also check text nodes for function result patterns
-            const textContent = node.textContent || '';
-            if (
-              textContent.includes('<function_result') ||
-              textContent.includes('</function_result>') ||
-              textContent.includes('[MCP SuperAssistant reminder]')
-            ) {
-              potentialFunctionResult = true;
-              shouldProcess = true;
-              break;
             }
           }
         }
-      } else if (mutation.type === 'characterData') {
-        // Check if the characterData mutation might be adding function result content
-        const textContent = mutation.target.textContent || '';
-        if (
-          textContent.includes('<function_result') ||
-          textContent.includes('</function_result>') ||
-          textContent.includes('[MCP SuperAssistant reminder]')
-        ) {
-          potentialFunctionResult = true;
-          shouldProcess = true;
+
+        for (const added of Array.from(mutation.addedNodes)) {
+          if (added instanceof Element) {
+            if (added.getAttribute(FOLDED_MOUNT_ATTR) === '1') continue;
+            if (collectMatchingTargetsWithin(added, selectors, affectedTargets)) {
+              needsFullScanFallback = true;
+            }
+          }
         }
       }
-
-      if (shouldProcess) break;
     }
 
-    if (shouldProcess) {
-      if (potentialFunctionResult && CONFIG.debug) {
-        logger.debug('Potential function result detected, processing DOM changes');
-      }
-      handleDomChanges();
+    for (const removed of removedElements) {
+      releaseRemovedFoldedHost(removed);
+    }
+
+    if (needsFullScanFallback) {
+      processFunctionResults();
+    } else if (affectedTargets.size > 0) {
+      checkForUnprocessedFunctionResults(affectedTargets);
     }
   });
 

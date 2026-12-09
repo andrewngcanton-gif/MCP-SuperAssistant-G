@@ -27,6 +27,7 @@ import {
   isGeminiAutomaticInvocationActive,
   isGeminiHost,
 } from '../provenance/geminiTurnGate';
+import { countGeminiUserQueries } from '../provenance/geminiDom';
 import { canAistudioAppsAutoExecute, isAistudioAppsHost } from '../provenance/aistudioAppsTurnGate';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 
@@ -681,7 +682,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
             anchor: (fnBlock ?? blockDiv) as HTMLElement,
             errorMarker: (errorMessage.split('\n').find(line => line.trim()) || 'ERROR:').trim().slice(0, 80),
             userQueryCountAtFailure:
-              typeof document !== 'undefined' ? document.querySelectorAll('user-query').length : 0,
+              typeof document !== 'undefined' ? countGeminiUserQueries() : 0,
           });
         }
         scheduleWork(() => {
