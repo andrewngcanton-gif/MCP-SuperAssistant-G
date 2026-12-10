@@ -186,6 +186,13 @@ const poll = setInterval(() => {
 
       server.listen(0, '127.0.0.1', () => {
         const { port } = server.address();
+        const linuxCiFlags =
+          process.platform === 'linux' &&
+          (process.env.CI === 'true' || process.env.CHROME_NO_SANDBOX === '1' || process.getuid?.() === 0)
+            ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+            : [];
+        let settled = false;
+        const stderrBuf = [];
         chromeProc = spawn(
           chromePath,
           [
@@ -193,11 +200,32 @@ const poll = setInterval(() => {
             '--disable-gpu',
             '--no-first-run',
             '--no-default-browser-check',
+            ...linuxCiFlags,
             `--user-data-dir=${userDataDir}`,
             `http://127.0.0.1:${port}/`,
           ],
           { stdio: ['ignore', 'pipe', 'pipe'] },
         );
+        chromeProc.stderr?.on('data', chunk => {
+          stderrBuf.push(chunk.toString('utf8'));
+          if (stderrBuf.length > 30) stderrBuf.shift();
+        });
+        chromeProc.once('exit', (code, signal) => {
+          if (!settled && server.listening) {
+            settled = true;
+            clearTimeout(timeout);
+            server.close();
+            reject(
+              new Error(
+                `Headless Chrome exited before posting test report (${suiteName}, code=${code}, signal=${signal}):
+${stderrBuf.join('')}`,
+              ),
+            );
+          }
+        });
+        server.once('close', () => {
+          settled = true;
+        });
       });
     });
 
@@ -228,6 +256,7 @@ const poll = setInterval(() => {
 const suites = process.argv.slice(2);
 const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts'];
 const chromePath = findChromeBinary();
+console.log(`Using Chrome binary: ${chromePath}`);
 
 let grandTotal = 0;
 let grandFailed = 0;
