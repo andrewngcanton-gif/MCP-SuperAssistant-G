@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">返回 README</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a>
+  <a href="README.md">返回 README</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a> &bull; <a href="WEBCODEX_LINUX.md">Linux 指南</a>
 </p>
 
 **通用前置与连接方式**：先安装并登录 **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)**（Windows 实测 **[v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0)**，同时兼容 **[v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**），添加至少一个本地项目目录，并确认本机已安装 Node.js。以下任一方式将本地 Proxy 拉起后，打开网页侧栏连接设置，选 **SSE**，在 **Server URI** 填 `http://localhost:3006/sse`（如已更改 Proxy 端口，请换成实际值），点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用。

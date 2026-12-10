@@ -53,6 +53,19 @@ After changing the toggle, re-run the generator and restart the proxy; the runni
 
 Detailed implementation-level notes for each release and fix. User-facing summaries live in [README.en.md](README.en.md) and [CHANGELOG.en.md](CHANGELOG.en.md).
 
+### v0.3.0 (2026-12-10)
+
+- **Standalone Linux WebCodex launcher & platform isolation:**
+  - Added `scripts/webcodex/start-mcp-webcodex-linux.mjs` (kept strictly isolated from the shared Windows/macOS `scripts/webcodex/start-mcp-webcodex.mjs`; exits clearly with status 1 on non-Linux hosts and directs users to the shared launcher).
+  - Follows XDG base directories (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`) and writes proxy config with mode `0o600`; port discovery checks explicit env vars, config files, `lsof`, and `ss -ltnp` (`parseSsListeners()` / `selectSsPort()` parse `127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]`, and `*` listeners while preferring loopback addresses).
+  - Manages headless (`mcp-superassistant-webcodex.service`) and Proxy-only (`mcp-superassistant-proxy.service`) `systemd --user` services: `buildLinuxPathEnv()` includes `~/.local/bin` so `run_shell` can find tools like RTK, `buildLinuxSystemdUnit()` escapes arguments and env entries safely, and `systemdInstallCommands()` runs `daemon-reload`, `enable`, and `restart` in sequence so reinstalls immediately apply updated settings instead of keeping an old process.
+  - Added unit tests `scripts/webcodex/start-mcp-webcodex.linux.test.mjs` and bilingual guides [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md) / [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md).
+- **Linux packaged-extension verification harness & dual-OS CI gate:**
+  - Added `scripts/linux-extension-test/run.mjs`, `mcp-sse-server.mjs`, and `mcp-sse-server.test.mjs` (registered `test:linux-extension` in `package.json` and wired both new test suites into `test:unit`): `extractZipToEmptyDir()` unpacks the release `.zip` with path-traversal protection; `extensionIdForPath()` / `waitForLoadedExtension()` locate the target extension by its deterministic Chromium ID rather than picking the first `background.js` worker; and CDP drives real Chrome to connect to the local SSE MCP server (with `Mcp-Protocol-Version` allowed in CORS, separating handshakes and `tools/list` from read-only `search_test_files` / `read_test_file` calls and checking an isolated random body marker).
+  - Updated `scripts/dom-tests/run.mjs` to append `--no-sandbox`, `--disable-setuid-sandbox`, and `--disable-dev-shm-usage` on Linux when `CI=true`, `CHROME_NO_SANDBOX=1`, or root UID is detected, log the resolved Chrome binary path, and fail fast with captured stderr if headless Chrome exits before posting a test report.
+  - Updated `.github/workflows/release-zip.yml`: added an `ubuntu-verify` job on `ubuntu-24.04` (downloading Stable `linux64` Chrome for Testing, running `pnpm build`, `pnpm type-check`, `pnpm test:unit`, `CHROME_NO_SANDBOX=1 pnpm test:dom`, and running `pnpm test:linux-extension` against the exact `.zip` uploaded by `macos-verify`); `publish-release` now requires both `macos-verify` and `ubuntu-verify`.
+  - No production extension code for auto-execute, insertion, submit, or turn gating was modified.
+
 ### v0.2.9 (2026-12-08)
 
 - **Layered MCP tool-call timeouts (120s), targeted MV3 IPC retry & false-disconnect prevention:**

@@ -44,7 +44,7 @@
 
 1. **零 API 账单焦虑，直连顶级长上下文模型。** 复用 Google AI Studio 免费额度，或直接使用你已订阅的 Gemini 网页版额度，无需另行购买 API。内置 **Compact** 精简工具说明控制上下文，并可选开启 **RTK** 压缩冗长终端输出（对搜索、测试、构建等高噪声命令输出可显著减少上下文占用，见 [RTK_GUIDE.md](RTK_GUIDE.md)）。
 2. **为 Gemini 与 AI Studio 打磨的免手多轮闭环。** 支持并发与超过 60 秒的慢工具合批，修复跨轮重复调用与自动发送卡住，拦截历史对话回放，切换会话即隔离旧结果，并在输入框编辑草稿时立即中止自动发送。
-3. **零构建 `.zip` 安装，兼容任意 MCP 服务器。** 解压 `.zip` 后在 Chrome 直接加载，无需 Git 或 pnpm 源码构建；内置 Windows / macOS 一键启动脚本打通 WebCodex，同时兼容标准 MCP 服务器。
+3. **零构建 `.zip` 安装，兼容任意 MCP 服务器。** 解压 `.zip` 后在 Chrome 直接加载，无需 Git 或 pnpm 源码构建；内置 Windows / macOS / Linux 启动脚本打通 WebCodex，同时兼容标准 MCP 服务器。
 
 ## 场景对比
 
@@ -59,7 +59,7 @@
 
 ### 1. 下载预构建扩展包（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) 下载最新版本的 **`mcp-superassistant-g-vX.Y.Z-chrome.zip`**（Windows 与 macOS Chrome 共用同一份压缩包）。
+1. 前往 [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) 下载最新版本的 **`mcp-superassistant-g-vX.Y.Z-chrome.zip`**（Windows、macOS 与 Linux Chrome 共用同一份压缩包）。
 2. 将压缩包解压到一个**长期保留**的固定文件夹（例如 `mcp-superassistant-g/`，不要解压在随时会被清理的临时目录中）。
 
 > [!NOTE]
@@ -93,7 +93,7 @@
 
 #### 与 WebCodex 配合使用
 
-[WebCodex](https://github.com/yyjeqhc/webcodex)（Windows 实测 [v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0) 并兼容 [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)，macOS 实测 [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)）可以把你电脑上的代码目录打包成"读文件 / 搜代码 / 跑终端命令"等 MCP 工具，让网页里的 Gemini 或 AI Studio 也能像本地编程助手一样查看和修改你的本地项目。
+[WebCodex](https://github.com/yyjeqhc/webcodex)（Windows 实测 [v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0) 并兼容 [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)，macOS 与 Ubuntu 24.04 x86_64 实测 [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)）可以把本机代码目录封装为「读文件 / 搜代码 / 执行终端命令」等 MCP 工具，使网页端的 Gemini 或 AI Studio 能够直接查看和修改本地项目。
 
 整体连接链路如下（本地 Proxy 负责把本扩展使用的 SSE 协议桥接到 WebCodex 的 `/mcp` 接口）：
 
@@ -101,11 +101,12 @@
 网页 AI（Gemini / AI Studio） ←→ 本浏览器扩展 ←→ 本地 Proxy（SSE） ←→ WebCodex（本地项目）
 ```
 
-**通用前置条件**：先启动本地 WebCodex Desktop（或服务端）与 Runner，完成登录并添加你要让 AI 访问的项目目录，确认 Runner 状态显示 **已连接**。然后按系统选择对应的完整接入页面：
+**通用前置条件**：在本地完成 WebCodex（Desktop 或服务端与 Runner）的登录与项目目录配置，并确认 Runner 处于 **已连接** 状态。随后按操作系统查阅对应指南：
 
 - **[macOS 接入指南（WEBCODEX_MACOS.md）](WEBCODEX_MACOS.md)** — 两行命令接入共享跨平台脚本与 `launchd` 无界面 CLI + Proxy 开机自启，并附轻量 Desktop、手动配置与进阶参数。
 - **[Windows 接入指南（WEBCODEX_WINDOWS.md）](WEBCODEX_WINDOWS.md)** — 两行命令接入共享跨平台脚本与无界面 CLI + Proxy 开机自启（省约 480 MB 内存），并附轻量 Desktop、手动配置与进阶参数。
-- **[RTK 输出压缩配置指南（RTK_GUIDE.md）](RTK_GUIDE.md)** — 3 步完成 Windows / macOS RTK 安装、开启扩展开关与查看省流统计（兼容 `v0.5.0` / `v0.5.1`，可与本机 Codex CLI 共用统计库）。
+- **[Linux 接入指南（WEBCODEX_LINUX.md）](WEBCODEX_LINUX.md)** — 面向 Linux 的独立 `systemd --user` 启动脚本（`start-mcp-webcodex-linux.mjs`）；官方 `v0.5.1` 提供 Linux 运行时归档，暂未发布 Linux Desktop 安装包。
+- **[RTK 输出压缩配置指南（RTK_GUIDE.md）](RTK_GUIDE.md)** — 3 步完成 Windows / macOS / Linux RTK 安装、开启扩展开关与查看省流统计（兼容 `v0.5.0` / `v0.5.1`，可与本机 Codex CLI 共用统计库）。
 
 Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填 `http://localhost:3006/sse` 点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用即可开始使用。
 
@@ -123,14 +124,14 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 新功能与改进
 
-- **WebCodex 深度适配、RTK 省流开关与一键启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex**，按需压缩搜索、测试、构建等冗长命令输出以减少上下文占用（见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 跨平台一键启动脚本与独立接入指南。
+- **WebCodex 深度适配、RTK 省流开关与多平台启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex**，按需压缩搜索、测试、构建等冗长命令输出以减少上下文占用（见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 共享启动脚本、Linux 独立 `systemd --user` 脚本与分系统接入指南。
 - **支持 Google AI Studio Build / Apps。** 新增 `/app/apps` 与 `/apps/<id>` 工作区支持，可在左侧对话栏完成多轮自动工具闭环与结果折叠，不影响右侧代码编辑器。
 - **自定义指令跨站点持久化与导入 / 导出。** 自定义指令改由后台服务统一串行持久化到扩展本地存储（`chrome.storage.local`），首次启动自动迁移各站点旧配置并在 Gemini、AI Studio 等多标签页间实时同步，清理站点数据或原地重载扩展均不丢失；侧边栏 **Instructions** 卡片底部同时提供 JSON 导出与 `.json`/`.txt`/`.md` 导入。
 - **Gemini 工具报错与裸 JSON 简写块的完整指令自愈。** 覆盖两条独立触发入口，共用每条失败链最多 1 次自动补发完整 MCP 指令的恢复机制（绝不直接执行裸 JSON）：① 在工具调用边界对未知工具、JSON-RPC `-32602` 及 Streamable HTTP `400` 参数校验失败做可信分类，全自动模式下随错误结果自动附带完整指令，否则在失败卡片下方提供行内手动恢复按钮；② Gemini 直接输出裸 `{"tool", "args"}` 简写代码块时（与是否报过 400 无关），立刻提供行内「按 MCP 格式重试」按钮，且在已有自动工具结果回传且全自动开启时自动补发一次完整指令。
 - **简体中文 / 英文双语界面。** 默认跟随浏览器语言自动切换，也可在侧栏设置或扩展选项页随时手动切换并跨标签页实时生效（发给 AI 的工具说明仍保持英文）。
 - **悬浮菜单新增「规则提醒（Remind）」。** 长对话里模型忘记工具调用格式时，点一下即可插入轻量提醒芯片随草稿合并发出，不必重发整份工具说明（并移除了少用的 Tabs 按钮）。
 - **大幅精简的 Compact 工具说明与本地容错。** 首轮只直出常用核心工具与必填参数，其余按需查询；兼容带前缀的元工具调用，遇到模型编造的不存在工具名时本地即时拦截自纠；「全部禁用」工具后会同步阻止元工具自动执行。
-- **开箱即用的跨平台预构建包与 macOS 适配。** GitHub Releases 自动构建发布跨平台 Chrome `.zip` 扩展包（免源码编译），并适配 macOS `Cmd+Enter` 发送。
+- **开箱即用的跨平台预构建包与多系统验证。** GitHub Releases 自动构建发布覆盖 Windows、macOS 与 Linux Chrome 的 `.zip` 扩展包（免源码编译），接入 macOS 与 Ubuntu 24.04 双端 CI 验证（含打包 `.zip` 加载与本地 SSE MCP 校验），并适配 macOS `Cmd+Enter` 发送。
 - **CrewDispatch 按需代理配置与全新图标横幅。** CrewDispatch 默认关闭，有需要时可通过配置生成器按需启用（[配置指南](CUSTOMIZATIONS.md#crewdispatch-opt-in-proxy-configuration)）；更新扩展图标与侧栏横幅并移除站外跳转。
 
 ## 相比原版修复了什么
@@ -148,16 +149,17 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 更新记录
 
+### v0.3.0（2026-12-10）
+
+- **新增 Ubuntu / Linux Chrome 支持与双端发布验证。** 预构建 `.zip` 现已覆盖 Windows、macOS 与 Linux Chrome；新增本地 Linux 扩展验收工具（`pnpm test:linux-extension`），可在真实 Linux Chrome 中加载发布 `.zip` 并通过本地 SSE MCP 服务验证连接与工具调用。GitHub Actions 同步新增 `ubuntu-24.04` 验证任务（执行构建、类型检查、单元测试、无头 Chrome DOM 回归与发布 `.zip` 端到端校验），发布 Release 需同时通过 macOS 与 Ubuntu 验证。
+- **新增 Linux 独立 WebCodex 启动脚本与中英文接入指南。** 新增 Linux 专用脚本 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（与 Windows / macOS 共用的 `start-mcp-webcodex.mjs` 保持隔离），支持 XDG 配置发现、`lsof` / `ss -ltnp` 端口探测以及 `systemd --user` 无界面开机自启（重装自动执行 `daemon-reload`、`enable` 与 `restart`，服务 `PATH` 默认包含 `~/.local/bin` 便于调用 RTK）；同步新增 [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md) 与 [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md)，并明确说明 WebCodex `v0.5.1` 目前仅提供官方 Linux 运行时归档、暂未发布 Linux Desktop 安装包。
+- **改进 Linux 无头 Chrome DOM 测试兼容性。** `scripts/dom-tests/run.mjs` 在 Linux CI 或设置 `CHROME_NO_SANDBOX=1` 时自动附加所需启动参数，并在浏览器提前异常退出时输出 stderr 诊断信息。
+
 ### v0.2.9（2026-12-08）
 
 - **工具调用分层超时（120 秒）与定向 MV3 重试，消除慢命令重复执行和误判断连。** 将单次 MCP 工具调用超时统一提升至 120 秒（配 8 秒探活、133 秒 IPC 桥接与 138 秒自动执行队列兜底），内容脚本仅在 MV3 Service Worker 尚未唤醒（`ipc_undelivered`）时最多重试一次，不再在 30 秒时提前中断并向服务端重发第二条慢命令；单次超时（`-32001`）与 HTTP 400 不再把扩展误判为断连，超时报错会附带工具名、等待时长并提示模型重试前先检查任务状态或输出。
 - **防止 `<system>` 与引用标签误触发折叠，并修复 Gemini 指令/提醒气泡重复显示与换行丢失。** 工具输出或普通用户提问中包含字面 `<system>` 或源码里的 `</function_result>` 时，不再误折叠成 MCP 上下文卡片或截断输出；同时修复 Gemini 纯 MCP 指令/提醒气泡在用户消息中重复显示读屏前缀（`你说 ...` / `You said ...`）、合并段落换行以及残留 `---` 分隔线的问题。
 - **Gemini 多语言发送/停止控件识别与多段草稿保护。** 新增共享控件与编辑区识别逻辑，优先通过 Material 图标语义与输入框局部作用域识别 Send / Stop 按钮（兼容日/法/德/韩等非中英文界面，并严格排除侧栏或弹窗内的无关图标）；保留 Gemini 多段草稿中的换行，向已有草稿插入芯片时统一追加在末尾段落之后，不再插在段落中间。
-
-### v0.2.8（2026-12-07）
-
-- **Gemini 工具报错（含 HTTP 400 / `-32602`）与裸 JSON 简写块的完整指令自愈。** 两条独立触发入口共用每条失败链最多 1 次的自动恢复预算（真实工具调用成功或用户新发任务后重置，绝不直接执行裸 JSON）：① 在真实工具调用边界建立可信错误分类（覆盖本地未知工具、JSON-RPC `-32602` 与携带 `-32602` 响应体的 Streamable HTTP `400` 参数校验失败，跳过无效的传输重试），全自动模式下自动附带完整 MCP 指令，不可自动恢复时在失败卡片下方显示行内手动按钮；② Gemini 直接输出裸 `{"tool", "args"}` 简写代码块时（与是否发生过 400 无关），立即显示行内「按 MCP 格式重试」按钮，且在扩展已自动回传过工具结果并开启全自动时自动补发一次完整指令。
-- **修复 Windows WebCodex 一键自启脚本空路径 bug 并完善接入指南。** 修复 `scripts/webcodex/start-mcp-webcodex.mjs` 在 Windows 注册 `--install-headless` / `--install-proxy` 计划任务时因变量未插值导致命令变成 `& '' ''` 必挂的问题，改为 `-EncodedCommand` 编码传参以兼容含空格、中文与特殊字符的路径；所有任务操作严格限定根目录 `\`，并在写配置或改任务前拦截 `Running` / `Queued` 的根任务（`--dry-run` 仅提示并继续预览）；同步更新中英文 Windows 指南，区分 Desktop 窗口自启与 `WebCodex-user-*` 运行时自启并补充按模式停任务与坏任务排查修复步骤。
 
 > 更早版本的更新说明见 [完整更新记录（CHANGELOG.md）](CHANGELOG.md)，深度定制说明见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)。
 
@@ -165,7 +167,7 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 - **Gemini 长对话中可能忘记调用规则。** 若 Gemini 直接输出裸 `{"tool", "args"}` 简写块（无论是否报过 400），卡片下方会立即出现「按 MCP 格式重试」按钮（在已有自动工具结果回传且全自动开启时自动补发一次完整 MCP 指令）；若触发未知工具或 HTTP 400（`-32602`）参数报错，同样支持自动补发一次或点击行内手动恢复按钮。若模型彻底不再尝试调用工具，可先在 **MCP** 悬浮菜单点 **规则提醒**（**Remind**）轻量纠偏，或在很长的对话里直接点 **直接插入** 重发完整规则（多约 1k+ token，但常比多轮反查参数更省）。新开对话或增删工具后也请重发完整指令。
 - **工具调用偶尔返回 HTTP 400 或超时。** 在 Gemini 上，结构化的 HTTP 400（`-32602`）参数校验报错会触发完整指令自愈（全自动时自动附带一次，否则提供行内手动恢复按钮）；MCP Instructions 也明确提示 WebCodex 的 `edit_project_files` 首次报错时改用同一服务上可用的 `run_shell`。单次同步工具调用最长等待 **120 秒**（不再在 30 秒时重发，且超时不会误判掉线）；若非异步 Job 工具真的超过 120 秒，服务端命令可能仍在后台执行，报错信息会明确提醒模型重试前先检查状态或输出。
-- **平台与浏览器支持范围。** 目前已实测支持 Windows 11 Chrome（配合 WebCodex v0.5.0 / v0.5.1）与 macOS Apple Silicon Chrome（配合 WebCodex v0.5.1，并接入 GitHub Actions macOS 自动化 DOM 测试）；**暂不支持 Linux 与 Firefox**。
+- **平台与浏览器支持范围。** 目前已实测支持 Windows 11 Chrome（配合 WebCodex v0.5.0 / v0.5.1）、macOS Apple Silicon Chrome（配合 WebCodex v0.5.1）与 Ubuntu 24.04 x86_64 Chrome（配合 WebCodex v0.5.1 官方 Linux 运行时归档，无官方 Linux Desktop 安装包；已接入 macOS 与 Ubuntu 自动化 CI 验证）；**暂不支持 Firefox**。
 
 ## 许可证
 

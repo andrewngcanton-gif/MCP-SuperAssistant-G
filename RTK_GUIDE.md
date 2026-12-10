@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">返回 README</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a> &bull; <a href="WEBCODEX_WINDOWS.md">Windows 指南</a>
+  <a href="README.md">返回 README</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a> &bull; <a href="WEBCODEX_WINDOWS.md">Windows 指南</a> &bull; <a href="WEBCODEX_LINUX.md">Linux 指南</a>
 </p>
 
 ## RTK 是什么？为什么值得开？
@@ -59,6 +59,14 @@
   > ```bash
   > grep -q '/opt/homebrew/bin' ~/.zshenv 2>/dev/null || echo 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"' >> ~/.zshenv
   > ```
+
+- **Linux**：
+
+  从 [RTK GitHub Releases](https://github.com/rtk-ai/rtk/releases) 下载对应架构的 Linux 二进制包，将 `rtk` 解压至 `~/.local/bin/`（并确认具备可执行权限与 `PATH` 包含 `~/.local/bin`；通过 `start-mcp-webcodex-linux.mjs` 安装的 `systemd --user` 服务已默认包含 `~/.local/bin`）。验证命令：
+
+  ```bash
+  rtk --version
+  ```
 
 ---
 

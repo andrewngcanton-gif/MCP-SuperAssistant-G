@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="README.en.md">Back to README</a> &bull; <a href="WEBCODEX_MACOS.en.md">macOS guide</a>
+  <a href="README.en.md">Back to README</a> &bull; <a href="WEBCODEX_MACOS.en.md">macOS guide</a> &bull; <a href="WEBCODEX_LINUX.en.md">Linux guide</a>
 </p>
 
 **Prerequisites & connecting**: Install and sign in to **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)** (tested on Windows with **[v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0)** and compatible with **[v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**), add at least one local project folder, and have Node.js installed. Once any option below starts the local Proxy, open the extension sidebar's connection settings, choose **SSE**, enter `http://localhost:3006/sse` as **Server URI** (or your custom Proxy port if changed), click **Connect**, and verify the WebCodex tools are enabled in the **Tools** tab.

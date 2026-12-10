@@ -44,7 +44,7 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 1. **Zero API-bill anxiety with top long-context models.** Reuse the Google AI Studio free quota or your existing Gemini Web subscription with no separate API spend. Built-in **Compact** instructions keep context lean, and optional **RTK** compression trims verbose terminal output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)).
 2. **A hands-free multi-turn loop hardened for Gemini & AI Studio.** Batches concurrent and slow (>60s) tool calls, fixes cross-turn repeated execution and stalled auto-submit, blocks historical replays, isolates results when switching chats, and aborts auto-submit while you edit the composer draft.
-3. **Zero-build `.zip` install that works with any MCP server.** Extract the `.zip` and load it in Chrome with no Git or pnpm source build; built-in Windows/macOS one-click scripts wire up WebCodex, and any standard MCP server works too.
+3. **Zero-build `.zip` install that works with any MCP server.** Extract the `.zip` and load it in Chrome with no Git or pnpm source build; built-in Windows, macOS, and Linux launcher scripts wire up WebCodex, and any standard MCP server works too.
 
 ## Comparison
 
@@ -59,7 +59,7 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ### 1. Download the prebuilt extension (recommended)
 
-1. Download the latest **`mcp-superassistant-g-vX.Y.Z-chrome.zip`** from [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) (shared across Windows and macOS Chrome).
+1. Download the latest **`mcp-superassistant-g-vX.Y.Z-chrome.zip`** from [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) (shared across Windows, macOS, and Linux Chrome).
 2. Extract the archive into a **permanent** folder (for example `mcp-superassistant-g/`, not a temporary folder that might be cleaned up).
 
 > [!NOTE]
@@ -93,7 +93,7 @@ See the [upstream proxy guide](https://github.com/srbhptl39/MCP-SuperAssistant/t
 
 #### Connect WebCodex
 
-[WebCodex](https://github.com/yyjeqhc/webcodex) ([v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0) tested on Windows and compatible with [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1); [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1) tested on macOS) exposes your local project folders as MCP tools (reading files, searching code, running shell commands) so web chats like Gemini and Google AI Studio can work directly with your local codebase.
+[WebCodex](https://github.com/yyjeqhc/webcodex) ([v0.5.0](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0) tested on Windows and compatible with [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1); [v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1) tested on macOS and Ubuntu 24.04 x86_64) exposes your local project folders as MCP tools (reading files, searching code, running shell commands) so web chats like Gemini and Google AI Studio can work directly with your local codebase.
 
 The connection chain looks like this (the local proxy bridges SSE for the extension to WebCodex's `/mcp` Streamable HTTP endpoint):
 
@@ -101,11 +101,12 @@ The connection chain looks like this (the local proxy bridges SSE for the extens
 Web AI (Gemini / AI Studio) ←→ Browser Extension ←→ Local Proxy (SSE) ←→ WebCodex (Local Projects)
 ```
 
-**Prerequisites**: Start WebCodex Desktop (or Server) and Runner on your machine, sign in, add the project folder(s) you want the AI to access, and confirm the Runner shows **Connected**. Then pick your OS guide below:
+**Prerequisites**: Sign in to WebCodex (Desktop, or Server and Runner on Linux), configure the project folder(s) you want the AI to access, and confirm the Runner shows **Connected**. Then pick your OS guide below:
 
 - **[macOS Guide (WEBCODEX_MACOS.en.md)](WEBCODEX_MACOS.en.md)** — two-line setup using the shared cross-platform script with `launchd` headless CLI + Proxy auto-start, plus Desktop, manual, and advanced options.
 - **[Windows Guide (WEBCODEX_WINDOWS.en.md)](WEBCODEX_WINDOWS.en.md)** — two-line setup using the shared cross-platform script with headless CLI + Proxy auto-start (saves ~480 MB RAM), plus Desktop, manual, and advanced options.
-- **[RTK Output Compression Guide (RTK_GUIDE.en.md)](RTK_GUIDE.en.md)** — 3-step setup for Windows & macOS, sidebar toggle walkthrough, and savings verification (`v0.5.0` / `v0.5.1`, shares stats with Codex CLI).
+- **[Linux Guide (WEBCODEX_LINUX.en.md)](WEBCODEX_LINUX.en.md)** — standalone `systemd --user` launcher (`start-mcp-webcodex-linux.mjs`) for Linux; WebCodex `v0.5.1` ships an official Linux runtime archive with no official Linux Desktop installer yet.
+- **[RTK Output Compression Guide (RTK_GUIDE.en.md)](RTK_GUIDE.en.md)** — 3-step setup for Windows, macOS, and Linux, sidebar toggle walkthrough, and savings verification (`v0.5.0` / `v0.5.1`, shares stats with Codex CLI).
 
 Once the proxy is running, choose **SSE** in the extension sidebar's connection settings, enter `http://localhost:3006/sse` as **Server URI**, click **Connect**, and verify the WebCodex tools in the **Tools** tab.
 
@@ -123,14 +124,14 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## New features and improvements
 
-- **Deep WebCodex integration, RTK output compression & one-click launcher.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle trims verbose CLI output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and cross-platform Windows/macOS one-click startup scripts with dedicated setup guides.
+- **Deep WebCodex integration, RTK output compression & multi-OS launchers.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle trims verbose CLI output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and shared Windows/macOS plus standalone Linux `systemd --user` launcher scripts with dedicated setup guides.
 - **Support for Google AI Studio Build / Apps.** Added `/app/apps` and `/apps/<id>` workspace support with multi-turn automatic tool loops and collapsible result bubbles in the left chat pane without touching the code editor.
 - **Cross-site Custom Instructions persistence & Import/Export.** Custom Instructions are serialized through the background service worker into extension local storage (`chrome.storage.local`), automatically migrating legacy per-site entries once on startup, syncing live across tabs (such as Gemini and AI Studio), and surviving site-data clears or in-place extension reloads; the sidebar **Instructions** card also adds JSON export and `.json`/`.txt`/`.md` import.
 - **Full-instructions recovery on Gemini tool errors and bare JSON shorthand blocks.** Covers two independent triggers sharing a once-per-failure-chain automatic recovery budget (never executing bare JSON): (1) trusted classification at the tool-call boundary for unknown-tool, JSON-RPC `-32602`, and Streamable HTTP `400` invalid-parameter failures, automatically attaching full MCP instructions under full automation or showing an inline manual button beneath the failed card; and (2) bare `{"tool", "args"}` shorthand blocks emitted directly by Gemini (independently of any 400 error), immediately showing an inline **Retry in MCP format** button and automatically re-sending full instructions once when full automation is on after a trusted tool-result send.
 - **Simplified Chinese & English UI.** Automatically follows your browser language by default and can be switched anytime in Sidebar **Settings** or Options with instant cross-tab sync (tool instructions sent to AI stay in English).
 - **Lightweight `Remind` action in the hover menu.** When long chats cause formatting drift, insert a compact reminder chip that merges with your draft instead of re-sending full instructions (and removed the rarely used Tabs button).
 - **Leaner Compact tool instructions & local self-correction.** Sends only core tools and required arguments upfront with on-demand discovery for the rest; normalizes prefixed meta-tools, intercepts hallucinated tool names locally with valid alternatives, and blocks meta-tool automation when all tools are disabled.
-- **Ready-to-load cross-platform builds & macOS support.** GitHub Actions builds and publishes cross-platform Chrome extension `.zip` packages to GitHub Releases (no source build required), with full macOS `Cmd+Enter` submit support.
+- **Ready-to-load cross-platform builds & multi-OS verification.** GitHub Actions builds and publishes cross-platform Chrome extension `.zip` packages for Windows, macOS, and Linux (no source build required), runs both macOS and Ubuntu 24.04 CI verification (including packaged `.zip` loading against a local SSE MCP server), and supports macOS `Cmd+Enter` submission.
 - **Opt-in CrewDispatch proxy setup & refreshed icons/banner.** CrewDispatch defaults to off and can be enabled via the config generator when needed ([CrewDispatch setup](CUSTOMIZATIONS.en.md#crewdispatch-opt-in-proxy-configuration)), alongside updated MCP icons and a clean sidebar banner without external links.
 
 ## Bug fixes
@@ -148,16 +149,17 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## Changelog
 
+### v0.3.0 (2026-12-10)
+
+- **Added Ubuntu / Linux Chrome support and dual-OS release verification.** The prebuilt `.zip` now supports Windows, macOS, and Linux Chrome. Added a Linux extension verification harness (`pnpm test:linux-extension`) that unpacks and loads the release `.zip` in real Linux Chrome against a local SSE MCP server to verify connection and tool calls. GitHub Actions now includes an `ubuntu-24.04` verification job (build, type-check, unit tests, headless Chrome DOM tests, and packaged `.zip` end-to-end verification), and publishing a GitHub Release requires both macOS and Ubuntu verification to pass.
+- **Added a standalone Linux WebCodex launcher and bilingual setup guides.** Added `scripts/webcodex/start-mcp-webcodex-linux.mjs` (kept separate from the shared Windows/macOS `start-mcp-webcodex.mjs`), supporting XDG config discovery, `lsof` / `ss -ltnp` port detection, and `systemd --user` headless auto-start (reinstalls run `daemon-reload`, `enable`, and `restart`, and unit `PATH` includes `~/.local/bin` for tools such as RTK). Added [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md) and [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md), clearly noting that WebCodex `v0.5.1` currently distributes an official Linux runtime archive without an official Linux Desktop installer.
+- **Improved Linux headless Chrome compatibility for DOM tests.** `scripts/dom-tests/run.mjs` automatically appends required Linux sandbox flags in CI or when `CHROME_NO_SANDBOX=1` is set, and reports Chrome stderr diagnostics if the browser exits before posting a test report.
+
 ### v0.2.9 (2026-12-08)
 
 - **Layered 120s MCP tool-call timeouts and targeted MV3 IPC retry to stop slow-call duplicates and false disconnects.** Raised the single tool-call timeout budget to 120s (layered with an 8s post-error health ping, 133s content↔background IPC bridge timeout, and 138s auto-execute settle guard). Content scripts now retry at most once only on `ipc_undelivered` MV3 service-worker wakeup failures—never resending a running slow tool after 30s—and per-call timeouts (`-32001`) or HTTP 400 errors no longer mark the extension disconnected; timeout errors report the tool name and elapsed seconds and remind the model to check status or output before retrying.
 - **Prevented literal `<system>` / quoted closing tags from mis-folding and fixed Gemini instructions/reminder bubble rendering.** Literal `<system>` tags in ordinary prompts or inside tool outputs (as well as quoted `</function_result>` tags inside searched code) no longer mis-fold as MCP context cards or truncate results; Gemini pure MCP Instructions and Reminder bubbles now deduplicate hidden screen-reader prefixes (`You said ...` / `你说 ...`), preserve paragraph line breaks, and strip dangling `---` dividers.
 - **Locale-agnostic Gemini Send/Stop detection and multiline draft preservation.** Consolidated Gemini control detection and composer scoping into a shared helper that matches Material icon metadata and composer-local slots across locales (including Japanese, French, German, Korean, etc.) while excluding sidebar and dialog icons; multiline Quill drafts now retain line breaks and append inserted chips cleanly after the trailing paragraph.
-
-### v0.2.8 (2026-12-07)
-
-- **Full-instructions recovery on Gemini tool errors (including HTTP 400 / `-32602`) and bare JSON shorthand blocks.** Two independent triggers share a once-per-failure-chain automatic recovery budget (resetting only on genuine tool progress or a new user prompt, and never executing bare JSON): (1) trusted error classification at the tool-call boundary (covering local unknown-tool interceptions, JSON-RPC `-32602`, and Streamable HTTP `400` responses carrying a JSON-RPC `-32602` payload, skipping pointless transport retries), automatically attaching full MCP instructions under full automation or rendering an inline manual button beneath the failed card; and (2) bare `{"tool", "args"}` shorthand blocks emitted directly by Gemini (with or without a prior 400 error), immediately surfacing an inline **Retry in MCP format** button and automatically re-sending full instructions once under full automation after an extension-sent tool result.
-- **Fixed Windows WebCodex launcher empty-path task registration and updated OS guides.** Fixed `scripts/webcodex/start-mcp-webcodex.mjs` registering broken `& '' ''` commands for `--install-headless` and `--install-proxy` on Windows by switching to UTF-16LE `-EncodedCommand` with safe literal quoting for spaces, CJK, quotes, `$`, and backticks. All Scheduled Task operations now target root folder `\` explicitly, pre-check for `Running` or `Queued` root tasks before writing config or modifying tasks (`--dry-run` warns and still prints the preview), and keep `--uninstall` exit semantics strict; updated both Windows guides to distinguish Desktop window vs. `WebCodex-user-*` runtime auto-start and document per-mode stopping and broken-task repair steps.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 
@@ -165,7 +167,7 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 - **Gemini may forget tool-calling rules in long chats.** If Gemini directly emits a bare `{"tool", "args"}` block (with or without a prior 400 error), an inline **Retry in MCP format** button appears immediately (and under full automation after an extension-sent tool result, full MCP instructions are automatically re-sent once); unknown-tool and HTTP 400 (`-32602`) argument errors independently trigger the same one-shot automatic or manual recovery. If the model stops attempting tool calls altogether, try **Remind** (**规则提醒**) from the **MCP** hover menu first, or in very long chats click **Insert** directly to re-send full instructions (~1k+ extra tokens, often cheaper than repeated schema lookups). Always re-send full instructions in a new chat or after changing enabled tools.
 - **Tool calls can return HTTP 400 or time out.** On Gemini, structured HTTP 400 (`-32602`) invalid-parameter errors trigger full-instructions recovery (automatically once under full automation, or via an inline manual button). The MCP Instructions also explicitly tell the model to switch from WebCodex's `edit_project_files` to `run_shell` on the same server after the first error, if available. Single synchronous tool calls now wait up to **120 seconds** without 30s IPC resends or false disconnects; if a non-job tool exceeds 120s, the server command may still be running and the returned error explicitly instructs the model to check status or output before retrying.
-- **Platform and browser support.** Currently tested and supported on Chrome for Windows 11 (with WebCodex v0.5.0 / v0.5.1) and macOS Apple Silicon (with WebCodex v0.5.1, plus automated macOS CI DOM tests). **Linux and Firefox are not currently supported.**
+- **Platform and browser support.** Currently tested and supported on Chrome for Windows 11 (with WebCodex v0.5.0 / v0.5.1), macOS Apple Silicon (with WebCodex v0.5.1), and Ubuntu 24.04 x86_64 (with the official WebCodex v0.5.1 Linux runtime archive; no official Linux Desktop installer yet; covered by automated macOS and Ubuntu CI verification). **Firefox is not currently supported.**
 
 ## License
 

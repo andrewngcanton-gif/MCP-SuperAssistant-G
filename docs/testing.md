@@ -10,9 +10,11 @@ pnpm build
 pnpm type-check
 pnpm test:unit
 pnpm test:dom
+# Linux 下校验打包后的 Chrome 扩展 .zip（CI 或无沙箱环境附加 CHROME_NO_SANDBOX=1）
+pnpm test:linux-extension -- --zip <extension.zip> --chrome <chrome-binary>
 ```
 
-在 Windows 11 的 Chrome 开发者模式加载或重新加载本次构建的 `dist`，再刷新测试标签页。用测试会话和测试项目验证。确认侧栏已连接、所需工具已启用，并在测试页面分别打开 **Auto Execute**、**Auto Insert** 和 **Auto Submit**。设置和加载步骤见 [安装指南](../README.md#在-chrome-中安装)。
+在 Chrome 开发者模式加载或重新加载本次构建的 `dist`，再刷新测试标签页。用测试会话和测试项目验证。确认侧栏已连接、所需工具已启用，并在测试页面分别打开 **Auto Execute**、**Auto Insert** 和 **Auto Submit**。设置和加载步骤见 [安装指南](../README.md#在-chrome-中安装)。
 
 ## AI Studio 回归用例
 
@@ -69,6 +71,7 @@ pnpm test:dom
 | v0.2.7 · 自定义指令持久化与导入导出 | 自定义指令改由后台串行写入 chrome.storage.local，旧 localStorage 一次性迁移并清理页面副本，跨标签实时同步；导入/导出支持 JSON/纯文本及大小/格式校验，禁用态也可一键导入。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测] |
 | v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
 | v0.2.9 · 120s 分层超时、`<system>` 防误折叠与 Gemini 多语言控件/气泡修复 | 单次调用 120s + 8s 探活 + 133s IPC 桥 + 138s 队列兜底，仅 `ipc_undelivered` 重试一次且超时/400 不误判断连；字面 `<system>` 与引用 `</function_result>` 不误折叠或截断；Gemini 控件按图标与输入容器作用域跨语种识别、保留多段草稿并末尾追加芯片，纯指令/提醒气泡去重并还原换行。 | [工具超时单测]、[桥接重试单测]、[错误传播 DOM]、[Gemini DOM] 中的 `mentioning <system>`、`non-EN/ZH locales`、`icon-based Stop`、`Quill <p>-split`、`Out-of-composer`、`nested wrapper`、`appends chip payload` |
+| v0.3.0 · Ubuntu / Linux Chrome 支持、独立启动脚本与双端发布 CI | Linux 独立启动脚本 `start-mcp-webcodex-linux.mjs`（与 Windows/macOS 共享脚本隔离）支持 XDG 配置发现、`lsof`/`ss -ltnp` 回环优先端口识别、`systemd --user` 安装与重装重启及 `~/.local/bin` PATH；本地 SSE MCP 验收工具加载真实发布 `.zip` 并按 Chromium 扩展 ID 匹配目标扩展；DOM 测试器适配 Linux 无沙箱参数与早退诊断；Release 工作流新增 `ubuntu-24.04` 验证门禁。 | [Linux 启动脚本单测]、[Linux 本地 SSE 服务单测]、[Linux 扩展验收脚本] |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
@@ -90,10 +93,30 @@ pnpm test:dom
 [SDK 错误元数据单测]: ../chrome-extension/src/mcpclient/toolErrorMeta.test.ts
 [工具超时单测]: ../chrome-extension/src/mcpclient/toolCallTimeout.test.ts
 [桥接重试单测]: ../pages/content/src/core/contextBridgeRetry.test.ts
+[Linux 启动脚本单测]: ../scripts/webcodex/start-mcp-webcodex.linux.test.mjs
+[Linux 本地 SSE 服务单测]: ../scripts/linux-extension-test/mcp-sse-server.test.mjs
+[Linux 扩展验收脚本]: ../scripts/linux-extension-test/run.mjs
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.0（2026-12-10）
+
+- 平台隔离与改动边界：
+  - 新增 Linux 独立启动入口 `scripts/webcodex/start-mcp-webcodex-linux.mjs`，与 Windows / macOS 共用的 `scripts/webcodex/start-mcp-webcodex.mjs` 保持完全隔离（`start-mcp-webcodex.mjs` 与 `676333d` 基线逐字节一致）。
+  - 本次未改动扩展的自动执行、插入、发送或轮次识别生产代码；共享 DOM 测试器 `scripts/dom-tests/run.mjs` 仅补充 Linux CI 启动参数、Chrome 路径打印与异常早退诊断。
+- Ubuntu 24.04.5（x86_64）实机验收（Node.js 22.24.0、pnpm 9.15.1、Chrome for Testing 160.0.8195.19 独立 profile，在版本号升级至 `0.3.0` 前基于同一代码快照执行）：
+  - 构建与类型检查：`pnpm install --frozen-lockfile`、`pnpm build` 与 `pnpm type-check`（11/11）全部通过。
+  - 测试：`pnpm test:unit` 151 通过、1 跳过（非 Linux 路径按平台跳过）、0 失败；`CHROME_NO_SANDBOX=1 pnpm test:dom` 144/144 通过。
+  - 打包 `.zip` 端到端验收：将生成的 Chrome 扩展 `.zip`（22 个文件）加载至真实 Linux Chrome，经 `pnpm test:linux-extension` 通过 Options 页与扩展后台连接本地 SSE MCP 服务，完成握手 1 次、`tools/list` 3 次、搜索与读取工具各 1 次，随机正文标记校验通过。
+  - 真实 WebCodex 链路验收：使用官方 [WebCodex v0.5.1 Linux x64 运行时归档](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)（SHA-256 已与官方 `SHA256SUMS` 核对一致），经 `start-mcp-webcodex-linux.mjs` 与本地 Proxy `0.1.9` 连接真实 Chrome 扩展，完成登录配对、项目发现、文件搜索与文件读取；服务端审计确认 `search_project_texts` 与 `read_files` 各成功 1 次且文件变更记录为 0。
+  - `systemd --user` 与纯 `ss` 端口探测：验证无界面服务安装、重装（环境变量与端口变更后重启生效并替换 PID）及卸载（unit 文件移除、服务 inactive）；在仅保留 `ss`（无 `lsof`）条件下验证回环地址与 `0.0.0.0` 通配监听端口均可正确探测。
+  - Linux 原生 Desktop 源码预览：因 WebCodex `v0.5.1` 尚无官方 Linux Desktop 安装包，按官方源码预览流程构建并启动（未修改 WebCodex 源码），确认项目页正常展示测试项目、Runner 与「已连接 Server」状态，且 Server 与 Runner 各仅运行 1 个进程；验收后全部测试进程与临时服务已清理。
+- Windows 11 本机 `v0.3.0` 构建与回归验证（Chrome，升级 `chrome-extension/package.json` 至 `0.3.0` 后执行）：
+  - 构建：`pnpm build` 13/13 通过（`dist/manifest.json` 版本 `0.3.0` / `v0.3.0`，`dist/THIRD_PARTY_NOTICES.txt` 收录 22 个打包依赖并包含 `.../tree/v0.3.0`）；`pnpm type-check` 11/11 通过。
+  - 测试：`pnpm test:dom` 144/144 通过（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 87/87、`gemini-navigation.test.ts` 2/2、`chatgpt.test.ts` 10/10、`mcp-error-propagation.test.ts` 10/10）；`pnpm test:unit` 150 通过、1 跳过（Linux CLI 集成按平台跳过）、1 失败（既有 `generate-third-party-notices.test.ts` 在 Windows `core.autocrlf=true` 检出 CRLF 时未对 `cfworker__json-schema@4.1.6.LICENSE` 做换行符归一化；新增 Linux 相关单测 11 项全部通过、1 项按平台跳过，LF 环境下 151 通过）。
+- 尚未实测范围：GitHub Actions 云端 `macos-verify` / `ubuntu-verify` 与 Release 发布任务（待推送及打标后触发）、Linux 下登录态线上 AI Studio / Gemini / ChatGPT 网页聊天发送手测（DOM 测试使用真实无头 Chrome 与模拟页面 DOM，本次未改动对应生产行为）、真实系统重启、Linux Desktop 官方安装包安装/升级/回滚（官方尚无安装包）、Windows / macOS 完整应用流程复测、Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.9（2026-12-08）
 

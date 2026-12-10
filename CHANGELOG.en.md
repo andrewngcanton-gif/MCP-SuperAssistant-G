@@ -10,6 +10,12 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.0 (2026-12-10)
+
+- **Added Ubuntu / Linux Chrome support and dual-OS release verification.** The prebuilt `.zip` now supports Windows, macOS, and Linux Chrome. Added a Linux extension verification harness (`pnpm test:linux-extension`) that unpacks and loads the release `.zip` in real Linux Chrome against a local SSE MCP server to verify connection and tool calls. GitHub Actions now includes an `ubuntu-24.04` verification job (build, type-check, unit tests, headless Chrome DOM tests, and packaged `.zip` end-to-end verification), and publishing a GitHub Release requires both macOS and Ubuntu verification to pass.
+- **Added a standalone Linux WebCodex launcher and bilingual setup guides.** Added `scripts/webcodex/start-mcp-webcodex-linux.mjs` (kept separate from the shared Windows/macOS `start-mcp-webcodex.mjs`), supporting XDG config discovery, `lsof` / `ss -ltnp` port detection, and `systemd --user` headless auto-start (reinstalls run `daemon-reload`, `enable`, and `restart`, and unit `PATH` includes `~/.local/bin` for tools such as RTK). Added [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md) and [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md), clearly noting that WebCodex `v0.5.1` currently distributes an official Linux runtime archive without an official Linux Desktop installer.
+- **Improved Linux headless Chrome compatibility for DOM tests.** `scripts/dom-tests/run.mjs` automatically appends required Linux sandbox flags in CI or when `CHROME_NO_SANDBOX=1` is set, and reports Chrome stderr diagnostics if the browser exits before posting a test report.
+
 ### v0.2.9 (2026-12-08)
 
 - **Layered 120s MCP tool-call timeouts and targeted MV3 IPC retry to stop slow-call duplicates and false disconnects.** Raised the single tool-call timeout budget to 120s (layered with an 8s post-error health ping, 133s content↔background IPC bridge timeout, and 138s auto-execute settle guard). Content scripts now retry at most once only on `ipc_undelivered` MV3 service-worker wakeup failures—never resending a running slow tool after 30s—and per-call timeouts (`-32001`) or HTTP 400 errors no longer mark the extension disconnected; timeout errors report the tool name and elapsed seconds and remind the model to check status or output before retrying.

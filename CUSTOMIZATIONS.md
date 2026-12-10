@@ -53,6 +53,19 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.0（2026-12-10）
+
+- **Linux 独立 WebCodex 启动脚本与平台隔离：**
+  - 新增 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（与 Windows / macOS 共用的 `scripts/webcodex/start-mcp-webcodex.mjs` 完全隔离；在非 Linux 平台上显式报错退出并指引使用共享入口）。
+  - 遵循 XDG 目录约定（`$XDG_CONFIG_HOME`、`$XDG_DATA_HOME`、`$XDG_STATE_HOME`），默认以 `0o600` 权限写入代理配置；端口探测依次检查显式环境变量、配置文件、`lsof` 与 `ss -ltnp`（`parseSsListeners()` / `selectSsPort()` 兼容 `127.0.0.1`、`[::1]`、`0.0.0.0`、`[::]`、`*` 等监听地址并优先选择回环地址）。
+  - 通过 `systemd --user` 管理无界面服务（`mcp-superassistant-webcodex.service`）与仅 Proxy 服务（`mcp-superassistant-proxy.service`）：`buildLinuxPathEnv()` 默认包含 `~/.local/bin` 便于 `run_shell` 调用 RTK，`buildLinuxSystemdUnit()` 对参数与环境变量做 systemd 转义，`systemdInstallCommands()` 依次执行 `daemon-reload`、`enable` 与 `restart`，确保重复安装立即应用新环境配置而非沿用旧进程。
+  - 新增单元测试 `scripts/webcodex/start-mcp-webcodex.linux.test.mjs` 与双语指南 [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md) / [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md)。
+- **Linux 打包扩展验收工具与双端 CI 门禁：**
+  - 新增 `scripts/linux-extension-test/run.mjs`、`mcp-sse-server.mjs` 与 `mcp-sse-server.test.mjs`（在 `package.json` 中注册 `test:linux-extension` 并将两份新单测纳入 `test:unit`）：`extractZipToEmptyDir()` 解压发布 `.zip` 并校验路径穿越，`extensionIdForPath()` / `waitForLoadedExtension()` 按解压目录或 manifest key 对应的 Chromium 扩展 ID 精确定位目标扩展（避免浏览器存在其他扩展时误选），经由 CDP 驱动真实 Chrome 加载扩展并连接本地 SSE MCP 服务（CORS 允许 `Mcp-Protocol-Version`，统计握手、`tools/list` 与只读 `search_test_files` / `read_test_file` 调用，隔离校验随机正文标记）。
+  - 更新 `scripts/dom-tests/run.mjs`：在 Linux CI、`CHROME_NO_SANDBOX=1` 或 root 环境下自动附加 `--no-sandbox`、`--disable-setuid-sandbox`、`--disable-dev-shm-usage`，打印 Chrome 路径，并在无头 Chrome 未上报测试结果即退出时及时报错并附带 stderr 尾日志。
+  - 更新 `.github/workflows/release-zip.yml`：新增 `ubuntu-verify` 任务（`ubuntu-24.04` 下载 Stable `linux64` Chrome for Testing，执行 `pnpm build`、`pnpm type-check`、`pnpm test:unit`、`CHROME_NO_SANDBOX=1 pnpm test:dom`，并下载 `macos-verify` 产出的同一份 `.zip` 运行 `pnpm test:linux-extension`）；`publish-release` 改为同时依赖 `macos-verify` 与 `ubuntu-verify`。
+  - 本次未改动扩展生产运行时的自动执行、插入、发送或轮次识别代码。
+
 ### v0.2.9（2026-12-08）
 
 - **分层 MCP 工具调用超时（120s）、定向 MV3 IPC 重试与防误判断连：**

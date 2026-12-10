@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="README.en.md">Back to README</a> &bull; <a href="WEBCODEX_MACOS.en.md">macOS Guide</a> &bull; <a href="WEBCODEX_WINDOWS.en.md">Windows Guide</a>
+  <a href="README.en.md">Back to README</a> &bull; <a href="WEBCODEX_MACOS.en.md">macOS Guide</a> &bull; <a href="WEBCODEX_WINDOWS.en.md">Windows Guide</a> &bull; <a href="WEBCODEX_LINUX.en.md">Linux Guide</a>
 </p>
 
 ## What is RTK and why enable it?
@@ -59,6 +59,14 @@
   > ```bash
   > grep -q '/opt/homebrew/bin' ~/.zshenv 2>/dev/null || echo 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"' >> ~/.zshenv
   > ```
+
+- **Linux**:
+
+  Download the Linux release binary for your architecture from [RTK GitHub Releases](https://github.com/rtk-ai/rtk/releases), place `rtk` in `~/.local/bin/` (ensuring it is executable and `~/.local/bin` is in `PATH`; the `systemd --user` unit created by `start-mcp-webcodex-linux.mjs` already includes `~/.local/bin`). Verify with:
+
+  ```bash
+  rtk --version
+  ```
 
 ---
 

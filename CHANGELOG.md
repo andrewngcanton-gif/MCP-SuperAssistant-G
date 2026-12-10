@@ -10,6 +10,12 @@
 
 以下列出 **MCP SuperAssistant G** 各版本的面向用户更新说明。
 
+### v0.3.0（2026-12-10）
+
+- **新增 Ubuntu / Linux Chrome 支持与双端发布验证。** 预构建 `.zip` 现已覆盖 Windows、macOS 与 Linux Chrome；新增本地 Linux 扩展验收工具（`pnpm test:linux-extension`），可在真实 Linux Chrome 中加载发布 `.zip` 并通过本地 SSE MCP 服务验证连接与工具调用。GitHub Actions 同步新增 `ubuntu-24.04` 验证任务（执行构建、类型检查、单元测试、无头 Chrome DOM 回归与发布 `.zip` 端到端校验），发布 Release 需同时通过 macOS 与 Ubuntu 验证。
+- **新增 Linux 独立 WebCodex 启动脚本与中英文接入指南。** 新增 Linux 专用脚本 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（与 Windows / macOS 共用的 `start-mcp-webcodex.mjs` 保持隔离），支持 XDG 配置发现、`lsof` / `ss -ltnp` 端口探测以及 `systemd --user` 无界面开机自启（重装自动执行 `daemon-reload`、`enable` 与 `restart`，服务 `PATH` 默认包含 `~/.local/bin` 便于调用 RTK）；同步新增 [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md) 与 [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md)，并明确说明 WebCodex `v0.5.1` 目前仅提供官方 Linux 运行时归档、暂未发布 Linux Desktop 安装包。
+- **改进 Linux 无头 Chrome DOM 测试兼容性。** `scripts/dom-tests/run.mjs` 在 Linux CI 或设置 `CHROME_NO_SANDBOX=1` 时自动附加所需启动参数，并在浏览器提前异常退出时输出 stderr 诊断信息。
+
 ### v0.2.9（2026-12-08）
 
 - **工具调用分层超时（120 秒）与定向 MV3 重试，消除慢命令重复执行和误判断连。** 将单次 MCP 工具调用超时统一提升至 120 秒（配 8 秒探活、133 秒 IPC 桥接与 138 秒自动执行队列兜底），内容脚本仅在 MV3 Service Worker 尚未唤醒（`ipc_undelivered`）时最多重试一次，不再在 30 秒时提前中断并向服务端重发第二条慢命令；单次超时（`-32001`）与 HTTP 400 不再把扩展误判为断连，超时报错会附带工具名、等待时长并提示模型重试前先检查任务状态或输出。
