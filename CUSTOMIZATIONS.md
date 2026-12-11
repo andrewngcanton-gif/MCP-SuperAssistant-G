@@ -53,6 +53,12 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.1（2026-12-11）
+
+- **Compact 工具分区重构（Issue #13）：** `partitionToolsForCompactIndex()` 以“专用核心 + 普通工具”的投影核心总量 25 为预算：≤25 时普通工具全部直出；>25 时按服务器前缀排序轮转分配普通槽位，并在每组内按写入/搜索/执行/读取/其他操作轮转、组内按名称排序，保证确定性并避免读取变体挤占写入/编辑/搜索。WebCodex 与 Browser 的延迟工具均不计入普通预算；`DeferredToolGroup.fullNames` 暴露完整工具名。WebCodex 仅在工具数 >5 时走专用路径；无白名单匹配时用同一操作多样性排序回退 5 个工具；≤5 的 WebCodex 子集按普通工具分配。`camelCase` 名称（如 `writeFile`/`searchFiles`）先按下划线边界归一化再分类，`snake_case` 行为不变。提醒在因字符预算省略核心名时使用 `omitted for length; still in initial prompt`，不混入真实延迟计数，并保留 `Bare tool_lookup/get_tool_schema for optional params`。
+- **Tools 面板 Compact 可见性：** `AvailableTools.tsx` 仅在 Compact 模式且非刷新/非加载、直出+延迟计数 >0 时显示摘要；按完整工具名匹配已启用延迟工具并显示 `延迟` / `Deferred` 角标，说明其仍启用、可按需加载。行布局为图标/复选框 `shrink-0`、名称 `min-w-0 truncate`、角标 `ml-auto shrink-0 whitespace-nowrap`。
+- **WebCodex 提示词与命名空间隔离修复：** 明确 PowerShell 单引号 here-string（顶格 `'@`）写文件或管道执行；新增 `readRunShellDefaultTimeoutSecs()` / `hasShortRunShellTimeout()`，仅在 `run_shell` 默认超时 ≤60s 时动态追加 `timeout_secs` 提示（`v0.5.1` 600s 零额外开销）；抽取 `hasExplicitWebCodexNamespace()` 并在 `webcodexInstructions.ts`、`rtkInstructions.ts` 与 `instructionGeneratorCompact.ts` 中统一阻断显式 WebCodex 命名空间下的无前缀误回退，同时要求无前缀回退必须具备真实 WebCodex 工具签名。
+
 ### v0.3.0（2026-12-10）
 
 - **Linux 独立 WebCodex 启动脚本与平台隔离：**

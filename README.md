@@ -149,17 +149,18 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 更新记录
 
+### v0.3.1（2026-12-11）
+
+- **修复普通 MCP 工具在 Compact 模式下被过度折叠的问题（#13）。** 首轮核心工具总数不超过 25 个时，普通 MCP 服务器的工具将全部直出并附带必填参数签名，避免写入、编辑、搜索等常用工具被截断而额外消耗 `tool_lookup` 轮次；超出 25 个时按服务器轮转分配名额，并优先保留不同操作类型的工具。
+- **Tools 面板新增 Compact 直出与延迟状态提示。** 在 Compact 模式下显示当前直出与延迟加载的工具数量，并为已启用但延迟的工具标注 `延迟` / `Deferred` 角标，同时说明延迟工具仍保持启用、可按需加载参数。
+- **完善 WebCodex 提示词与命名空间隔离。** 明确 Windows 默认 PowerShell 下使用单引号 here-string（结束符顶格）写文件或管道执行；当 `run_shell` 默认超时不超过 60 秒时动态提示传入更大的 `timeout_secs`；收紧无前缀服务识别与显式 `webcodex` 命名空间隔离，避免普通 MCP 被误套用 WebCodex 或 RTK 规则。
+- **优化长对话 Reminder 的裁剪文案。** 当 `Remind` 因字符上限省略部分核心工具名称时，明确提示这些工具仍在首轮指令中、可直接调用，不再误标为需经 `tool_lookup` 查找的延迟工具。
+
 ### v0.3.0（2026-12-10）
 
 - **新增 Ubuntu / Linux Chrome 支持与双端发布验证。** 预构建 `.zip` 现已覆盖 Windows、macOS 与 Linux Chrome；新增本地 Linux 扩展验收工具（`pnpm test:linux-extension`），可在真实 Linux Chrome 中加载发布 `.zip` 并通过本地 SSE MCP 服务验证连接与工具调用。GitHub Actions 同步新增 `ubuntu-24.04` 验证任务（执行构建、类型检查、单元测试、无头 Chrome DOM 回归与发布 `.zip` 端到端校验），发布 Release 需同时通过 macOS 与 Ubuntu 验证。
 - **新增 Linux 独立 WebCodex 启动脚本与中英文接入指南。** 新增 Linux 专用脚本 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（与 Windows / macOS 共用的 `start-mcp-webcodex.mjs` 保持隔离），支持 XDG 配置发现、`lsof` / `ss -ltnp` 端口探测以及 `systemd --user` 无界面开机自启（重装自动执行 `daemon-reload`、`enable` 与 `restart`，服务 `PATH` 默认包含 `~/.local/bin` 便于调用 RTK）；同步新增 [WEBCODEX_LINUX.md](WEBCODEX_LINUX.md) 与 [WEBCODEX_LINUX.en.md](WEBCODEX_LINUX.en.md)，并明确说明 WebCodex `v0.5.1` 目前仅提供官方 Linux 运行时归档、暂未发布 Linux Desktop 安装包。
 - **改进 Linux 无头 Chrome DOM 测试兼容性。** `scripts/dom-tests/run.mjs` 在 Linux CI 或设置 `CHROME_NO_SANDBOX=1` 时自动附加所需启动参数，并在浏览器提前异常退出时输出 stderr 诊断信息。
-
-### v0.2.9（2026-12-08）
-
-- **工具调用分层超时（120 秒）与定向 MV3 重试，消除慢命令重复执行和误判断连。** 将单次 MCP 工具调用超时统一提升至 120 秒（配 8 秒探活、133 秒 IPC 桥接与 138 秒自动执行队列兜底），内容脚本仅在 MV3 Service Worker 尚未唤醒（`ipc_undelivered`）时最多重试一次，不再在 30 秒时提前中断并向服务端重发第二条慢命令；单次超时（`-32001`）与 HTTP 400 不再把扩展误判为断连，超时报错会附带工具名、等待时长并提示模型重试前先检查任务状态或输出。
-- **防止 `<system>` 与引用标签误触发折叠，并修复 Gemini 指令/提醒气泡重复显示与换行丢失。** 工具输出或普通用户提问中包含字面 `<system>` 或源码里的 `</function_result>` 时，不再误折叠成 MCP 上下文卡片或截断输出；同时修复 Gemini 纯 MCP 指令/提醒气泡在用户消息中重复显示读屏前缀（`你说 ...` / `You said ...`）、合并段落换行以及残留 `---` 分隔线的问题。
-- **Gemini 多语言发送/停止控件识别与多段草稿保护。** 新增共享控件与编辑区识别逻辑，优先通过 Material 图标语义与输入框局部作用域识别 Send / Stop 按钮（兼容日/法/德/韩等非中英文界面，并严格排除侧栏或弹窗内的无关图标）；保留 Gemini 多段草稿中的换行，向已有草稿插入芯片时统一追加在末尾段落之后，不再插在段落中间。
 
 > 更早版本的更新说明见 [完整更新记录（CHANGELOG.md）](CHANGELOG.md)，深度定制说明见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)。
 

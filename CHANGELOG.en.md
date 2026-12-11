@@ -10,6 +10,13 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.1 (2026-12-11)
+
+- **Fixed overly aggressive Compact deferral for ordinary MCP servers (#13).** Ordinary MCP tools are now listed directly with required parameter signatures whenever the projected core total is 25 or fewer, preventing write, edit, and search tools from being hidden behind extra `tool_lookup` rounds; above 25, slots are distributed across servers by round-robin while prioritizing diverse operation types.
+- **Added Compact visibility counts and badges in the Tools panel.** In Compact mode, the Tools panel shows direct versus deferred tool counts and marks enabled deferred tools with a `Deferred` badge, clarifying that deferred tools stay enabled and load schemas on demand.
+- **Improved WebCodex prompt guidance and namespace isolation.** Clarified Windows default PowerShell single-quoted here-string usage (with a column-0 closing delimiter), added dynamic `timeout_secs` guidance when `run_shell` defaults to 60s or less, and tightened unqualified-server matching and explicit `webcodex` namespace isolation so ordinary MCP servers are not misclassified for WebCodex or RTK rules.
+- **Clarified length-trimmed core tool notices in mid-chat reminders.** When `Remind` omits core tool names to fit its character budget, it now notes that those tools remain in the initial prompt rather than labeling them as deferred `tool_lookup` tools.
+
 ### v0.3.0 (2026-12-10)
 
 - **Added Ubuntu / Linux Chrome support and dual-OS release verification.** The prebuilt `.zip` now supports Windows, macOS, and Linux Chrome. Added a Linux extension verification harness (`pnpm test:linux-extension`) that unpacks and loads the release `.zip` in real Linux Chrome against a local SSE MCP server to verify connection and tool calls. GitHub Actions now includes an `ubuntu-24.04` verification job (build, type-check, unit tests, headless Chrome DOM tests, and packaged `.zip` end-to-end verification), and publishing a GitHub Release requires both macOS and Ubuntu verification to pass.

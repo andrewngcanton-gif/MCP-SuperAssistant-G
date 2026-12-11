@@ -39,10 +39,11 @@ pnpm test:linux-extension -- --zip <extension.zip> --chrome <chrome-binary>
 | 基础冒烟与原生合并发送 | 用一条只读工具请求验证卡片自动执行、结果自动插入并发送一次；再用 **Insert** 放入 MCP Instructions、输入草稿并用原生发送按钮或 `Enter` 发送。 | 工具执行并回传一次；手动发送时指令随草稿合并发出。 |
 | 生成中延迟发送与空白规范化 | 让工具结果在模型仍显示 **Stop**（停止生成）时完成；分别等待其结束、在等待期间编辑草稿或切换会话，以及让 Quill 编辑器重排空行/空白（并验证中文发送按钮 `发送提示` / `提交`）。 | Stop 期间不提前展开丢弃结果，待 Stop 消失后自动发出一次；编辑或切会话立即取消；Quill 空白规范化不误中止。 |
 | 流式中断卡片清理 | 让单调用卡片或多调用后续分段（`-s1`）在未闭合前中断流式输出；随后让同一调用继续输出并闭合，另跑一次真正截断作对照。 | 流停滞后卡片移除 `.spinner` 停止转圈，切换为中断提示态；恢复闭合后该卡告警与中断样式消失且不再重现，未闭合的兄弟分段保留告警，真正截断时告警保持。清理不改变执行/回传次数（按设置 1 次或 0 次）。 |
-| Compact 分层指令与按需元工具 | 在 Compact 模式下点击 **Insert** 发送首轮指令，再触发 `tool_lookup` 与 `get_tool_schema`；临时禁用某个工具后再次查询。 | 首轮 17 个 WebCodex 工具总长 < 3,020 字符、仅直出 5 个核心工具且无旧版 `json` 冲突块；`get_tool_schema` 返回单行无 `_wc` JSON；已禁用工具不会被元工具返回。 |
+| Compact 分层指令与按需元工具 | 在 Compact 模式下点击 **Insert** 发送首轮指令，再触发 `tool_lookup` 与 `get_tool_schema`；临时禁用某个工具后再次查询。 | 首轮 17 个 WebCodex 工具总长 < 3,070 字符、仅直出 5 个核心工具且无旧版 `json` 冲突块；`get_tool_schema` 返回单行无 `_wc` JSON；已禁用工具不会被元工具返回。 |
+| Issue #13 普通 MCP 索引与延迟可见性 | 在 Compact 模式下使用 16 个 filesystem 工具加 `commands.run_process`；再与 17 个 WebCodex 工具混用。另用超过 25 个普通工具验证预算分配。 | 16 个 filesystem 工具与 `commands.run_process` 共 17 个全部直出；混用时 WebCodex 保持 5 个核心工具且 filesystem 仍全部直出；超预算时普通服务器间分配稳定，并保留写入、搜索等不同操作。Tools 面板的直出/延迟计数与提示词一致，延迟工具仍启用并带角标。 |
 | 悬浮菜单与 `Remind` 轻量重插 | 悬停 MCP 按钮检查菜单项，在已有对话中点击 **Remind** 并输入草稿发送；点击 **Hide Sidebar** / **Show Sidebar** 切换侧栏。 | 菜单包含 5 项（`Insert` / `Remind` / `Attach` / `Hide Sidebar` / `Configure`，无 `Tabs`）；**Remind** 插入 < 760 字符（开启 RTK 时 < 850）的 `MCP Reminder` 芯片且可随草稿合并发出；侧栏显隐切换正常。 |
 | 历史对话刷新与失败调用防重放 | 刷新已包含历史或之前失败工具卡的 Gemini 对话；随后发起新提问（含 `/app` 首轮跳转到 `/app/<id>`）并测试流式重新生成。 | 刷新或切回旧对话时历史/失败卡片均不自动执行（仍可手动 **Run**），失败调用写入执行记录，只有当前轮次和实时流式生成的新卡片自动执行。 |
-| `run_shell` 换行与正则转义保持 | 用 `pnpm test:unit` 验证 `jsonFunctionParser.test.ts` 与 Compact 指令长度预算，并在实机观察带 `<<'EOF'` / `\r?\n` 脚本调用。 | 兜底反转义不吃掉 `\r?\n`、`\\s` 等转义，WebCodex 引导切换至单引号 heredoc/字面量替换且 Compact 首轮总长仍 `< 3,020`。 |
+| `run_shell` 换行与正则转义保持 | 用 `pnpm test:unit` 验证 `jsonFunctionParser.test.ts` 与 Compact 指令长度预算，并在实机观察带 `<<'EOF'` / `\r?\n` 脚本调用。 | 兜底反转义不吃掉 `\r?\n`、`\\s` 等转义，WebCodex 引导切换至单引号 heredoc/字面量替换且 Compact 首轮总长仍 `< 3,070`。 |
 | 同条消息多调用 JSONL 并发收尾（短/长参数） | 在 Gemini 与 AI Studio 新会话同一 `jsonl` 内并发发起 2 个调用（如 `search_project_texts` + 多文件长参数 `read_files`），让其中一个较晚完成。观察第 2 张卡闭合与结果合批回传，再展开用户消息中的 **工具结果**。 | 第 1 张卡先完成后第 2 张卡不卡转圈，完整展示参数并生成 **运行** 按钮。两张卡各自动执行一次，慢调用完成后只发送一条结果消息（不触发 60 秒阻塞）。展开后，两份输出按回传顺序各出现一次，并能对应各自的调用。 |
 | 结构化 MCP 400 与单次工具超时 | 对含 `timeout_secs` 等字段的工具触发参数校验 400，再让一个只读工具超时，随后调用一次快速工具。 | 400 结果保留原文和 `Expected input_schema`。超时结果包含工具名、等待时长和重试前检查状态的提示。服务端仅收到一次慢调用，后续快速工具正常返回。 |
 | 精简签名对象数组必填键与脚本入口选择 | 在 Compact 模式下点 **Insert** 后直调 `search_project_texts`，并让 Gemini 通过脚本工具执行只读统计。 | 首轮签名透出 `queries: {pattern}[]` 减少猜参 400；较长或含嵌套引号的脚本优先用已启用的 `run_script`，或 `run_shell` 显式 `shell:"bash"` + `<<'EOF'`（默认 PowerShell 用多行 here-string 管道给 `python -`）；不使用长/带引号的 `python -c`，无 `\vert{}` 或 `\_` 转义损坏。 |
@@ -72,6 +73,7 @@ pnpm test:linux-extension -- --zip <extension.zip> --chrome <chrome-binary>
 | v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
 | v0.2.9 · 120s 分层超时、`<system>` 防误折叠与 Gemini 多语言控件/气泡修复 | 单次调用 120s + 8s 探活 + 133s IPC 桥 + 138s 队列兜底，仅 `ipc_undelivered` 重试一次且超时/400 不误判断连；字面 `<system>` 与引用 `</function_result>` 不误折叠或截断；Gemini 控件按图标与输入容器作用域跨语种识别、保留多段草稿并末尾追加芯片，纯指令/提醒气泡去重并还原换行。 | [工具超时单测]、[桥接重试单测]、[错误传播 DOM]、[Gemini DOM] 中的 `mentioning <system>`、`non-EN/ZH locales`、`icon-based Stop`、`Quill <p>-split`、`Out-of-composer`、`nested wrapper`、`appends chip payload` |
 | v0.3.0 · Ubuntu / Linux Chrome 支持、独立启动脚本与双端发布 CI | Linux 独立启动脚本 `start-mcp-webcodex-linux.mjs`（与 Windows/macOS 共享脚本隔离）支持 XDG 配置发现、`lsof`/`ss -ltnp` 回环优先端口识别、`systemd --user` 安装与重装重启及 `~/.local/bin` PATH；本地 SSE MCP 验收工具加载真实发布 `.zip` 并按 Chromium 扩展 ID 匹配目标扩展；DOM 测试器适配 Linux 无沙箱参数与早退诊断；Release 工作流新增 `ubuntu-24.04` 验证门禁。 | [Linux 启动脚本单测]、[Linux 本地 SSE 服务单测]、[Linux 扩展验收脚本] |
+| v0.3.1 · 普通 MCP Compact 分区修复（#13）、Tools 延迟可见性与 WebCodex 提示词隔离 | 投影核心总量 ≤25 时普通 MCP 全量直出，超预算时按服务器轮转与操作多样性（含 `camelCase`）分配，WebCodex/Browser 延迟工具不占普通预算；WebCodex ≤5 归普通分配且无白名单时保底选 5 个；Reminder 区分省略核心名与延迟工具；Tools 面板同源展示直出/延迟计数与角标；补充 PowerShell 单引号 here-string、≤60s 短超时动态 `timeout_secs` 提示与显式 `webcodex` 命名空间隔离。 | [提示词单测] 中的 `Issue #13`、`WebCodex 17 + filesystem 16`、`>25 ordinary tools`、`camelCase operation names`、`small WebCodex subsets`、`large non-whitelist WebCodex`、`reminder omits over-budget core names`、`summarizeCompactToolVisibility`、`short default timeout`、`non-WebCodex isolation`；[元工具单测]；`packages/shared/tests/i18n.test.ts` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
@@ -100,6 +102,15 @@ pnpm test:linux-extension -- --zip <extension.zip> --chrome <chrome-binary>
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.1（2026-12-11）
+
+- Windows 11 本机构建与自动化回归验证：
+  - 构建与类型检查：`pnpm build` 13/13 通过（`dist/manifest.json` 版本 `0.3.1` / `v0.3.1`，`dist/THIRD_PARTY_NOTICES.txt` 包含 `.../tree/v0.3.1`）；`pnpm type-check` 11/11 通过。
+  - 单元测试：提示词单测（`instructionGeneratorCompact.test.ts` 31/31）、`i18n.test.ts`（6/6）与 `metaTools.test.ts`（8/8）全部通过；独立探针复核 Issue #13（16 filesystem + 1 commands 共 17 工具全部直出，`2,763` 字符）、30 工具 `camelCase` 操作多样性分配与 3 工具 WebCodex 子集直出。
+  - 无头 Chrome DOM 回归：`pnpm test:dom` 144/144 全部通过（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 87/87、`gemini-navigation.test.ts` 2/2、`chatgpt.test.ts` 10/10、`mcp-error-propagation.test.ts` 10/10）。
+- 用户实机验证：WebCodex 提示词相关改动已在 Windows 11 Chrome + WebCodex 日常长任务中持续使用验证。
+- 尚未实测范围：Issue #13 对应的真实 `server-filesystem` + `mcp-server-commands` 代理端到端网页对话闭环与新版 `AvailableTools.tsx` 侧栏角标样式目视检查（已由单测、类型检查、构建与静态审查覆盖），以及 GitHub Actions 云端 `macos-verify` / `ubuntu-verify` 发布门禁（推送与打标后自动触发）。
 
 ### v0.3.0（2026-12-10）
 
