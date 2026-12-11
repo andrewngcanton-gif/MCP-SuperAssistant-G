@@ -207,6 +207,10 @@ export const en = {
   'tools.groupDiscovery': 'Discovery',
   'tools.groupBrowser': 'Browser',
   'tools.groupServer': 'Server',
+  'tools.compactSummary': 'Compact prompt: {core} listed directly, {deferred} deferred',
+  'tools.deferredBadge': 'Deferred',
+  'tools.deferredHint':
+    'Deferred tools stay enabled and can be loaded on demand via tool_lookup or get_tool_schema.',
 
   'instructions.useRtkTitle': 'Use RTK with WebCodex',
   'instructions.useRtkDesc':

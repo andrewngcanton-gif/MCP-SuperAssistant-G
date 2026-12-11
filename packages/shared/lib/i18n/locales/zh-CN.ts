@@ -209,6 +209,9 @@ export const zhCN: Record<MessageKey, string> = {
   'tools.groupDiscovery': '工具发现',
   'tools.groupBrowser': '浏览器',
   'tools.groupServer': '服务器',
+  'tools.compactSummary': '精简提示：直接列出{core}个，延迟{deferred}个',
+  'tools.deferredBadge': '延迟',
+  'tools.deferredHint': '延迟工具仍保持启用，可按需通过tool_lookup或get_tool_schema加载。',
 
   'instructions.useRtkTitle': '在WebCodex中使用RTK',
   'instructions.useRtkDesc':

@@ -2,12 +2,13 @@ import type React from 'react';
 import { useState, useEffect, useMemo } from 'react';
 import { useI18n } from '@extension/shared';
 import type { Tool } from '@src/types/mcp';
-import { useAvailableTools, useToolExecution, useToolEnablement } from '../../../hooks';
+import { useAvailableTools, useToolExecution, useToolEnablement, useUserPreferences } from '../../../hooks';
 import { logMessage } from '@src/utils/helpers';
 import { Icon } from '../ui';
 import { cn } from '@src/lib/utils';
 import { createLogger } from '@extension/shared/lib/logger';
 import { META_TOOLS } from '@src/core/metaTools';
+import { summarizeCompactToolVisibility } from '../Instructions/instructionGeneratorCompact';
 
 
 const logger = createLogger('AvailableTools');
@@ -29,6 +30,7 @@ interface ToolItemProps {
   tool: ExtendedTool;
   isEnabled: boolean;
   expanded: boolean;
+  deferred: boolean;
   onToggleExpand: () => void;
   onToggleEnabled: () => void;
 }
@@ -45,7 +47,7 @@ const loadExpandedGroups = (): Set<string> => {
 };
 
 // Single tool row + expandable schema detail. Local to this file only.
-const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggleExpand, onToggleEnabled }) => {
+const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, deferred, onToggleExpand, onToggleEnabled }) => {
   const { t } = useI18n();
   const displayName = tool.displayName || tool.name;
 
@@ -57,7 +59,7 @@ const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggle
         <Icon
           name="chevron-right"
           size="sm"
-          className={cn('text-slate-400 transition-transform', expanded ? 'rotate-90' : '')}
+          className={cn('shrink-0 text-slate-400 transition-transform', expanded ? 'rotate-90' : '')}
         />
         <input
           type="checkbox"
@@ -67,15 +69,23 @@ const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggle
             onToggleEnabled();
           }}
           onClick={e => e.stopPropagation()}
-          className="h-4 w-4 rounded accent-indigo-600"
+          className="h-4 w-4 shrink-0 rounded accent-indigo-600"
         />
         <span
+          title={displayName}
           className={cn(
-            'text-sm',
+            'min-w-0 truncate text-sm',
             isEnabled ? 'text-slate-800 dark:text-slate-200' : 'text-slate-400 dark:text-slate-500',
           )}>
           {displayName}
         </span>
+        {isEnabled && deferred && (
+          <span
+            title={t('tools.deferredHint')}
+            className="ml-auto shrink-0 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
+            {t('tools.deferredBadge')}
+          </span>
+        )}
       </div>
 
       {expanded && (
@@ -111,6 +121,7 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
   const { tools: storeTools } = useAvailableTools();
   const { executions, isExecuting } = useToolExecution();
   const { enabledTools, enableTool, disableTool, enableAllTools, disableAllTools, isToolEnabled, loadToolEnablementState, isLoadingEnablement } = useToolEnablement();
+  const { preferences } = useUserPreferences();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -119,6 +130,14 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
 
   // Use tools from store if available, fallback to props
   const effectiveTools = storeTools.length > 0 ? storeTools : tools;
+
+  // Compact-mode summary must mirror InstructionManager: unfiltered, unsorted,
+  // original-order enabled tools (never the search-filtered or grouped rows).
+  const compactVisibility = useMemo(() => {
+    if (preferences.promptMode === 'full') return null;
+    const enabledInOriginalOrder = effectiveTools.filter(tool => enabledTools.has(tool.name));
+    return summarizeCompactToolVisibility(enabledInOriginalOrder, preferences.promptMode);
+  }, [effectiveTools, enabledTools, preferences.promptMode]);
 
   // Memoize effective tools length to prevent excessive logging
   const effectiveToolsCount = useMemo(() => effectiveTools.length, [effectiveTools.length]);
@@ -337,6 +356,21 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
             </button>
           </div>
         </div>
+
+        {compactVisibility &&
+          !isRefreshing &&
+          !isLoadingEnablement &&
+          compactVisibility.coreCount + compactVisibility.deferredCount > 0 && (
+            <div className="space-y-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              <div className="tabular-nums">
+                {t('tools.compactSummary', {
+                  core: compactVisibility.coreCount,
+                  deferred: compactVisibility.deferredCount,
+                })}
+              </div>
+              {compactVisibility.deferredCount > 0 && <div>{t('tools.deferredHint')}</div>}
+            </div>
+          )}
       </div>
 
       {(isRefreshing || isLoadingEnablement) && (
@@ -420,6 +454,7 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
                           key={toolName}
                           tool={tool}
                           isEnabled={isToolEnabled(toolName)}
+                          deferred={compactVisibility?.deferredToolNames.has(toolName) ?? false}
                           expanded={expandedTools.has(toolName)}
                           onToggleExpand={() => toggleToolExpansion(toolName)}
                           onToggleEnabled={() => handleToggleTool(toolName)}
