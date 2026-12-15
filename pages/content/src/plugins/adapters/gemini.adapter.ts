@@ -10,6 +10,7 @@ import {
   findUsableGeminiSendControl,
   findVisibleGeminiStopControl,
   hasGeminiSendLikeControl,
+  isGeminiCapsuleComposer,
   isGeminiControlDisabled,
   isGeminiElementVisible,
   isGeminiLexicalEditor,
@@ -21,6 +22,7 @@ import {
 } from '../../render_prescript/src/provenance/geminiControls';
 import {
   clearGeminiPendingWrite,
+  computeCapsuleChipFlushReconcileTimeoutMs,
   trimEdgeNewlines,
   writeGeminiEditorText,
 } from '../../render_prescript/src/provenance/geminiEditor';
@@ -262,27 +264,48 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       const resolvedEditor = !explicitTarget
         ? ((targetElement.closest('.ql-editor, [data-lexical-editor="true"], [contenteditable="true"]') as HTMLElement | null) ?? targetElement)
         : targetElement;
+      const isCapsuleChipFlush = flushMode !== null && isGeminiCapsuleComposer(resolvedEditor);
 
       if (activeFlush?.targetInput && resolvedEditor !== activeFlush.targetInput) {
-        this.context.logger.warn('Aborted Gemini chip flush: target editor changed before write');
+        const msg = 'Aborted Gemini chip flush: target editor changed before write';
+        if (isCapsuleChipFlush || isGeminiCapsuleComposer(activeFlush.targetInput)) {
+          this.context.logger.error(`${msg} (flushMode=${flushMode})`);
+        } else {
+          this.context.logger.warn(msg);
+        }
         this.emitExecutionFailed('insertText', 'Target editor changed before chip flush');
         return false;
       }
 
       const originHref = activeFlush?.href ?? (typeof window !== 'undefined' ? window.location.href : '');
+      const lexicalReconcileTimeoutMs = isCapsuleChipFlush
+        ? computeCapsuleChipFlushReconcileTimeoutMs(text)
+        : undefined;
       const writeResult = await writeGeminiEditorText({
         targetElement,
         explicitTarget: Boolean(explicitTarget),
         text,
         originHref,
         isSameConversation: (from, to) => isSameConversationHref(from, to),
+        lexicalReconcileTimeoutMs,
         confirmOnly: flushMode === 'confirm',
+        collectFailureDiagnostics: isCapsuleChipFlush,
         onDiagnostic: (msg) => this.context.logger.debug(`[GeminiEditor] ${msg}`),
       });
 
       if (!writeResult.ok) {
         const reason = writeResult.reason || 'Gemini editor write verification failed';
-        this.context.logger.warn(`Gemini insertText failed (${writeResult.method}): ${reason}`);
+        if (isCapsuleChipFlush) {
+          const diag = writeResult.diagnostics;
+          const summary = diag
+            ? ` flushMode=${flushMode} elapsedMs=${diag.elapsedMs} timeoutMs=${diag.timeoutMs} defaultPrevented=${String(writeResult.defaultPrevented)} beforeLen=${diag.beforeLen} expectedLen=${diag.expectedLen} actualLen=${diag.actualLen} expectedLines=${diag.expectedLines} actualLines=${diag.actualLines} childCount=${diag.childCount} firstDiffOffset=${diag.firstDiffOffset} mismatchKind=${diag.mismatchKind}`
+            : ` flushMode=${flushMode}`;
+          this.context.logger.error(
+            `Gemini capsule chip flush failed (${writeResult.method}): ${reason}${summary}`,
+          );
+        } else {
+          this.context.logger.warn(`Gemini insertText failed (${writeResult.method}): ${reason}`);
+        }
         this.emitExecutionFailed('insertText', reason);
         return false;
       }
@@ -296,7 +319,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
           (activeFlush.targetInput && snapshot.input !== activeFlush.targetInput) ||
           !isSameConversationHref(activeFlush.href, snapshot.href)
         ) {
-          this.context.logger.warn('Aborted Gemini chip flush snapshot: composer or conversation changed after write');
+          const msg = 'Aborted Gemini chip flush snapshot: composer or conversation changed after write';
+          if (isCapsuleChipFlush) {
+            this.context.logger.error(`${msg} (flushMode=${flushMode})`);
+          } else {
+            this.context.logger.warn(msg);
+          }
           this.emitExecutionFailed('insertText', 'Composer changed after chip flush');
           return false;
         }

@@ -140,15 +140,17 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 - 尚未实测范围：
   - AI Studio Build / Apps、ChatGPT、Firefox、macOS / Linux 实机页面以及双块流式竞态实机时序本次未在真实浏览器复测（上述范围未触碰自动化门禁，由对应无头 Chrome DOM / 单测套件回归覆盖，macOS / Ubuntu / Windows CI 将随 `v0.3.3` 标签自动执行）。
 
-### fix/gemini-capsule-ui（Issue #11 Draft PR，2026-12-09）
+### fix/gemini-capsule-ui（Issue #11 Draft PR，2026-12-09；2026-12-18 rebase 至 v0.3.3）
 
-- 变更与验证记录（独立 worktree `fix/gemini-capsule-ui`，基线 `676333d` / `v0.2.9`；2026-12-15 已 rebase 至最新 `origin/custom` `v0.3.2` 并补充胶囊限定自适应等待与脱敏失败诊断）：
+- 变更与验证记录（独立 worktree `fix/gemini-capsule-ui`，基线 `676333d` / `v0.2.9`；2026-12-15 补充胶囊限定自适应等待与脱敏失败诊断；2026-12-18 已 rebase 至最新 `origin/custom` `683c1a0` / `v0.3.3`）：
+  - 本机构建与自动化回归验证（Windows 11，基于 `origin/custom` `683c1a0` / `v0.3.3`）：`pnpm build` **13/13** 通过（`dist/manifest.json` 版本 `0.3.3`，`dist/THIRD_PARTY_NOTICES.txt` 已生成且内容脚本包含胶囊适配代码）、`pnpm type-check` **11/11** 通过、`pnpm test:unit` **235 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例）、无头 Chrome `pnpm test:dom` 10 个套件共 **245 / 245 全部通过**（`v0.3.3` 原 9 套 186 + `gemini-capsule-compat.test.ts` 59）。
+  - 新版灰度胶囊界面社区实测反馈（2026-12-18）：两位灰测用户（`lostarcher` / `dreamforthat`）在补充自适应等待与诊断后的版本上反馈无异常。
   - 初版 Draft PR（`c486d67`）macOS CI（Run `#48302836967`）：构建 `13/13`、类型检查 `11/11`、单元测试 **`140/140`**、macOS Chrome DOM **`194/194`**、ZIP 许可证检查通过。
   - 初版用户实机 Chrome 回归验证（Windows 11 + Chrome `156.0.8078.47`，加载构建产物 `dist/`，配合本地 WebCodex）：
     - **AI Studio Playground**：实测 3 组新会话（每组连续 2 轮工具调用，首轮 `list_projects` + 第 2 轮只读工具）：第 1 组第 1 轮因中途疑似点击页面别处未自动执行，手动点击 **Run** 后正常回传并自动完成第 2 轮（1/1）；第 2、3 组均连续两轮各自动执行 1 次、各自动回传 1 次（未复现问题）；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
     - **旧版 Gemini Web**：MCP 按钮、悬浮菜单与侧栏显隐正常；连续两轮工具调用各自动执行 1 次、各自动回传 1 次；指令与工具结果气泡折叠/展开正常；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
-  - Issue #11 报告者（`dreamforthat`）在灰度新版胶囊界面实测（`#7571795974`、`#7684822301`）：单次工具调用、Lexical 写入回传与用户气泡折叠已跑通；Task 模式下双芯片（约 181 行 / 3.1k 字符）出现 `[InputChips] Chip flush insertText returned false`，且两份 `<function_result>` 均完整落地。本轮新增胶囊限定的自适应等待时限（450~1800ms）与脱敏失败诊断日志，待新一轮灰测确认。
-- 尚未实测范围：新版灰度 Gemini 上本轮更新后的双芯片实机复测与长文本写入确认、基于 `v0.3.2` rebase 后的新一轮 AI Studio / 旧版 Gemini 实机复测与云端 CI（推送后触发）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
+  - 早期灰测记录（`dreamforthat`，`#7571795974`、`#7684822301`）：单次工具调用、Lexical 写入回传与用户气泡折叠已跑通；Task 模式下双芯片（约 181 行 / 3.1k 字符）曾出现 `[InputChips] Chip flush insertText returned false`（两份 `<function_result>` 均完整落地），已通过胶囊限定自适应等待时限（450~1800ms）与脱敏失败诊断处理。
+- 尚未实测范围：**基于 v0.3.3 rebase 后的 AI Studio / 旧版 Gemini 实机 Chrome 回归（待验证）**、推送后的云端 CI、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.3.2（2026-12-15）
 

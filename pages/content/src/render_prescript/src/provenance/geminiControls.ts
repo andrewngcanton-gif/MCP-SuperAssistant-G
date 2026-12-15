@@ -394,19 +394,30 @@ export function isGeminiLexicalEditor(element: Element | null): boolean {
   return element.getAttribute('data-lexical-editor') === 'true' || Boolean(element.closest('[data-lexical-editor="true"]'));
 }
 
+const GEMINI_CAPSULE_EDITOR_SELECTOR =
+  '[data-lexical-editor="true"][data-test-id="prompt-input"], [data-lexical-editor="true"][data-testid="prompt-input"]';
+
+const GEMINI_CAPSULE_CONTROL_MARKER_SELECTOR =
+  'button[aria-haspopup="menu"], button[data-test-id="send-button"], button[data-testid="send-button"], button[data-test-id="stop-button"], button[data-testid="stop-button"]';
+
 export function isGeminiCapsuleComposer(element: Element | null): boolean {
   if (!element) return false;
-  if (isGeminiLexicalEditor(element)) return Boolean(element.closest('form'));
-  if (element.matches('form')) {
-    return Boolean(
-      element.querySelector('[data-lexical-editor="true"], [data-test-id="prompt-input"], [data-testid="prompt-input"]'),
-    );
+  const form = element.matches('form') ? element : element.closest('form');
+  if (!form || form.closest(NON_COMPOSER_CHROME_SELECTOR) || form.closest(EXTENSION_UI_SELECTOR)) {
+    return false;
   }
-  const form = element.closest('form');
-  return Boolean(
-    form &&
-    form.querySelector('[data-lexical-editor="true"], [data-test-id="prompt-input"], [data-testid="prompt-input"]'),
-  );
+  if (form.querySelector('.ql-editor')) {
+    return false;
+  }
+  const capsuleEditor =
+    (element.matches(GEMINI_CAPSULE_EDITOR_SELECTOR)
+      ? element
+      : element.closest(GEMINI_CAPSULE_EDITOR_SELECTOR)) ??
+    form.querySelector(GEMINI_CAPSULE_EDITOR_SELECTOR);
+  if (!capsuleEditor || !form.contains(capsuleEditor)) {
+    return false;
+  }
+  return Boolean(form.querySelector(GEMINI_CAPSULE_CONTROL_MARKER_SELECTOR));
 }
 
 /**

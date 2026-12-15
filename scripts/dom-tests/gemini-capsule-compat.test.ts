@@ -53,8 +53,12 @@ import {
   markGeminiToolResultSent,
   resetGeminiTurnGateForTests,
 } from '@src/render_prescript/src/provenance/geminiTurnGate';
-import { readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
-import { clearGeminiEditorText } from '@src/render_prescript/src/provenance/geminiEditor';
+import { isGeminiCapsuleComposer, readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
+import {
+  clearGeminiEditorText,
+  computeCapsuleChipFlushReconcileTimeoutMs,
+  writeGeminiEditorText,
+} from '@src/render_prescript/src/provenance/geminiEditor';
 import {
   SHORTHAND_HINT_ATTR,
   isGeminiShorthandOnlyResponse,
@@ -496,6 +500,8 @@ function mountCapsulePage(options?: {
   preventDefaultOnPaste?: boolean;
   handleBeforeInputDelete?: boolean;
   onPasteDispatched?: () => void;
+  transformPastedText?: (pasted: string, dispatchIndex: number) => string;
+  autoLinkUrls?: boolean;
 }): MountedGeminiPage {
   document.body.innerHTML = '';
   const strictPaste = options?.strictLexicalPasteOnly === true;
@@ -504,6 +510,8 @@ function mountCapsulePage(options?: {
   const preventDefaultOnPaste = options?.preventDefaultOnPaste ?? true;
   const handleBeforeInputDelete = options?.handleBeforeInputDelete ?? true;
   const onPasteDispatched = options?.onPasteDispatched;
+  const transformPastedText = options?.transformPastedText;
+  const autoLinkUrls = options?.autoLinkUrls === true;
   let pasteDispatchCount = 0;
 
   const scroller = document.createElement('div');
@@ -588,10 +596,38 @@ function mountCapsulePage(options?: {
       const p = document.createElement('p');
       p.setAttribute('dir', 'ltr');
       if (line.length > 0) {
-        const span = document.createElement('span');
-        span.setAttribute('data-lexical-text', 'true');
-        span.textContent = line;
-        p.appendChild(span);
+        if (autoLinkUrls && /https?:\/\/[^\s)]+/.test(line)) {
+          const urlRegex = /(https?:\/\/[^\s)]+)/g;
+          let lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = urlRegex.exec(line)) !== null) {
+            if (match.index > lastIndex) {
+              const beforeSpan = document.createElement('span');
+              beforeSpan.setAttribute('data-lexical-text', 'true');
+              beforeSpan.textContent = line.slice(lastIndex, match.index);
+              p.appendChild(beforeSpan);
+            }
+            const a = document.createElement('a');
+            a.setAttribute('href', match[1]);
+            const urlSpan = document.createElement('span');
+            urlSpan.setAttribute('data-lexical-text', 'true');
+            urlSpan.textContent = match[1];
+            a.appendChild(urlSpan);
+            p.appendChild(a);
+            lastIndex = match.index + match[1].length;
+          }
+          if (lastIndex < line.length) {
+            const afterSpan = document.createElement('span');
+            afterSpan.setAttribute('data-lexical-text', 'true');
+            afterSpan.textContent = line.slice(lastIndex);
+            p.appendChild(afterSpan);
+          }
+        } else {
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.textContent = line;
+          p.appendChild(span);
+        }
       } else {
         p.appendChild(document.createElement('br'));
       }
@@ -656,7 +692,8 @@ function mountCapsulePage(options?: {
       setTimeout(() => {
         if (!ed.isConnected) return;
         const current = strictPaste ? getEditorModel(ed) : readEditableText(ed);
-        const next = current ? `${current}${pasted}` : pasted;
+        const applied = transformPastedText ? transformPastedText(pasted, attempt) : pasted;
+        const next = current ? `${current}${applied}` : applied;
         setEditorModel(ed, next);
         renderLexicalDomFromModel(ed, next);
         if (ed === editor) syncRightSlot();
@@ -2339,12 +2376,12 @@ const countOccurrences = (haystack: string, needle: string): number => {
     );
   });
 
-  // 8c. Delayed paste listener that does NOT call preventDefault() lands after flush timeout -> retry must NOT duplicate payload
+  // 8c. Delayed paste listener that does NOT call preventDefault() lands after capsule flush timeout -> retry must NOT duplicate payload
   await runTest('[capsule/strict-lexical-fixture] Late paste without preventDefault does not duplicate result on retry submit', async () => {
     window.__setMockPath('/app/strict-lexical-late-no-prevent');
     const page = mountCapsulePage({
       strictLexicalPasteOnly: true,
-      pasteDelayMs: 360,
+      pasteDelayMs: 560,
       preventDefaultOnPaste: false,
     });
     const adapter = setupGeminiAdapter();
@@ -2353,7 +2390,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     page.setDraft('Keep once');
     await adapter.insertText(expectedPayload, { source: 'tool-result' });
 
-    // First submit times out waiting for the slow paste (360ms > Lexical reconcile wait) and restores chip
+    // First submit times out waiting for the slow paste (560ms > 450ms short-payload capsule reconcile wait) and restores chip
     const firstSent = await adapter.submitForm({ readinessTimeoutMs: 600 });
     assert(
       firstSent === false && page.sentMessages.length === 0,
@@ -2363,7 +2400,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     // Wait for the late first paste (without preventDefault) to actually land in the editor
     await waitFor(
       () => readEditableText(page.editor).includes(expectedPayload),
-      1000,
+      1200,
       '[strict-lexical-late-no-prevent] Expected late first paste to land in editor',
     );
 
@@ -2476,7 +2513,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     let pasteDispatches = 0;
     const page = mountCapsulePage({
       strictLexicalPasteOnly: true,
-      pasteDelayMs: (attempt) => (attempt === 1 ? 360 : 20),
+      pasteDelayMs: (attempt) => (attempt === 1 ? 560 : 20),
       preventDefaultOnPaste: false,
       onPasteDispatched: () => {
         pasteDispatches++;
@@ -2488,7 +2525,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     page.setDraft('Draft inflight');
     await adapter.insertText(expectedPayload, { source: 'tool-result' });
 
-    // First submit times out at ~240ms while the 360ms paste is STILL in flight (not landed yet)
+    // First submit times out at ~450ms while the 560ms paste is STILL in flight (not landed yet)
     const firstSent = await adapter.submitForm({ readinessTimeoutMs: 600 });
     assert(firstSent === false && page.sentMessages.length === 0, `[retry-inflight] First submit must time out, got ${firstSent}`);
     assert(pasteDispatches === 1, `[retry-inflight] Expected exactly 1 paste after first attempt, got ${pasteDispatches}`);
@@ -2515,7 +2552,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     let pasteDispatches = 0;
     const page = mountCapsulePage({
       strictLexicalPasteOnly: true,
-      pasteDelayMs: (attempt) => (attempt === 1 ? 360 : 20),
+      pasteDelayMs: (attempt) => (attempt === 1 ? 560 : 20),
       preventDefaultOnPaste: false,
       onPasteDispatched: () => {
         pasteDispatches++;
@@ -2670,7 +2707,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
     let pasteDispatches = 0;
     const page = mountCapsulePage({
       strictLexicalPasteOnly: true,
-      pasteDelayMs: (attempt) => (attempt === 1 ? 360 : 20),
+      pasteDelayMs: (attempt) => (attempt === 1 ? 560 : 20),
       preventDefaultOnPaste: false,
       onPasteDispatched: () => {
         pasteDispatches++;
@@ -2687,7 +2724,7 @@ const countOccurrences = (haystack: string, needle: string): number => {
 
     await waitFor(
       () => readEditableText(page.editor).includes(expectedPayload),
-      1000,
+      1200,
       '[retry-after-30s] Expected first delayed paste to land in editor',
     );
     assert(pasteDispatches === 1, `[retry-after-30s] Expected 1 paste before retry, got ${pasteDispatches}`);
@@ -2753,6 +2790,310 @@ const countOccurrences = (haystack: string, needle: string): number => {
       `[fresh-same-text] Sent message must preserve draft and include single result once, got ${JSON.stringify(msg)}`,
     );
     assert(inputChips.hasPendingChips() === false, '[fresh-same-text] Pending chips must be empty after Batch 2 submits');
+  });
+
+  // 8m. Slow 181-line two-chip capsule flush with AutoLink URLs succeeds on first attempt via capsule adaptive timeout
+  await runTest('[capsule/strict-lexical-fixture] Slow 181-line two-chip capsule flush with AutoLink URLs succeeds once without retry', async () => {
+    window.__setMockPath('/app/strict-lexical-two-chip-slow-autolink');
+    let pasteDispatches = 0;
+    const page = mountCapsulePage({
+      strictLexicalPasteOnly: true,
+      pasteDelayMs: 600,
+      autoLinkUrls: true,
+      onPasteDispatched: () => {
+        pasteDispatches++;
+      },
+    });
+    const adapter = setupGeminiAdapter();
+
+    const snapshotRows = Array.from({ length: 27 }, (_, idx) => ({
+      index: idx,
+      tag: 'button',
+      type: 'button',
+      label: `Flow Action ${idx}`,
+    }));
+    const chip1 =
+      `<function_result call_id="1">\n` +
+      `Title: Google Flow - 12月 14 - 09:39\n` +
+      `URL: https://flow.google.com/project/52ad2087-043a-48b1-9355-5333295d898b\n` +
+      `Interactive elements: 27\n\n` +
+      `${JSON.stringify(snapshotRows, null, 2)}\n` +
+      `</function_result>`;
+    const chip2 =
+      `<function_result call_id="2">\n` +
+      `Title: Google Flow - 12月 14 - 09:39\n` +
+      `URL: https://flow.google.com/project/52ad2087-043a-48b1-9355-5333295d898b\n` +
+      `Truncated: false\n\n` +
+      `[Trash](https://flow.google.com/project/52ad2087-043a-48b1-9355-5333295d898b/trash) Google Flow 可能会出错，请注意核查\n` +
+      `</function_result>`;
+
+    await adapter.insertText(chip1, { source: 'tool-result' });
+    await adapter.insertText(chip2, { source: 'tool-result' });
+
+    const sent = await adapter.submitForm({ readinessTimeoutMs: 1500 });
+    assert(
+      sent === true && page.sentMessages.length === 1,
+      `[two-chip-slow-autolink] Expected first submit to succeed via capsule adaptive wait, got sent=${sent}, ${summarizeRun([], page.sentMessages)}`,
+    );
+    assert(pasteDispatches === 1, `[two-chip-slow-autolink] Expected exactly 1 paste dispatch, got ${pasteDispatches}`);
+    const msg = page.sentMessages[0];
+    assert(
+      countOccurrences(msg, chip1) === 1 && countOccurrences(msg, chip2) === 1,
+      `[two-chip-slow-autolink] Sent message must contain both tool results exactly once, got len=${msg.length}`,
+    );
+    assert(inputChips.hasPendingChips() === false, '[two-chip-slow-autolink] Pending chips must be empty after submit');
+  });
+
+  // 8n. User edit during extended adaptive wait (past old 240ms window) must STILL abort submit and preserve user draft
+  await runTest('[capsule/strict-lexical-fixture] User draft edit at 300ms during extended adaptive wait aborts submit and preserves draft', async () => {
+    window.__setMockPath('/app/strict-lexical-extended-wait-edit-abort');
+    const page = mountCapsulePage({
+      strictLexicalPasteOnly: true,
+      pasteDelayMs: 650,
+    });
+    const adapter = setupGeminiAdapter();
+
+    const longBody = Array.from({ length: 160 }, (_, i) => `  "line_${i}": "value_${i}"`).join('\n');
+    const chip1 = `<function_result call_id="21">\n${longBody}\n</function_result>`;
+    const chip2 = '<function_result call_id="22">\nsecond-result\n</function_result>';
+    page.setDraft('Original user draft');
+    await adapter.insertText(chip1, { source: 'tool-result' });
+    await adapter.insertText(chip2, { source: 'tool-result' });
+
+    setTimeout(() => {
+      page.setDraft('Edited after 300ms mid-flush');
+    }, 300);
+
+    const sent = await adapter.submitForm({ readinessTimeoutMs: 1500 });
+    await sleep(450);
+    assert(
+      sent === false && page.sentMessages.length === 0,
+      `[extended-wait-edit-abort] Expected abort with 0 sends when user edits at 300ms, got sent=${sent}, ${summarizeRun([], page.sentMessages)}`,
+    );
+    const current = readEditableText(page.editor);
+    assert(
+      current.includes('Edited after 300ms mid-flush'),
+      `[extended-wait-edit-abort] User edited draft must remain intact, got ${JSON.stringify(current.slice(0, 120))}`,
+    );
+  });
+
+  // 8o. Strict comparison stays strict (NBSP, Tab, ZWJ, NFC mutations are NEVER green-lit) and logs privacy-safe diagnostics
+  for (const [label, secretText, mutate, expectedKind] of [
+    [
+      'NBSP mutation',
+      'SECRET_NBSP_MARKER alpha beta',
+      (p: string) => p.replace('alpha beta', 'alpha\u00a0beta'),
+      'nbsp-only',
+    ],
+    [
+      'Tab mutation',
+      'SECRET_TAB_MARKER col1\tcol2',
+      (p: string) => p.replace('\t', ' '),
+      'tab-only',
+    ],
+    [
+      'ZWJ emoji mutation',
+      'SECRET_ZWJ_MARKER \uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67',
+      (p: string) => p.replace(/\u200D/g, ''),
+      'zero-width-only',
+    ],
+    [
+      'NFC normalization mutation',
+      'SECRET_NFC_MARKER cafe\u0301',
+      (p: string) => p.normalize('NFC'),
+      'unicode-nfc-only',
+    ],
+  ] as const) {
+    await runTest(`[capsule/strict-lexical-fixture] Strict verification rejects ${label} and logs privacy-safe diagnostics`, async () => {
+      window.__setMockPath('/app/strict-lexical-diag-reject');
+      const errorLogs: string[] = [];
+      const page = mountCapsulePage({
+        strictLexicalPasteOnly: true,
+        pasteDelayMs: 20,
+        transformPastedText: mutate,
+      });
+      const adapter = setupGeminiAdapter();
+      (adapter as any).context.logger.error = (...args: unknown[]) => {
+        errorLogs.push(args.map(a => String(a)).join(' '));
+      };
+
+      const draftSecret = 'PRIVATE_USER_DRAFT_TOKEN';
+      page.setDraft(draftSecret);
+      const payload = `<function_result call_id="30">\n${secretText}\n</function_result>`;
+      await adapter.insertText(payload, { source: 'tool-result' });
+
+      const sent = await adapter.submitForm({ readinessTimeoutMs: 600 });
+      assert(
+        sent === false && page.sentMessages.length === 0,
+        `[strict-diag/${label}] Altered payload must NEVER be sent, got sent=${sent}, ${summarizeRun([], page.sentMessages)}`,
+      );
+      assert(
+        errorLogs.length >= 1,
+        `[strict-diag/${label}] Expected capsule chip flush failure to log via logger.error`,
+      );
+      const combinedLogs = errorLogs.join('\n');
+      assert(
+        combinedLogs.includes('draft-changed-during-lexical-write') &&
+          combinedLogs.includes('flushMode=write') &&
+          combinedLogs.includes('elapsedMs=') &&
+          combinedLogs.includes('timeoutMs=') &&
+          combinedLogs.includes('firstDiffOffset=') &&
+          combinedLogs.includes(`mismatchKind=${expectedKind}`),
+        `[strict-diag/${label}] Missing expected structural diagnostic fields in log: ${combinedLogs}`,
+      );
+      assert(
+        !combinedLogs.includes(secretText) &&
+          !combinedLogs.includes('SECRET_') &&
+          !combinedLogs.includes(draftSecret) &&
+          !combinedLogs.includes('U+'),
+        `[strict-diag/${label}] Diagnostic log must NEVER leak draft text, payload text, or raw codepoints: ${combinedLogs}`,
+      );
+    });
+  }
+
+  // 8p-1. Scope guard: adaptive timeout applies ONLY to explicit capsule chip flushes; direct writes stay on 240ms default
+  await runTest('[scope-guard] Direct non-chip-flush write on capsule stays on 240ms default while adaptive bounds clamp to 450..1800ms', async () => {
+    window.__setMockPath('/app/scope-guard-capsule');
+    const capsulePage = mountCapsulePage({ strictLexicalPasteOnly: true, pasteDelayMs: 340 });
+    assert(
+      isGeminiCapsuleComposer(capsulePage.editor) === true,
+      '[scope-guard] Explicit capsule editor with prompt-input + controls must match isGeminiCapsuleComposer',
+    );
+    assert(
+      computeCapsuleChipFlushReconcileTimeoutMs('a\nb\nc') === 450 &&
+        computeCapsuleChipFlushReconcileTimeoutMs(Array.from({ length: 600 }, () => '0123456789').join('\n')) === 1800,
+      '[scope-guard] Adaptive timeout bounds must be [450ms, 1800ms]',
+    );
+
+    // 1) Shared writeGeminiEditorText default remains 240ms and skips failure diagnostics unless opted in
+    const directRes = await writeGeminiEditorText({
+      targetElement: capsulePage.editor,
+      explicitTarget: false,
+      text: 'direct-write-not-chip-flush',
+    });
+    assert(
+      directRes.ok === false &&
+        directRes.reason === 'lexical-paste-reconcile-timeout' &&
+        directRes.diagnostics === undefined,
+      `[scope-guard] Shared writeGeminiEditorText default must stay 240ms with diagnostics omitted, got ${JSON.stringify(directRes)}`,
+    );
+
+    // Explicitly opting into diagnostics on a fresh editor still preserves the 240ms default when timeoutMs is not overridden
+    const diagPage = mountCapsulePage({ strictLexicalPasteOnly: true, dropPasteAttempt: () => true });
+    const diagRes = await writeGeminiEditorText({
+      targetElement: diagPage.editor,
+      explicitTarget: false,
+      text: 'direct-write-with-diagnostics',
+      collectFailureDiagnostics: true,
+    });
+    assert(
+      diagRes.ok === false &&
+        diagRes.reason === 'lexical-paste-reconcile-timeout' &&
+        diagRes.diagnostics?.timeoutMs === 240 &&
+        diagRes.diagnostics?.mismatchKind === 'unchanged',
+      `[scope-guard] Opt-in diagnostics must report timeoutMs=240 without altering default bound, got ${JSON.stringify(diagRes)}`,
+    );
+
+    // 2) Direct adapter.insertText() bypassing chip capture (flushMode === null) on a capsule Lexical editor also stays on 240ms default
+    const secondaryCapsuleEditor = document.createElement('div');
+    secondaryCapsuleEditor.setAttribute('contenteditable', 'true');
+    secondaryCapsuleEditor.setAttribute('data-lexical-editor', 'true');
+    secondaryCapsuleEditor.setAttribute('data-test-id', 'prompt-input');
+    secondaryCapsuleEditor.setAttribute('role', 'textbox');
+    secondaryCapsuleEditor.innerHTML = '<p><br></p>';
+    secondaryCapsuleEditor.addEventListener('paste', (e: ClipboardEvent) => {
+      e.preventDefault();
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      setTimeout(() => {
+        if (!secondaryCapsuleEditor.isConnected) return;
+        secondaryCapsuleEditor.textContent = text;
+      }, 340);
+    });
+    diagPage.getComposerFormOrArea().appendChild(secondaryCapsuleEditor);
+    assert(
+      isGeminiCapsuleComposer(secondaryCapsuleEditor) === true,
+      '[scope-guard] Secondary editor inside capsule form should match isGeminiCapsuleComposer',
+    );
+
+    const capsuleAdapter = setupGeminiAdapter();
+    const directAdapterOk = await capsuleAdapter.insertText('direct-adapter-write-not-chip-flush', {
+      targetElement: secondaryCapsuleEditor,
+    });
+    assert(
+      directAdapterOk === false,
+      `[scope-guard] Direct non-chip-flush adapter.insertText must stay on 240ms default and time out at 340ms, got ${directAdapterOk}`,
+    );
+  });
+
+  // 8p-2. Scope guard: generic Lexical <form> without prompt-input does NOT match isGeminiCapsuleComposer and keeps 240ms default
+  await runTest('[scope-guard] Generic Lexical form without prompt-input does not opt into capsule adaptive timeout', async () => {
+    window.__setMockPath('/app/scope-guard-generic-lexical');
+    const genericForm = document.createElement('form');
+    const genericEditor = document.createElement('div');
+    genericEditor.setAttribute('contenteditable', 'true');
+    genericEditor.setAttribute('data-lexical-editor', 'true');
+    genericEditor.setAttribute('role', 'textbox');
+    Object.assign(genericEditor.style, { width: '300px', height: '40px', display: 'block' });
+    const genericP = document.createElement('p');
+    genericP.appendChild(document.createElement('br'));
+    genericEditor.appendChild(genericP);
+    const genericSend = document.createElement('button');
+    genericSend.type = 'submit';
+    genericSend.setAttribute('aria-label', 'Send message');
+    Object.assign(genericSend.style, { width: '32px', height: '32px', display: 'inline-flex' });
+    genericEditor.addEventListener('paste', (e: ClipboardEvent) => {
+      e.preventDefault();
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      setTimeout(() => {
+        if (!genericEditor.isConnected) return;
+        genericEditor.textContent = text;
+      }, 340);
+    });
+    genericForm.append(genericEditor, genericSend);
+    document.body.innerHTML = '';
+    document.body.appendChild(genericForm);
+
+    assert(
+      isGeminiCapsuleComposer(genericEditor) === false,
+      '[scope-guard] Generic Lexical <form> without prompt-input must NOT match isGeminiCapsuleComposer',
+    );
+    const genericAdapter = setupGeminiAdapter();
+    await genericAdapter.insertText('<function_result call_id="31">generic-lexical</function_result>', {
+      source: 'tool-result',
+    });
+    const genericSent = await genericAdapter.submitForm({ readinessTimeoutMs: 600 });
+    assert(
+      genericSent === false,
+      `[scope-guard] Non-capsule Lexical <form> chip flush must stay on 240ms default and time out at 340ms, got ${genericSent}`,
+    );
+  });
+
+  // 8p-3. Scope guard: legacy Gemini Quill page remains completely unchanged
+  await runTest('[scope-guard] Legacy Gemini Quill multi-chip flush remains unchanged and excluded from capsule timeout', async () => {
+    window.__setMockPath('/app/scope-guard-legacy-quill');
+    const legacyPage = mountLegacyPage();
+    assert(
+      isGeminiCapsuleComposer(legacyPage.editor) === false,
+      '[scope-guard] Legacy Gemini Quill editor must NOT match isGeminiCapsuleComposer',
+    );
+    const legacyAdapter = setupGeminiAdapter();
+    legacyPage.setDraft('Legacy draft');
+    const legacyChip1 = '<function_result call_id="32">legacy-result-1</function_result>';
+    const legacyChip2 = '<function_result call_id="33">legacy-result-2</function_result>';
+    await legacyAdapter.insertText(legacyChip1, { source: 'tool-result' });
+    await legacyAdapter.insertText(legacyChip2, { source: 'tool-result' });
+    const legacySent = await legacyAdapter.submitForm({ readinessTimeoutMs: 1200 });
+    assert(
+      legacySent === true && legacyPage.sentMessages.length === 1,
+      `[scope-guard] Legacy Gemini multi-chip flush must remain unchanged, got legacySent=${legacySent}, ${summarizeRun([], legacyPage.sentMessages)}`,
+    );
+    const legacyMsg = legacyPage.sentMessages[0];
+    assert(
+      countOccurrences(legacyMsg, 'Legacy draft') === 1 &&
+        countOccurrences(legacyMsg, legacyChip1) === 1 &&
+        countOccurrences(legacyMsg, legacyChip2) === 1,
+      `[scope-guard] Legacy sent message must include draft and both results once, got ${JSON.stringify(legacyMsg)}`,
+    );
   });
 
   // 9. Gemini shorthand recovery + recovery service recognize legacy & capsule user-query / model-response turns

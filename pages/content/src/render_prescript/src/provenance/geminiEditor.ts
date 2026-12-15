@@ -20,6 +20,8 @@
 import { isGeminiLexicalEditor, readEditableText } from './geminiControls';
 
 const LEXICAL_RECONCILE_TIMEOUT_MS = 240;
+const CAPSULE_CHIP_FLUSH_MIN_RECONCILE_TIMEOUT_MS = 450;
+const CAPSULE_CHIP_FLUSH_MAX_RECONCILE_TIMEOUT_MS = 1800;
 const LEXICAL_POLL_INTERVAL_MS = 15;
 const LEXICAL_CLEAR_TIMEOUT_MS = 140;
 const LEXICAL_CLEAR_SETTLE_MS = 45;
@@ -30,6 +32,33 @@ export type GeminiEditorWriteMethod =
   | 'native-value'
   | 'plain-contenteditable';
 
+export type GeminiLexicalMismatchKind =
+  | 'none'
+  | 'unchanged'
+  | 'prefix-only'
+  | 'before-draft-changed'
+  | 'nbsp-only'
+  | 'tab-only'
+  | 'zero-width-only'
+  | 'unicode-nfc-only'
+  | 'whitespace-or-newline'
+  | 'length-truncated'
+  | 'length-expanded'
+  | 'content-diff';
+
+export interface GeminiEditorWriteDiagnostics {
+  elapsedMs: number;
+  timeoutMs: number;
+  beforeLen: number;
+  expectedLen: number;
+  actualLen: number;
+  expectedLines: number;
+  actualLines: number;
+  childCount: number;
+  firstDiffOffset: number;
+  mismatchKind: GeminiLexicalMismatchKind;
+}
+
 export interface GeminiEditorWriteResult {
   ok: boolean;
   method: GeminiEditorWriteMethod;
@@ -37,6 +66,7 @@ export interface GeminiEditorWriteResult {
   finalValue: string;
   defaultPrevented?: boolean;
   reason?: string;
+  diagnostics?: GeminiEditorWriteDiagnostics;
 }
 
 interface PendingLexicalWrite {
@@ -128,6 +158,127 @@ function hasVerbatimLandedPayload(
   return countExactOccurrences(current, payload) >= priorCount + 1;
 }
 
+/**
+ * Adaptive reconcile bound reserved exclusively for Gemini capsule chip flushes
+ * (passed explicitly via `lexicalReconcileTimeoutMs` without changing the shared 240ms default).
+ * Polling stays at 15ms so normal pastes still resolve immediately once landed.
+ */
+export function computeCapsuleChipFlushReconcileTimeoutMs(text: string): number {
+  const normalized = normalizeLineEndings(text);
+  const lineCount = normalized ? normalized.split('\n').length : 0;
+  const charCount = normalized.length;
+  const computed = 350 + lineCount * 4 + Math.floor(charCount / 25);
+  return Math.min(
+    CAPSULE_CHIP_FLUSH_MAX_RECONCILE_TIMEOUT_MS,
+    Math.max(CAPSULE_CHIP_FLUSH_MIN_RECONCILE_TIMEOUT_MS, computed),
+  );
+}
+
+function findFirstDiffOffset(expected: string, actual: string): number {
+  const limit = Math.min(expected.length, actual.length);
+  for (let i = 0; i < limit; i++) {
+    if (expected.charCodeAt(i) !== actual.charCodeAt(i)) {
+      return i;
+    }
+  }
+  return expected.length === actual.length ? -1 : limit;
+}
+
+function countNormalizedLines(text: string): number {
+  const trimmed = trimEdgeNewlines(text);
+  return trimmed ? trimmed.split('\n').length : 0;
+}
+
+/**
+ * Diagnostic-only mismatch classifier (NEVER used to authorize a write or send).
+ * Emits only structural category and numeric offset — zero text content or raw codepoints.
+ */
+export function classifyLexicalMismatch(
+  beforeDraft: string,
+  expectedPayload: string,
+  actualDraft: string,
+): { firstDiffOffset: number; mismatchKind: GeminiLexicalMismatchKind } {
+  const before = trimEdgeNewlines(beforeDraft);
+  const payload = trimEdgeNewlines(expectedPayload);
+  const actual = trimEdgeNewlines(actualDraft);
+
+  if (actual === before) {
+    return { firstDiffOffset: before.length, mismatchKind: 'unchanged' };
+  }
+
+  let actualTail = actual;
+  if (before) {
+    if (!actual.startsWith(before)) {
+      return {
+        firstDiffOffset: findFirstDiffOffset(before, actual),
+        mismatchKind: 'before-draft-changed',
+      };
+    }
+    const rest = actual.slice(before.length);
+    if (!rest.startsWith('\n')) {
+      return { firstDiffOffset: before.length, mismatchKind: 'whitespace-or-newline' };
+    }
+    actualTail = rest.replace(/^\n+/, '');
+  }
+
+  const firstDiffOffset = findFirstDiffOffset(payload, actualTail);
+  if (firstDiffOffset === -1) {
+    return { firstDiffOffset: -1, mismatchKind: 'none' };
+  }
+  if (actualTail.length < payload.length && payload.startsWith(actualTail)) {
+    return { firstDiffOffset, mismatchKind: 'prefix-only' };
+  }
+  if (actualTail.replace(/\u00a0/g, ' ') === payload.replace(/\u00a0/g, ' ')) {
+    return { firstDiffOffset, mismatchKind: 'nbsp-only' };
+  }
+  if (actualTail.replace(/\t/g, ' ') === payload.replace(/\t/g, ' ')) {
+    return { firstDiffOffset, mismatchKind: 'tab-only' };
+  }
+  if (actualTail.replace(/[\u200B\u200C\u200D\uFEFF]/g, '') === payload.replace(/[\u200B\u200C\u200D\uFEFF]/g, '')) {
+    return { firstDiffOffset, mismatchKind: 'zero-width-only' };
+  }
+  if (actualTail.normalize('NFC') === payload.normalize('NFC')) {
+    return { firstDiffOffset, mismatchKind: 'unicode-nfc-only' };
+  }
+  if (
+    actualTail.replace(/[\s\u00a0\u200B\u200C\u200D\uFEFF]+/g, ' ').trim() ===
+    payload.replace(/[\s\u00a0\u200B\u200C\u200D\uFEFF]+/g, ' ').trim()
+  ) {
+    return { firstDiffOffset, mismatchKind: 'whitespace-or-newline' };
+  }
+  if (actualTail.length < payload.length) {
+    return { firstDiffOffset, mismatchKind: 'length-truncated' };
+  }
+  if (actualTail.length > payload.length) {
+    return { firstDiffOffset, mismatchKind: 'length-expanded' };
+  }
+  return { firstDiffOffset, mismatchKind: 'content-diff' };
+}
+
+function buildWriteDiagnostics(options: {
+  editor: HTMLElement;
+  beforeDraft: string;
+  expectedPayload: string;
+  actualDraft: string;
+  startedAt: number;
+  timeoutMs: number;
+}): GeminiEditorWriteDiagnostics {
+  const { editor, beforeDraft, expectedPayload, actualDraft, startedAt, timeoutMs } = options;
+  const { firstDiffOffset, mismatchKind } = classifyLexicalMismatch(beforeDraft, expectedPayload, actualDraft);
+  return {
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+    timeoutMs: Math.max(0, timeoutMs),
+    beforeLen: trimEdgeNewlines(beforeDraft).length,
+    expectedLen: trimEdgeNewlines(expectedPayload).length,
+    actualLen: trimEdgeNewlines(actualDraft).length,
+    expectedLines: countNormalizedLines(expectedPayload),
+    actualLines: countNormalizedLines(actualDraft),
+    childCount: editor.isConnected ? editor.children.length : -1,
+    firstDiffOffset,
+    mismatchKind,
+  };
+}
+
 export function clearGeminiPendingWrite(editor: HTMLElement | null | undefined): void {
   if (editor) {
     pendingLexicalWrites.delete(editor);
@@ -176,6 +327,7 @@ function waitForLexicalWriteToLand(options: {
   timeoutMs: number;
   defaultPrevented?: boolean;
   clearPendingOnTimeout?: boolean;
+  collectFailureDiagnostics?: boolean;
 }): Promise<GeminiEditorWriteResult> {
   const {
     editor,
@@ -186,6 +338,7 @@ function waitForLexicalWriteToLand(options: {
     timeoutMs,
     defaultPrevented,
     clearPendingOnTimeout = false,
+    collectFailureDiagnostics = false,
   } = options;
   const beforeTrimmed = trimEdgeNewlines(beforeDraft);
 
@@ -198,18 +351,33 @@ function waitForLexicalWriteToLand(options: {
   };
 
   return new Promise<GeminiEditorWriteResult>(resolve => {
-    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, timeoutMs);
+
+    const maybeDiagnostics = (actualDraft: string): GeminiEditorWriteDiagnostics | undefined =>
+      collectFailureDiagnostics
+        ? buildWriteDiagnostics({
+            editor,
+            beforeDraft,
+            expectedPayload: text,
+            actualDraft,
+            startedAt,
+            timeoutMs,
+          })
+        : undefined;
 
     const evaluate = (): void => {
       if (!isStillSameContext()) {
         pendingLexicalWrites.delete(editor);
+        const finalValue = editor.isConnected ? readEditableText(editor) : '';
         resolve({
           ok: false,
           method: 'lexical-paste',
           originalValue: beforeDraft,
-          finalValue: editor.isConnected ? readEditableText(editor) : '',
+          finalValue,
           defaultPrevented,
           reason: 'context-changed-during-lexical-write',
+          diagnostics: maybeDiagnostics(finalValue),
         });
         return;
       }
@@ -239,6 +407,7 @@ function waitForLexicalWriteToLand(options: {
           finalValue: current,
           defaultPrevented,
           reason: 'draft-changed-during-lexical-write',
+          diagnostics: maybeDiagnostics(current),
         });
         return;
       }
@@ -255,6 +424,7 @@ function waitForLexicalWriteToLand(options: {
           finalValue: current,
           defaultPrevented,
           reason: 'lexical-paste-reconcile-timeout',
+          diagnostics: maybeDiagnostics(current),
         });
         return;
       }
@@ -284,9 +454,17 @@ function confirmExistingLexicalWrite(options: {
   originHref?: string;
   isSameConversation?: (from: string, to: string) => boolean;
   timeoutMs?: number;
+  collectFailureDiagnostics?: boolean;
   onDiagnostic?: (message: string) => void;
 }): Promise<GeminiEditorWriteResult> {
-  const { editor, text, originHref, isSameConversation, onDiagnostic } = options;
+  const {
+    editor,
+    text,
+    originHref,
+    isSameConversation,
+    collectFailureDiagnostics = false,
+    onDiagnostic,
+  } = options;
   const timeoutMs = options.timeoutMs ?? LEXICAL_RECONCILE_TIMEOUT_MS;
   const nowHref = originHref ?? (typeof window !== 'undefined' ? window.location.href : '');
   const pending = pendingLexicalWrites.get(editor);
@@ -308,17 +486,33 @@ function confirmExistingLexicalWrite(options: {
   };
 
   return new Promise<GeminiEditorWriteResult>(resolve => {
-    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, timeoutMs);
+    const diagnosticBeforeDraft = priorBeforeDraft ?? confirmStartDraft;
+
+    const maybeDiagnostics = (actualDraft: string): GeminiEditorWriteDiagnostics | undefined =>
+      collectFailureDiagnostics
+        ? buildWriteDiagnostics({
+            editor,
+            beforeDraft: diagnosticBeforeDraft,
+            expectedPayload: text,
+            actualDraft,
+            startedAt,
+            timeoutMs,
+          })
+        : undefined;
 
     const evaluate = (): void => {
       if (!isStillSameContext()) {
         pendingLexicalWrites.delete(editor);
+        const finalValue = editor.isConnected ? readEditableText(editor) : '';
         resolve({
           ok: false,
           method: 'lexical-paste',
-          originalValue: priorBeforeDraft ?? confirmStartDraft,
-          finalValue: editor.isConnected ? readEditableText(editor) : '',
+          originalValue: diagnosticBeforeDraft,
+          finalValue,
           reason: 'context-changed-during-lexical-confirm',
+          diagnostics: maybeDiagnostics(finalValue),
         });
         return;
       }
@@ -332,7 +526,7 @@ function confirmExistingLexicalWrite(options: {
         resolve({
           ok: true,
           method: 'lexical-paste',
-          originalValue: priorBeforeDraft ?? confirmStartDraft,
+          originalValue: diagnosticBeforeDraft,
           finalValue: current,
         });
         return;
@@ -347,9 +541,10 @@ function confirmExistingLexicalWrite(options: {
         resolve({
           ok: false,
           method: 'lexical-paste',
-          originalValue: priorBeforeDraft ?? confirmStartDraft,
+          originalValue: diagnosticBeforeDraft,
           finalValue: current,
           reason: 'draft-changed-during-lexical-confirm',
+          diagnostics: maybeDiagnostics(current),
         });
         return;
       }
@@ -359,9 +554,10 @@ function confirmExistingLexicalWrite(options: {
         resolve({
           ok: false,
           method: 'lexical-paste',
-          originalValue: priorBeforeDraft ?? confirmStartDraft,
+          originalValue: diagnosticBeforeDraft,
           finalValue: current,
           reason: 'lexical-confirm-not-landed',
+          diagnostics: maybeDiagnostics(current),
         });
         return;
       }
@@ -390,9 +586,18 @@ async function writeViaLexicalPaste(options: {
   isSameConversation?: (from: string, to: string) => boolean;
   timeoutMs?: number;
   confirmOnly?: boolean;
+  collectFailureDiagnostics?: boolean;
   onDiagnostic?: (message: string) => void;
 }): Promise<GeminiEditorWriteResult> {
-  const { editor, text, originHref, isSameConversation, onDiagnostic, confirmOnly } = options;
+  const {
+    editor,
+    text,
+    originHref,
+    isSameConversation,
+    onDiagnostic,
+    confirmOnly,
+    collectFailureDiagnostics = false,
+  } = options;
   if (confirmOnly) {
     return confirmExistingLexicalWrite(options);
   }
@@ -444,6 +649,7 @@ async function writeViaLexicalPaste(options: {
     isSameConversation,
     timeoutMs,
     defaultPrevented,
+    collectFailureDiagnostics,
   });
 }
 
@@ -459,9 +665,20 @@ export async function writeGeminiEditorText(options: {
   isSameConversation?: (from: string, to: string) => boolean;
   lexicalReconcileTimeoutMs?: number;
   confirmOnly?: boolean;
+  collectFailureDiagnostics?: boolean;
   onDiagnostic?: (message: string) => void;
 }): Promise<GeminiEditorWriteResult> {
-  const { targetElement, explicitTarget, text, originHref, isSameConversation, lexicalReconcileTimeoutMs, confirmOnly, onDiagnostic } = options;
+  const {
+    targetElement,
+    explicitTarget,
+    text,
+    originHref,
+    isSameConversation,
+    lexicalReconcileTimeoutMs,
+    confirmOnly,
+    collectFailureDiagnostics,
+    onDiagnostic,
+  } = options;
 
   const lexicalEditor = !explicitTarget
     ? ((targetElement.closest('[data-lexical-editor="true"]') as HTMLElement | null) ??
@@ -478,6 +695,7 @@ export async function writeGeminiEditorText(options: {
       isSameConversation,
       timeoutMs: lexicalReconcileTimeoutMs,
       confirmOnly,
+      collectFailureDiagnostics,
       onDiagnostic,
     });
   }
