@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.3 (2026-12-16)
+
+- **Fixed multi-line array/object JSON parameters being dropped (#16) and prevented code snippets from misfiring.** When a model pretty-prints structured parameters such as `items` across multiple lines (with or without a trailing comma), the extension now preserves native arrays/objects across all supported sites and keeps them intact in **View Raw** instead of dropping the field and hitting `missing required field` errors. At the same time, JSON arrays and JS/TS code blocks that quote or wrap `function_call_start` examples are strictly rejected so code snippets never render or auto-run as live tool cards.
+- **Added Gemini self-healing for drifted `{"type": "function_call"}` blocks (including missing prefixes, missing `function_call_end`, and multi-block replies).** When Gemini emits pseudo-JSONL `function_call` + `parameter` blocks instead of `function_call_start`, drops a unique enabled server prefix (such as `read_files` / `run_shell`), or outputs multiple drifted blocks in one reply, the extension never executes the malformed JSON and instead offers a single inline retry hint (or automatically re-sends full MCP instructions once under full automation).
+
 ### v0.3.2 (2026-12-15)
 
 - **No more freezing at "Run" on `google:search` or invented tool names.** On AI Studio (Playground & Build/Apps) and Gemini, unknown tool calls now fail fast locally with zero proxy calls, steer built-in search (such as `google:search`) back to the page's native search without resending full MCP instructions on Gemini, and cap automatic retries at 2 rounds per task to prevent loops; clicking **Run** manually still returns once across all three surfaces (including semi-auto mode), while disabled tools and `browser_*` stay strictly blocked. Large paginated MCP servers also load all pages before updating the catalog, and background refreshes no longer interrupt running calls.

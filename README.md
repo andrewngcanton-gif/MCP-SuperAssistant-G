@@ -5,11 +5,15 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> &bull; <a href="README.zh-CN.md">中文</a>
+  <strong>English</strong> &bull; <a href="README.zh-CN.md"><strong>中文文档 / Chinese README</strong></a>
 </p>
 
 <p align="center">
-  Turn your Google AI Studio and Gemini Web subscription into a hands-free local AI coding agent with zero API-billing anxiety—automatically looping through multi-turn read/search code → edit files → run builds/tests → feed results back.
+  Turn your Google AI Studio and Gemini Web subscription into a hands-free local AI coding agent with zero API-billing anxiety.
+</p>
+
+<p align="center">
+  把 Gemini 网页版 / Google AI Studio 订阅变成本地 coding agent：自动读码、改文件、跑构建和测试，不用额外付 API 账单。<a href="README.zh-CN.md">中文安装与使用说明 →</a>
 </p>
 
 <p align="center">
@@ -26,6 +30,7 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 - [Why MCP SuperAssistant G](#why-mcp-superassistant-g)
 - [Comparison](#comparison)
+  - [How is this different from Gemini Agent?](#how-is-this-different-from-gemini-agent)
 - [Install in Chrome](#install-in-chrome)
   - [1. Download the prebuilt extension (recommended)](#1-download-the-prebuilt-extension-recommended)
   - [2. Load the unpacked extension](#2-load-the-unpacked-extension)
@@ -54,6 +59,22 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 | **Reloading or browsing historical chats** | Rely entirely on manual re-sends | Blocks historical replays and remounted old cards; switching chats cancels stale results |
 | **Token & context cost** | Re-send full instructions every turn | Compact instructions + optional RTK compression for verbose CLI outputs |
 | **Localization, AI Studio Build/Apps & setup** | — | ZH/EN UI, AI Studio Build/Apps support, and a `.zip` you can load without building |
+
+### How is this different from Gemini Agent?
+
+Gemini Agent runs in Google's cloud with a fixed model. MCP SuperAssistant G runs in your local Chrome and connects the chat you already use to your local projects. They solve different problems and can be used together.
+
+| | **MCP SuperAssistant G** | Gemini Agent (web) |
+| --- | --- | --- |
+| **Where it runs** | Local Chrome extension + local proxy | Google cloud environment |
+| **Model choice** | Any model available in Gemini Web / AI Studio (incl. AI Studio's per-model quota) | Fixed by Google's agent runtime |
+| **Local project & shell** | Direct access via WebCodex / any local MCP server: read, edit, build, test | No direct access; local files require exposing a local MCP server through a public HTTPS tunnel (e.g. Cloudflare Tunnel) with OAuth |
+| **Local MCP servers** | Any standard MCP server on your machine, no public port, no tunnel, no OAuth | Remote HTTPS MCP connectors only; localhost / stdio cannot connect directly |
+| **Quota** | Your existing Gemini subscription / AI Studio free quota, no separate API bill | Web Gemini usage quota |
+| **Platforms** | Chrome on Windows / macOS / Linux, zero-build `.zip` | Web / mobile / desktop apps, rolling out by region |
+| **Best for** | Local coding loop: read code → edit → run builds/tests → feed results back | Background tasks and Google Workspace (Gmail / Calendar / Drive) |
+
+Antigravity is Google's developer IDE/agent for local projects. MCP SuperAssistant G is for people who prefer working in Gemini Web / AI Studio — reusing that subscription and quota, with any local MCP server, and no tunnel to maintain.
 
 ## Install in Chrome
 
@@ -149,18 +170,16 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## Changelog
 
+### v0.3.3 (2026-12-16)
+
+- **Fixed multi-line array/object JSON parameters being dropped (#16) and prevented code snippets from misfiring.** When a model pretty-prints structured parameters such as `items` across multiple lines (with or without a trailing comma), the extension now preserves native arrays/objects across all supported sites and keeps them intact in **View Raw** instead of dropping the field and hitting `missing required field` errors. At the same time, JSON arrays and JS/TS code blocks that quote or wrap `function_call_start` examples are strictly rejected so code snippets never render or auto-run as live tool cards.
+- **Added Gemini self-healing for drifted `{"type": "function_call"}` blocks (including missing prefixes, missing `function_call_end`, and multi-block replies).** When Gemini emits pseudo-JSONL `function_call` + `parameter` blocks instead of `function_call_start`, drops a unique enabled server prefix (such as `read_files` / `run_shell`), or outputs multiple drifted blocks in one reply, the extension never executes the malformed JSON and instead offers a single inline retry hint (or automatically re-sends full MCP instructions once under full automation).
+
 ### v0.3.2 (2026-12-15)
 
 - **No more freezing at "Run" on `google:search` or invented tool names.** On AI Studio (Playground & Build/Apps) and Gemini, unknown tool calls now fail fast locally with zero proxy calls, steer built-in search (such as `google:search`) back to the page's native search without resending full MCP instructions on Gemini, and cap automatic retries at 2 rounds per task to prevent loops; clicking **Run** manually still returns once across all three surfaces (including semi-auto mode), while disabled tools and `browser_*` stay strictly blocked. Large paginated MCP servers also load all pages before updating the catalog, and background refreshes no longer interrupt running calls.
 - **No more fake spinning `unknown` cards on plain JSON or cut-off streams.** Ordinary JSON snippets and drifted `{"type": "tool_call"}` blocks no longer render as stuck `unknown` loading cards; if a real MCP stream is cut off mid-way, it enters a clean stopped state with a **Raw** toggle button and never executes.
 - **Fixed Gemini Task-mode stalls on `{"tool": ..., "arguments": ...}` and other drifted shorthand blocks.** Gemini format recovery now recognizes `arguments` / `params` / `parameters`, `{name, arguments}`, and `tool_call` drift variants alongside Gemini Task-mode thinking headers and completion footers, recovering automatically instead of freezing with no Run button (while still never executing raw JSON directly).
-
-### v0.3.1 (2026-12-11)
-
-- **Fixed overly aggressive Compact deferral for ordinary MCP servers (#13).** Ordinary MCP tools are now listed directly with required parameter signatures whenever the projected core total is 25 or fewer, preventing write, edit, and search tools from being hidden behind extra `tool_lookup` rounds; above 25, slots are distributed across servers by round-robin while prioritizing diverse operation types.
-- **Added Compact visibility counts and badges in the Tools panel.** In Compact mode, the Tools panel shows direct versus deferred tool counts and marks enabled deferred tools with a `Deferred` badge, clarifying that deferred tools stay enabled and load schemas on demand.
-- **Improved WebCodex prompt guidance and namespace isolation.** Clarified Windows default PowerShell single-quoted here-string usage (with a column-0 closing delimiter), added dynamic `timeout_secs` guidance when `run_shell` defaults to 60s or less, and tightened unqualified-server matching and explicit `webcodex` namespace isolation so ordinary MCP servers are not misclassified for WebCodex or RTK rules.
-- **Clarified length-trimmed core tool notices in mid-chat reminders.** When `Remind` omits core tool names to fit its character budget, it now notes that those tools remain in the initial prompt rather than labeling them as deferred `tool_lookup` tools.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

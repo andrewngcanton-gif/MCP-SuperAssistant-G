@@ -26,6 +26,7 @@
 
 - [为什么选择 MCP SuperAssistant G](#为什么选择-mcp-superassistant-g)
 - [场景对比](#场景对比)
+  - [和 Gemini Agent 有什么区别？](#和-gemini-agent-有什么区别)
 - [在 Chrome 中安装](#在-chrome-中安装)
   - [1. 下载预构建扩展包（推荐）](#1-下载预构建扩展包推荐)
   - [2. 加载已解压的扩展](#2-加载已解压的扩展)
@@ -54,6 +55,22 @@
 | **刷新或浏览历史对话** | 完全依赖手动重发 | 拦截历史回放与旧卡重挂，切换会话即取消旧结果 |
 | **Token 与上下文成本** | 每轮重复发送完整指令 | Compact 精简指令 + 可选 RTK 压缩冗长命令输出 |
 | **本地化、AI Studio Build/Apps 与安装体验** | — | 中英双语界面、支持 AI Studio Build/Apps、下载 `.zip` 免构建加载 |
+
+### 和 Gemini Agent 有什么区别？
+
+Gemini Agent 跑在 Google 云端、模型固定；MCP SuperAssistant G 跑在本地 Chrome 里，把你已经在用的网页对话接上本地项目。两者解决的问题不同，可以一起用。
+
+| | **MCP SuperAssistant G** | Gemini Agent（网页版） |
+| --- | --- | --- |
+| **运行位置** | 本地 Chrome 扩展 + 本地代理 | Google 云端环境 |
+| **模型选择** | Gemini 网页版 / AI Studio 里可选的任意模型，并可用 AI Studio 各模型独立额度 | 由 Google 云端 Agent 固定指定 |
+| **本地项目与 shell** | 通过 WebCodex / 任意本地 MCP 直接读码、改文件、跑构建和测试 | 不能直连；访问本地文件要把本地 MCP 用公网 HTTPS 隧道（如 cf tunnel）暴露出去并配 OAuth |
+| **本地 MCP** | 本机任意标准 MCP server，不开公网端口、不用隧道、不用 OAuth | 只能接远程 HTTPS MCP 连接器，localhost / stdio 不能直连 |
+| **额度** | 已有的 Gemini 订阅 / AI Studio 免费额度，无额外 API 账单 | 网页版 Gemini 额度 |
+| **平台** | Chrome on Windows / macOS / Linux，免 build 的 `.zip` | 网页 / 手机 / 桌面 App，按地区灰度 |
+| **适合场景** | 本地 coding 闭环：读码 → 改码 → 跑构建/测试 → 回传结果 | 后台任务、Google 生态（Gmail / 日历 / Drive） |
+
+Antigravity 是 Google 面向开发者的本地 IDE/agent。MCP SuperAssistant G 面向的是习惯在 Gemini 网页版 / AI Studio 里工作的人：复用这份订阅和额度，接任意本地 MCP，也不用维护隧道。
 
 ## 在 Chrome 中安装
 
@@ -149,18 +166,16 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 更新记录
 
+### v0.3.3（2026-12-16）
+
+- **修复多行数组 / 对象参数被丢弃的问题（#16），并防止普通代码块误执行。** 当模型把 `items` 等数组或对象参数拆成多行书写（无论末尾是否多吐尾逗号）时，全站点现在都能正确保留原生数组/对象类型并完整展示在「查看原文」中，不再丢字段触发 `missing required field` 报错；同时严格拦截顶层 JSON 数组与包裹 `function_call_start` 示例的 JS/TS 代码块，避免普通代码示例被误渲染或误执行。
+- **新增 Gemini `{"type": "function_call"}` 伪 JSONL 格式漂移自愈（含漏前缀、缺结束行与同回复多代码块）。** 当 Gemini 输出 `function_call` + `parameter` 走样调用、漏写唯一已启用工具前缀（如 `read_files` / `run_shell`）或同条回复输出多个漂移块时，扩展绝不直接执行畸形 JSON，而是挂载 1 条行内重试提示并在全自动满足守卫时自动重插一次完整 MCP 指令，不再静默卡死。
+
 ### v0.3.2（2026-12-15）
 
 - **不再因 `google:search` 或编造工具名卡死在「运行」。** 在 AI Studio（Playground / Build Apps）与 Gemini 上，不存在的工具调用会直接本地报错并回传可用工具清单（0 次远端代理调用），对 `google:search` 等网页原生搜索给出专属提示且不在 Gemini 重复塞入完整指令，每任务最多自动纠偏 2 轮防死循环，第 3 轮停在「运行」且三端手动点击「运行」（含半自动模式）均可正常回传，禁用工具与 `browser_*` 继续严格拦截；同时支持大型 MCP 服务端完整翻页拉取工具，后台心跳刷新不再误打断运行中的工具。
 - **普通 JSON 与中途截断流不再冒出转圈的 `unknown` 假卡片。** 普通 JSON 与 `{"type": "tool_call"}` 漂移块不再被误渲染成卡死的 `unknown` 加载卡片；真实 MCP 流式输出中途截断时，清晰进入中断态并提供「查看原文」按钮（0 误执行）。
 - **修复 Gemini 任务模式下 `{"tool": ..., "arguments": ...}` 等格式漂移卡死无提示。** Gemini 格式自愈新增兼容 `arguments` / `params` / `parameters`、`{name, arguments}` 与 `tool_call` 漂移写法，并适配 Task 模式的思考折叠栏与「已完成」状态条，不再静默卡住且无按钮（仍绝不直接执行裸 JSON）。
-
-### v0.3.1（2026-12-11）
-
-- **修复普通 MCP 工具在 Compact 模式下被过度折叠的问题（#13）。** 首轮核心工具总数不超过 25 个时，普通 MCP 服务器的工具将全部直出并附带必填参数签名，避免写入、编辑、搜索等常用工具被截断而额外消耗 `tool_lookup` 轮次；超出 25 个时按服务器轮转分配名额，并优先保留不同操作类型的工具。
-- **Tools 面板新增 Compact 直出与延迟状态提示。** 在 Compact 模式下显示当前直出与延迟加载的工具数量，并为已启用但延迟的工具标注 `延迟` / `Deferred` 角标，同时说明延迟工具仍保持启用、可按需加载参数。
-- **完善 WebCodex 提示词与命名空间隔离。** 明确 Windows 默认 PowerShell 下使用单引号 here-string（结束符顶格）写文件或管道执行；当 `run_shell` 默认超时不超过 60 秒时动态提示传入更大的 `timeout_secs`；收紧无前缀服务识别与显式 `webcodex` 命名空间隔离，避免普通 MCP 被误套用 WebCodex 或 RTK 规则。
-- **优化长对话 Reminder 的裁剪文案。** 当 `Remind` 因字符上限省略部分核心工具名称时，明确提示这些工具仍在首轮指令中、可直接调用，不再误标为需经 `tool_lookup` 查找的延迟工具。
 
 > 更早版本的更新说明见 [完整更新记录（CHANGELOG.md）](CHANGELOG.md)，深度定制说明见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)。
 

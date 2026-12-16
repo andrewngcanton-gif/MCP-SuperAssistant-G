@@ -81,6 +81,7 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | v0.2.8 · Gemini 可信 400 分类与完整指令/简写自愈 | 仅在真实工具调用边界分类未知工具、`-32602` 与携带 `-32602` 的 Streamable HTTP `400`（排除 `browser_*`、无关 400 与文本启发式），经 `WeakMap` 私有授权在 Gemini 全自动下每条失败链最多补发一次完整指令；裸 `{"tool", "args"}` 简写块独立触发行内重试与条件自动补发，绝不执行裸 JSON。 | [后台错误分类单测]、[SDK 错误元数据单测]、[错误传播 DOM]、[Gemini DOM] 中的 `Gemini shorthand`、`unknown-tool batch merges`、`invalid-params result merges`、`unrelated 400`、`manual recovery` |
 | v0.2.9 · 120s 分层超时、`<system>` 防误折叠与 Gemini 多语言控件/气泡修复 | 单次调用 120s + 8s 探活 + 133s IPC 桥 + 138s 队列兜底，仅 `ipc_undelivered` 重试一次且超时/400 不误判断连；字面 `<system>` 与引用 `</function_result>` 不误折叠或截断；Gemini 控件按图标与输入容器作用域跨语种识别、保留多段草稿并末尾追加芯片，纯指令/提醒气泡去重并还原换行。 | [工具超时单测]、[桥接重试单测]、[错误传播 DOM]、[Gemini DOM] 中的 `mentioning <system>`、`non-EN/ZH locales`、`icon-based Stop`、`Quill <p>-split`、`Out-of-composer`、`nested wrapper`、`appends chip payload` |
 | v0.3.0 · Ubuntu / Linux Chrome 支持、独立启动脚本与双端发布 CI | Linux 独立启动脚本 `start-mcp-webcodex-linux.mjs`（与 Windows/macOS 共享脚本隔离）支持 XDG 配置发现、`lsof`/`ss -ltnp` 回环优先端口识别、`systemd --user` 安装与重装重启及 `~/.local/bin` PATH；本地 SSE MCP 验收工具加载真实发布 `.zip` 并按 Chromium 扩展 ID 匹配目标扩展；DOM 测试器适配 Linux 无沙箱参数与早退诊断；Release 工作流新增 `ubuntu-24.04` 验证门禁。 | [Linux 启动脚本单测]、[Linux 本地 SSE 服务单测]、[Linux 扩展验收脚本] |
+| v0.3.3 · 共享 JSONL 记录读取与 Gemini 伪 JSONL 漂移恢复（Issue #16） | 新增纯函数 Layer 1 记录读取器（字符串感知多行扫描 + 严格优先与单尾逗号限定修复，不扩展 JSON5），Layer 2 全宿主保留跨行数组/对象参数原生类型、通过 `stripProtocolBlockWrappers` + `hasUnexpectedText` 严格拒收顶层 JSON 数组与 JS/TS 代码块并去重 `components.ts` 2 处提取；Layer 3 仅在 Gemini 识别 `type: "function_call"` 伪 JSONL 漂移、收紧命名空间分隔符唯一裸名后缀推断、解耦提示条去重与多块自动恢复重评估，始终保持 0 执行。 | [JSON 记录读取单测]、[JSONL 解析单测] 中的 `Issue #16` / `type="function_call"` / `P1 regression`、[Gemini 简写单测] 中的 `pseudo-JSONL` / `resolveDriftToolMatch`、[Gemini DOM] 中的 `Issue #16` / `pseudo-JSONL` / `multi-block drift`、[Playground DOM] 中的 `Issue #16` |
 | v0.3.2 · 未知工具本地自愈、原子翻页、三态流式回滚与 Gemini 格式漂移恢复 | 三款 MCP 插件原子翻页收集完整 `tools/list`；三宿主（Playground / Build Apps / Gemini）对确认未知工具走本地零 RPC 自愈（同回复多卡合批 1 轮、每任务上限 2 轮，第 3 轮停在「▶ 运行」且支持严格 `event?.isTrusted === true` 可信手动运行与半自动模式，禁用真工具/`browser_*`/`Disable All`/历史卡/合成点击严格拦截；`google:search` 等原生搜索给出专属提示且不在 Gemini 触发完整指令补发）；`tool.store`/`mcp-client`/`useMcpCommunication` 统一由 `McpClient` 维护 fail-closed 目录信任；`confirmed_mcp` 三态流式检测与误判回滚、截断卡 `.raw-toggle` 查看原文；Gemini 简写恢复支持 `tool_call`、`arguments`/`params`/`parameters`、`{name, arguments}`、`status-footer` 与 `model-thoughts`（共享 `mightBeGeminiShorthandText` 前置过滤）。 | [翻页单测]、[未知工具策略单测]、[目录状态单测]、[元工具单测]、[提示词单测]、[JSONL 解析单测]、[Gemini 简写单测]、[Playground DOM] 中的 `Plan B:`、[Apps DOM] 中的 `Plan B Apps:`、[Gemini DOM] 中的 `Plan B Gemini:` / `tool_call` / `model-thoughts`、[ChatGPT DOM] 中的 `unknown tool local error`、[错误传播 DOM] 中的 `stale getAvailableTools` |
 | v0.3.1 · 普通 MCP Compact 分区修复（#13）、Tools 延迟可见性与 WebCodex 提示词隔离 | 投影核心总量 ≤25 时普通 MCP 全量直出，超预算时按服务器轮转与操作多样性（含 `camelCase`）分配，WebCodex/Browser 延迟工具不占普通预算；WebCodex ≤5 归普通分配且无白名单时保底选 5 个；Reminder 区分省略核心名与延迟工具；Tools 面板同源展示直出/延迟计数与角标；补充 PowerShell 单引号 here-string、≤60s 短超时动态 `timeout_secs` 提示与显式 `webcodex` 命名空间隔离。 | [提示词单测] 中的 `Issue #13`、`WebCodex 17 + filesystem 16`、`>25 ordinary tools`、`camelCase operation names`、`small WebCodex subsets`、`large non-whitelist WebCodex`、`reminder omits over-budget core names`、`summarizeCompactToolVisibility`、`short default timeout`、`non-WebCodex isolation`；[元工具单测]；`packages/shared/tests/i18n.test.ts` |
 | 2026-12-12 · custom 自动化覆盖补齐 | Tools 面板的 Compact 计数/延迟角标/勾选与 Full/Compact、搜索/分组投影保持同源；InstructionManager 的真实文件导入（禁用态、非法 JSON、缺字段、超大元数据、读取失败、同文件重选）与 Blob 导出/再导入；Windows 根目录计划任务的查询/注册/启动/卸载、运行中/排队冲突先于写入中止、dry-run 只提示、特殊字符路径不展开；本地混合 34 工具（16 filesystem + `commands.run_process` + 17 WebCodex）经生产提示词、`tool_lookup`/`get_tool_schema` 与 JSONL 解析执行核心工具和延迟工具各 1 次。 | [AvailableTools DOM]、[自定义指令管理 DOM]、[Windows 计划任务 CLI 单测]、[混合工具 MCP 集成] |
@@ -98,6 +99,7 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 [未知工具策略单测]: ../pages/content/src/render_prescript/src/recovery/unknownToolPolicy.test.ts
 [目录状态单测]: ../pages/content/src/stores/toolStoreUnknownCatalog.test.ts
 [元工具单测]: ../pages/content/src/core/metaTools.test.ts
+[JSON 记录读取单测]: ../pages/content/src/render_prescript/src/parser/jsonRecordReader.test.ts
 [JSONL 解析单测]: ../pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
 [Gemini 简写单测]: ../pages/content/src/render_prescript/src/recovery/geminiShorthandRecovery.test.ts
 [许可证单测]: ../scripts/licenses/generate-third-party-notices.test.ts
@@ -122,6 +124,19 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.3（2026-12-16）
+
+- 隔离 worktree：`D:\winProjects\MCP-SuperAssistant-G-jsonl-drift`（分支 `fix/jsonl-reader-and-drift-recovery`，基线 `origin/custom` `e827b2a`，主目录 `feat/google-ai-mode` 未改动）。
+- 本机构建与自动化回归验证（Windows 11）：
+  - 构建与类型检查：`pnpm build` 13/13 通过（`dist/manifest.json` 版本 `0.3.3`，`dist/THIRD_PARTY_NOTICES.txt` 通过字节一致性校验）；`pnpm type-check` 11/11 通过；禁改边界核查确认未触碰 `mutationObserver.ts`、`automation.service.ts`、`gemini-shorthand-recovery.service.ts`、`geminiRecoveryBudget.ts`、`unknownToolPolicy.ts`、各 `turnGate`、`mcp-client.ts`、`tool.store.ts`、`instructionGeneratorCompact.ts`、`chrome-extension/src/` 与 `packages/shared/`。
+  - 单元测试：`pnpm test:unit` **235 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例），包含新增 `jsonRecordReader.test.ts`（5/5）及扩展后的 `jsonFunctionParser.test.ts`（15/15，含 P1 顶层 JSON 数组与 JS/TS 代码块负向）、`geminiShorthandRecovery.test.ts`（8/8）。
+  - 无头 Chrome DOM 集成测试：9 个套件共 **186 / 186 全部通过**（`aistudio.test.ts` 23/23、`aistudio-apps.test.ts` 18/18、`gemini.test.ts` 104/104、`chatgpt.test.ts` 11/11，其余 5 个套件 30/30；双架构师独立复跑覆盖 AI Studio、Gemini 与 ChatGPT 套件）。
+- 实机 Chrome 网页验证（Windows 11 Chrome + WebCodex）：
+  - **AI Studio Playground**：连续两轮自动执行与回传通过（`webcodex.list_projects` → 跨多行带尾逗号 `items` 的 `webcodex.read_files` 正常读取无 `missing required field`，卡片「查看原文」保留完整 `items`）。
+  - **Gemini Web**：Issue #16 多行带尾逗号 `read_files` 自动执行与回传通过；双代码块 `type: "function_call"` + 裸名（`read_files` / `run_shell`）+ 缺 `function_call_end` 漂移实现 0 卡片 / 0 执行并自动重插 1 次完整 MCP 指令恢复；关闭 Auto Execute 时的单条行内手动提示条与点击重插验证通过；P1 负向（TS 单引号数组包裹 `function_call_start`）0 卡片 / 0 执行验证通过；`google:search` 1ms 本地快失败不触发完整指令重插冒烟通过，随后真实多轮任务运行正常。
+- 尚未实测范围：
+  - AI Studio Build / Apps、ChatGPT、Firefox、macOS / Linux 实机页面以及双块流式竞态实机时序本次未在真实浏览器复测（上述范围未触碰自动化门禁，由对应无头 Chrome DOM / 单测套件回归覆盖，macOS / Ubuntu / Windows CI 将随 `v0.3.3` 标签自动执行）。
 
 ### v0.3.2（2026-12-15）
 

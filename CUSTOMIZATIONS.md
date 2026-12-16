@@ -53,6 +53,20 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.3（2026-12-16）
+
+- **三层共享 JSONL 记录读取与协议加固（Issue #16，全宿主生效）：**
+  - **Layer 1 · 纯函数记录读取器（`pages/content/src/render_prescript/src/parser/jsonRecordReader.ts`）**：新增零依赖、零 DOM 的顶层 `{...}` 扫描器（`readJsonObjectRecords()`、`parseJsonObjectLenient()`、`stripTrailingCommasOutsideStrings()`），统一支持紧凑单行、换行分隔与多行展开对象/数组（含 `"value": [\n  {...}\n]}`），严格遵循字符串引号与转义语义。严格 `JSON.parse` 优先，仅在失败后于双引号字符串外做限定单尾逗号修复（显式拒收 JSON5 注释、单引号及 `[1,,]` / `[,]` 双/空逗号），原样返回 `records`（`raw`/`parsed`/`error`/`repairedTrailingComma`）、`trailingFragment`、`hasUnexpectedText` 与 `leadingText`，绝不静默丢弃杂文本。
+  - **Layer 2 · 协议层（`jsonFunctionParser.ts` + `components.ts` 去重）**：将 `normalizeJSONLines()`、`splitJSONFunctionSegments()`、`analyzeJSONSegment()`、`containsJSONFunctionCalls()`、`extractJSONFunctionInfo()`、`extractJSONParameters()` 与 `isJSONFunctionStreaming()` 统一收口到 Layer 1（移除不感知字符串的 `reconstructJSONObjects()`）。`extractJSONParameters()` 保留跨行与尾逗号参数的原生 `Array` / `Object` / 标量类型，同时保留 Pass 2 正则兜底仅作用于解析失败记录（如未转义正则反斜杠）与流式残片；`extractJSONObjects()` 同步接入尾逗号安全兜底，保证「查看原文」完整保留 `items`。新增 `stripProtocolBlockWrappers()`（收紧 `stripLocalizedPartialPrefix()` 禁字符集为 `/[;=()\[\]"\',`]/`，仅剥离块首受限 UI/语言前缀与块尾可选 `` ``` ``），移除 `containsJSONFunctionCalls()` Priority 4 的盲目 `extractJSONObjects()` 抽壳，并在 `containsJSONFunctionCalls()`、`normalizeJSONLines()` / `splitJSONFunctionSegments()` 中统一按 `read.hasUnexpectedText` 拒收顶层 JSON 数组与包裹 `function_call_start` 示例的 JS/TS 代码块。`components.ts` 的 `addExecuteButton()`（`call_id`）与 `extractFunctionName()` 两处手写 `split('\n')` 改为复用 `extractJSONFunctionInfo()`。
+- **Layer 3 · Gemini 伪 JSONL 格式漂移自愈与多块重扫修复（仅 Gemini）：**
+  - 扩展 `pages/content/src/render_prescript/src/recovery/geminiShorthandRecovery.ts` 消费 `readJsonObjectRecords()` 的严格整块结果（要求 `records.length > 0 && !hasUnexpectedText && trailingFragment === null && 全部解析成功`），明确区分流式未闭合 JSON 残片（拒收）与结构闭合但仅缺 `function_call_end` 的 `type: "function_call"` + `parameter` / `description` / 可选 `function_call_end` 序列（生成结束后识别为 0 执行漂移；混入 `function_call_start`、头对象携带 `args` 等额外键或未知 `type` 一律拒收）。
+  - 新增 `resolveDriftToolMatch()`：精确工具名优先；裸名后缀推断仅在命名空间分隔符边界（`.`、`:`、`/`、`__`）匹配当前已启用目录中的唯一项，且限定于强协议漂移（`tool_call` 或带 `parameter` / `description` / `function_call_end` 后续记录的 `function_call`，排除 2 键裸简写与单行裸名 `function_call`）。
+  - 在 `scanGeminiShorthandRecovery()` 中将提示条去重（`handledResponses`）与自动恢复重评估解耦，解决同回复多漂移块时第 1 块建完提示条后第 2 块流完不再评估自动恢复的早退缺口；在 `maybeRequestAutomaticRetry()` 中将 `getGeminiToolResultSent`、`autoAttemptToken`、`canAutoRecover`、`trustedSendMatches` 等 O(1) 守卫提前到 `isGeminiShorthandOnlyResponse()` 之前，避免持久提示条重扫时重复 `cloneNode(true)`。
+  - 仅原地更新共享预过滤 `mightBeGeminiShorthandText()`；`mutationObserver.ts`、`automation.service.ts`、`gemini-shorthand-recovery.service.ts`、`geminiRecoveryBudget.ts`、`unknownToolPolicy.ts`、各宿主 `turnGate`、`mcp-client.ts`、`tool.store.ts`、`instructionGeneratorCompact.ts`、`chrome-extension/src/` 与 `packages/shared/` 全程保持零改动。
+- **回归测试覆盖与 README 更新：**
+  - 新增 `jsonRecordReader.test.ts`（5 项，接入 `package.json` `test:unit`），扩展 `jsonFunctionParser.test.ts`（15 项，覆盖 Issue #16 无/有尾逗号跨行数组、多行对象与调用头、Priority 3/4 顶层 JSON 数组与 JS/TS 代码块负向及 Markdown/本地化前缀）、`geminiShorthandRecovery.test.ts`（8 项，覆盖伪 JSONL 漂移与 `resolveDriftToolMatch()`）、`scripts/dom-tests/gemini.test.ts`（104 项，覆盖 Issue #16 端到端、双块裸名漂移、多块早退重扫、手动可信点击及禁用/重名负向）以及 `scripts/dom-tests/aistudio.test.ts`（23 项，覆盖 Issue #16 Playground 端到端与 `function_call` 负向）。
+  - 在 `README.md` / `README.zh-CN.md` 补充中英双语「和 Gemini Agent 的定位对比」表格，并优化英文默认 `README.md` 首屏居中双语入口。
+
 ### v0.3.2（2026-12-15）
 
 - **未知工具本地零 RPC 自愈、原子 `tools/list` 翻页与三端可信手动「运行」（Plan B）：**
