@@ -67,7 +67,7 @@ Gemini Agent runs in Google's cloud with a fixed model. MCP SuperAssistant G run
 | | **MCP SuperAssistant G** | Gemini Agent (web) |
 | --- | --- | --- |
 | **Where it runs** | Local Chrome extension + local proxy | Google cloud environment |
-| **Model choice** | Any model available in Gemini Web / AI Studio (incl. AI Studio's per-model quota) | Fixed by Google's agent runtime |
+| **Model choice** | Any model available in Gemini Web / AI Studio (currently e.g. Neon, Carbon), incl. AI Studio's per-model quota | Fixed by Google's agent runtime (currently Hydrogen) |
 | **Local project & shell** | Direct access via WebCodex / any local MCP server: read, edit, build, test | No direct access; local files require exposing a local MCP server through a public HTTPS tunnel (e.g. Cloudflare Tunnel) with OAuth |
 | **Local MCP servers** | Any standard MCP server on your machine, no public port, no tunnel, no OAuth | Remote HTTPS MCP connectors only; localhost / stdio cannot connect directly |
 | **Quota** | Your existing Gemini subscription / AI Studio free quota, no separate API bill | Web Gemini usage quota |

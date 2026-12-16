@@ -63,7 +63,7 @@ Gemini Agent 跑在 Google 云端、模型固定；MCP SuperAssistant G 跑在�
 | | **MCP SuperAssistant G** | Gemini Agent（网页版） |
 | --- | --- | --- |
 | **运行位置** | 本地 Chrome 扩展 + 本地代理 | Google 云端环境 |
-| **模型选择** | Gemini 网页版 / AI Studio 里可选的任意模型，并可用 AI Studio 各模型独立额度 | 由 Google 云端 Agent 固定指定 |
+| **模型选择** | Gemini 网页版 / AI Studio 里可选的任意模型（目前如 Neon、Carbon），并可用 AI Studio 各模型独立额度 | 由 Google 云端 Agent 固定指定（目前为 Hydrogen） |
 | **本地项目与 shell** | 通过 WebCodex / 任意本地 MCP 直接读码、改文件、跑构建和测试 | 不能直连；访问本地文件要把本地 MCP 用公网 HTTPS 隧道（如 cf tunnel）暴露出去并配 OAuth |
 | **本地 MCP** | 本机任意标准 MCP server，不开公网端口、不用隧道、不用 OAuth | 只能接远程 HTTPS MCP 连接器，localhost / stdio 不能直连 |
 | **额度** | 已有的 Gemini 订阅 / AI Studio 免费额度，无额外 API 账单 | 网页版 Gemini 额度 |
