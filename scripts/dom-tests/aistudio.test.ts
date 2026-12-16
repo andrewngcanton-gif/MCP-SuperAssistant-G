@@ -1846,6 +1846,79 @@ async function main() {
     }
   });
 
+  // Issue #16: AI Studio Playground multi-line array (trailing comma) + multi-line function_call_start + function_call negative
+  await runTest('Issue #16: AI Studio Playground parses multi-line function_call_start & trailing-comma array items, and rejects function_call drift', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/prompts/issue16-playground');
+    const page = mountAistudioDom();
+    setupStoresAndAdapter();
+    useConnectionStore.setState(state => ({ ...state, status: 'connected' }));
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [
+        { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+      ],
+      enabledTools: new Set(['webcodex.read_files']),
+      catalogListVerified: true,
+      enablementLoadedOk: true,
+      isRefreshingCatalog: false,
+      isLoadingEnablement: false,
+    }));
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    const calls: Array<{ name: string; args: any }> = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string, args: any) => {
+        calls.push({ name, args });
+        return `AISTUDIO_ITEMS:${Array.isArray(args?.items) ? args.items.length : 'NOT_ARRAY'}`;
+      },
+    };
+
+    submitPrompt(page, 'Read two files');
+    page.appendUserTurn('i16-u1', 'Read two files');
+    const { block: m1 } = page.appendModelTurn('i16-m1', '');
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-block-id', 'i16-multiline-call');
+    pre.textContent = [
+      '{',
+      '  "type": "function_call_start",',
+      '  "name": "webcodex.read_files",',
+      '  "call_id": 77,',
+      '}',
+      '{"type": "parameter", "key": "project", "value": "~p8"}',
+      '{"type": "parameter", "key": "items", "value": [',
+      '  {"path": "src/one.ts", "start_line": 1, "limit": 100},',
+      '  {"path": "src/two.ts", "start_line": 1, "limit": 200},',
+      ']}',
+      '{"type": "function_call_end", "call_id": 77}',
+    ].join('\n');
+    m1.replaceWith(pre);
+
+    assert(renderFunctionCall(pre, { current: false }) === true, 'AI Studio multi-line card must render');
+    await waitFor(() => page.sentMessages.length >= 2, 7000, 'AI Studio multi-line tool result must submit');
+    await sleep(300);
+    assert(calls.length === 1, `expected 1 tool call, got ${calls.length}`);
+    assert(calls[0].name === 'webcodex.read_files', `expected webcodex.read_files, got ${calls[0].name}`);
+    assert(Array.isArray(calls[0].args?.items) && calls[0].args.items.length === 2, 'items must be native Array(2)');
+    assert(page.sentMessages.length === 2, `expected 2 total messages (prompt + 1 result), got ${page.sentMessages.length}`);
+    assert(page.sentMessages[1].includes('call_id="77"') && page.sentMessages[1].includes('AISTUDIO_ITEMS:2'), 'submitted result must preserve call_id 77 and array count');
+
+    // Negative: type="function_call" malformed drift on AI Studio -> 0 cards, 0 calls, 0 Gemini recovery hints
+    const { block: m2 } = page.appendModelTurn('i16-m2', '');
+    const badPre = document.createElement('pre');
+    badPre.textContent = [
+      '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+      '{"type": "parameter", "key": "project", "value": "~p8"}',
+    ].join('\n');
+    m2.replaceWith(badPre);
+    assert(renderFunctionCall(badPre, { current: false }) === false, 'function_call drift must not render as a card on AI Studio');
+    await sleep(500);
+    assert(calls.length === 1, 'function_call drift must make 0 tool calls on AI Studio');
+    assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'AI Studio must never show Gemini shorthand recovery hint');
+  });
+
   Date.now = realDateNow;
   window.__testResults = results;
   window.__testsDone = true;

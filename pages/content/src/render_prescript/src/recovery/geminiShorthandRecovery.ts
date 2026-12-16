@@ -22,6 +22,7 @@ import { getKnownAdvertisedToolNames } from '../utils/metaToolNames';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 import { canAutoRecover, consumeAutoRecovery } from './geminiRecoveryBudget';
 import { requestGeminiRecovery } from './geminiRecoveryBridge';
+import { readJsonObjectRecords, type JsonRecordEntry } from '../parser/jsonRecordReader';
 
 const logger = createLogger('GeminiShorthandRecovery');
 
@@ -33,8 +34,10 @@ const HINT_STATE_FAILED = 'failed';
 export interface GeminiShorthandCall {
   tool: string;
   args: Record<string, unknown>;
-  kind: 'bare' | 'tool_call';
+  kind: 'bare' | 'tool_call' | 'function_call';
   id?: string | number;
+  /** Only used when kind === 'function_call': true if followed by parameter / description / function_call_end */
+  hasProtocolFollowUp?: boolean;
 }
 
 export interface GeminiShorthandMatch {
@@ -91,12 +94,15 @@ const NAME_ARGS_KEYS = ['args', 'arguments'] as const;
 /** Cheap pre-filter shared with mutationObserver so candidate blocks stay in sync with the parser. */
 export const mightBeGeminiShorthandText = (text: string): boolean => {
   if (text.includes('"tool"')) {
+    if (text.includes('"type"') && text.includes('"function_call"')) return true;
     return TOOL_ARGS_KEYS.some(k => text.includes(`"${k}"`));
   }
   if (text.includes('"name"')) {
-    return text.includes('"type"')
-      ? TOOL_ARGS_KEYS.some(k => text.includes(`"${k}"`))
-      : NAME_ARGS_KEYS.some(k => text.includes(`"${k}"`));
+    if (text.includes('"type"')) {
+      if (text.includes('"function_call"')) return true;
+      return TOOL_ARGS_KEYS.some(k => text.includes(`"${k}"`));
+    }
+    return NAME_ARGS_KEYS.some(k => text.includes(`"${k}"`));
   }
   return false;
 };
@@ -163,60 +169,122 @@ const parseSingleShorthandRecord = (parsed: unknown): GeminiShorthandCall | null
   return null;
 };
 
+const isValidDriftId = (id: unknown): id is string | number =>
+  (typeof id === 'string' && id.trim().length > 0) || (typeof id === 'number' && Number.isFinite(id));
+
+const normalizeDriftId = (id: string | number): string | number => (typeof id === 'string' ? id.trim() : id);
+
 /**
- * String-aware top-level `{...}` sequence parser for Gemini shorthand/tool_call drift blocks.
- * Supports compact JSONL, multi-line pretty-printed objects, and strings containing `{}`/`"`/`\r?\n`.
+ * Parse pseudo-JSONL drift blocks using `type: "function_call"` + `parameter`/`description`/`function_call_end`.
+ * Rejects any block containing `function_call_start`, unknown types, or extra keys (such as `args`).
+ */
+const parsePseudoJsonlDrift = (records: readonly JsonRecordEntry[]): GeminiShorthandCall[] | null => {
+  if (records.length === 0) return null;
+  if (records.some(r => r.parsed?.type === 'function_call_start')) return null;
+  if (records[0].parsed?.type !== 'function_call') return null;
+
+  const calls: GeminiShorthandCall[] = [];
+  let current: GeminiShorthandCall | null = null;
+
+  for (const entry of records) {
+    const rec = entry.parsed;
+    if (!rec) return null;
+    const keys = Object.keys(rec);
+    const type = rec.type;
+
+    if (type === 'function_call') {
+      const hasName = keys.includes('name');
+      const hasTool = keys.includes('tool');
+      if (hasName === hasTool) return null;
+      const toolKey = hasName ? 'name' : 'tool';
+      const rawTool = rec[toolKey];
+      if (typeof rawTool !== 'string' || rawTool.trim().length === 0) return null;
+
+      const hasCallId = keys.includes('call_id');
+      const hasId = keys.includes('id');
+      if (hasCallId && hasId) return null;
+      const idKey = hasCallId ? 'call_id' : hasId ? 'id' : null;
+      let id: string | number | undefined;
+      if (idKey) {
+        if (!isValidDriftId(rec[idKey])) return null;
+        id = normalizeDriftId(rec[idKey] as string | number);
+      }
+
+      const expectedKeyCount = 2 + (idKey ? 1 : 0);
+      if (keys.length !== expectedKeyCount) return null;
+
+      current = {
+        tool: rawTool.trim(),
+        args: {},
+        kind: 'function_call',
+        hasProtocolFollowUp: false,
+        ...(id !== undefined ? { id } : {}),
+      };
+      calls.push(current);
+      continue;
+    }
+
+    if (!current) return null;
+
+    if (type === 'description') {
+      if (typeof rec.text !== 'string') return null;
+      const hasCallId = keys.includes('call_id');
+      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
+      if (keys.length !== (hasCallId ? 3 : 2)) return null;
+      current.hasProtocolFollowUp = true;
+      continue;
+    }
+
+    if (type === 'parameter') {
+      if (typeof rec.key !== 'string' || rec.key.trim().length === 0) return null;
+      if (!Object.prototype.hasOwnProperty.call(rec, 'value')) return null;
+      const hasCallId = keys.includes('call_id');
+      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
+      if (keys.length !== (hasCallId ? 4 : 3)) return null;
+      current.args[rec.key] = rec.value;
+      current.hasProtocolFollowUp = true;
+      continue;
+    }
+
+    if (type === 'function_call_end') {
+      const hasCallId = keys.includes('call_id');
+      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
+      if (keys.length !== (hasCallId ? 2 : 1)) return null;
+      current.hasProtocolFollowUp = true;
+      current = null;
+      continue;
+    }
+
+    return null;
+  }
+
+  return calls.length >= 1 ? calls : null;
+};
+
+/**
+ * Strict whole-block parser for Gemini shorthand / tool_call / pseudo-JSONL function_call drift blocks.
+ * Consumes Layer 1 readJsonObjectRecords and rejects any unexpected text, trailing unclosed fragment, or parse error.
  */
 export const parseGeminiShorthandBlock = (text: string): GeminiShorthandCall[] | null => {
+  const read = readJsonObjectRecords(text);
+  if (
+    read.records.length === 0 ||
+    read.hasUnexpectedText ||
+    read.trailingFragment !== null ||
+    read.records.some(r => !r.parsed || r.error !== null)
+  ) {
+    return null;
+  }
+
+  if (read.records[0].parsed?.type === 'function_call') {
+    return parsePseudoJsonlDrift(read.records);
+  }
+
   const calls: GeminiShorthandCall[] = [];
-  let i = 0;
-  const len = text.length;
-
-  while (i < len) {
-    while (i < len && /\s/.test(text[i])) i++;
-    if (i >= len) break;
-    if (text[i] !== '{') return null;
-
-    let depth = 0;
-    let inString = false;
-    let escapeNext = false;
-    let end = -1;
-    for (let j = i; j < len; j++) {
-      const ch = text[j];
-      if (inString) {
-        if (escapeNext) {
-          escapeNext = false;
-        } else if (ch === '\\') {
-          escapeNext = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === '{') {
-        depth++;
-      } else if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          end = j;
-          break;
-        }
-      }
-    }
-    if (end === -1) return null;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text.slice(i, end + 1));
-    } catch {
-      return null;
-    }
-    const call = parseSingleShorthandRecord(parsed);
+  for (const entry of read.records) {
+    const call = parseSingleShorthandRecord(entry.parsed);
     if (!call) return null;
     calls.push(call);
-    i = end + 1;
   }
 
   return calls.length >= 1 ? calls : null;
@@ -242,8 +310,36 @@ const enabledTools = (): string[] => {
   return Array.isArray(enabled) ? enabled : [];
 };
 
-const isKnownTool = (tool: string): boolean => advertisedTools().includes(tool);
-const isEnabledTool = (tool: string): boolean => enabledTools().includes(tool);
+const NAMESPACE_SEPARATORS = ['.', ':', '/', '__'] as const;
+
+/**
+ * Resolve a drift call's tool name against advertised & enabled tools.
+ * Exact match always wins. Bare-name suffix inference is restricted to strong protocol drift
+ * (`tool_call` or `function_call` with protocol follow-up records) and requires a unique enabled match
+ * on a namespace separator boundary.
+ */
+export const resolveDriftToolMatch = (
+  call: Pick<GeminiShorthandCall, 'tool' | 'kind' | 'hasProtocolFollowUp'>,
+  advertised: readonly string[],
+  enabled: readonly string[],
+): { matchedTool: string; isEnabled: boolean } | null => {
+  if (advertised.includes(call.tool) || enabled.includes(call.tool)) {
+    return { matchedTool: call.tool, isEnabled: enabled.includes(call.tool) };
+  }
+
+  const allowBareInference =
+    call.kind === 'tool_call' || (call.kind === 'function_call' && call.hasProtocolFollowUp === true);
+  if (!allowBareInference) return null;
+
+  if (NAMESPACE_SEPARATORS.some(sep => call.tool.includes(sep))) return null;
+
+  const matches = enabled.filter(fullName =>
+    NAMESPACE_SEPARATORS.some(sep => fullName.endsWith(`${sep}${call.tool}`)),
+  );
+  if (matches.length !== 1) return null;
+
+  return { matchedTool: matches[0], isEnabled: true };
+};
 
 const lastModelResponse = (): Element | null => {
   const responses = document.querySelectorAll('model-response');
@@ -264,13 +360,13 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
   if (response.querySelector('.function-block')) return false;
   const pres = countTopLevelPres(response);
   if (pres.length === 0 || !pres.includes(pre)) return false;
-  let sawKnownTool = false;
+  const advertised = advertisedTools();
+  const enabled = enabledTools();
   for (const candidate of pres) {
     const calls = parseGeminiShorthandBlock(candidate.textContent || '');
     if (!calls || calls.length === 0) return false;
-    if (calls.some(c => isKnownTool(c.tool))) sawKnownTool = true;
+    if (!calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return false;
   }
-  if (!sawKnownTool) return false;
 
   const clone = response.cloneNode(true) as Element;
   clone
@@ -335,7 +431,9 @@ const findMatch = (element: HTMLElement): GeminiShorthandMatch | null => {
 
   const calls = parseGeminiShorthandBlock(element.textContent || '');
   if (!calls || calls.length === 0) return null;
-  if (!calls.every(c => isKnownTool(c.tool))) return null;
+  const advertised = advertisedTools();
+  const enabled = enabledTools();
+  if (!calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return null;
   return { pre: element, response, calls, tool: calls[0].tool, args: calls[0].args };
 };
 
@@ -441,6 +539,11 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
   if (!hint || autoInFlight) return;
   if (!automationFullyOn()) return;
   if (hasVisibleGeminiStopControl()) return;
+  const sent = getGeminiToolResultSent();
+  if (!sent || autoAttemptToken === sent.token) return; // one repair per real tool result
+  const sessionId = getCurrentConversationSessionId();
+  if (!canAutoRecover(sessionId)) return; // one automatic full-instructions retry per failure chain
+  if (!trustedSendMatches()) return;
   if (!isGeminiShorthandOnlyResponse(match.response, match.pre)) return;
   const allCalls: GeminiShorthandCall[] = [];
   for (const candidate of countTopLevelPres(match.response)) {
@@ -448,18 +551,15 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
     if (!parsed || parsed.length === 0) return;
     allCalls.push(...parsed);
   }
+  const advertised = advertisedTools();
+  const enabled = enabledTools();
   if (
     allCalls.length === 0 ||
-    !match.calls.every(c => isEnabledTool(c.tool)) ||
-    !allCalls.every(c => isEnabledTool(c.tool))
+    !match.calls.every(c => resolveDriftToolMatch(c, advertised, enabled)?.isEnabled === true) ||
+    !allCalls.every(c => resolveDriftToolMatch(c, advertised, enabled)?.isEnabled === true)
   ) {
     return;
   }
-  const sent = getGeminiToolResultSent();
-  if (!sent || !trustedSendMatches()) return;
-  if (autoAttemptToken === sent.token) return; // one repair per real tool result
-  const sessionId = getCurrentConversationSessionId();
-  if (!canAutoRecover(sessionId)) return; // one automatic full-instructions retry per failure chain
 
   autoAttemptToken = sent.token;
   autoInFlight = true;
@@ -473,16 +573,18 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
  */
 export const scanGeminiShorthandRecovery = (element: HTMLElement): void => {
   if (!isGeminiHost()) return;
-  const response = element.closest('model-response');
-  if (response && (response.querySelector(`[${SHORTHAND_HINT_ATTR}]`) || handledResponses.has(response))) return;
   if (hasVisibleGeminiStopControl()) {
     if (parseGeminiShorthandBlock(element.textContent || '')) scheduleIdleRescan();
     return;
   }
   const match = findMatch(element);
   if (!match) return;
-  const hint = ensureHint(match);
-  maybeRequestAutomaticRetry(match, hint);
+  const existingHint = match.response.querySelector<HTMLElement>(`[${SHORTHAND_HINT_ATTR}]`);
+  if (!existingHint && handledResponses.has(match.response)) return;
+  const hint = existingHint ?? ensureHint(match);
+  if (hint && hint.getAttribute('data-state') !== HINT_STATE_SENDING) {
+    maybeRequestAutomaticRetry(match, hint);
+  }
 };
 
 if (typeof document !== 'undefined' && !(document as any).__mcpGeminiShorthandResultListenerBound) {

@@ -7913,6 +7913,285 @@ async function main() {
     assert(calls.length === 1, 'bare {tool, arguments} must never execute directly');
   });
 
+  // Issue #16: multi-line array parameter (with and without trailing comma) E2E
+  await runTest('Issue #16: Gemini multi-line array parameter (with and without trailing comma) passes native Array and executes once', async () => {
+    for (const variant of ['trailing-comma', 'clean'] as const) {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      resetGeminiTurnGateForTests();
+      window.__setMockPath(`/app/issue16-${variant}`);
+      const page = mountGeminiDom();
+      setupGeminiAdapter();
+      installRecoveryTools();
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: [
+          ...state.availableTools,
+          { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+        ],
+        enabledTools: new Set([...state.enabledTools, 'webcodex.read_files']),
+      }));
+      initializeGeminiTurnGate();
+      await automationService.initialize();
+      startDirectMonitoring();
+
+      const calls: Array<{ name: string; args: any }> = [];
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async (name: string, args: any) => {
+          calls.push({ name, args });
+          return `READ_OK:${Array.isArray(args?.items) ? args.items.length : 'NOT_ARRAY'}`;
+        },
+      };
+
+      page.editor.textContent = 'Read files';
+      page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      page.editor.textContent = '';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const resp = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.setAttribute('data-block-id', `issue16-${variant}-${Date.now()}`);
+      const comma = variant === 'trailing-comma' ? ',' : '';
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.read_files", "call_id": 16}',
+        '{"type": "description", "text": "Read core sync files"}',
+        '{"type": "parameter", "key": "project", "value": "~p8"}',
+        '{"type": "parameter", "key": "items", "value": [',
+        '  {"path": "src/a.ts", "start_line": 1, "limit": 300},',
+        `  {"path": "src/b.ts", "start_line": 1, "limit": 450}${comma}`,
+        ']}',
+        '{"type": "function_call_end", "call_id": 16}',
+      ].join('\n');
+      resp.appendChild(pre);
+      document.body.appendChild(resp);
+
+      assert(renderFunctionCall(pre, { current: false }) === true, `${variant}: card must render`);
+      await waitFor(() => page.sentMessages.length >= 1, 7000, `${variant}: tool result must auto-submit`);
+      await sleep(300);
+      assert(calls.length === 1, `${variant}: expected 1 tool call, got ${calls.length}`);
+      assert(calls[0].name === 'webcodex.read_files', `${variant}: unexpected tool name ${calls[0].name}`);
+      assert(calls[0].args?.project === '~p8', `${variant}: project arg lost`);
+      assert(Array.isArray(calls[0].args?.items) && calls[0].args.items.length === 2, `${variant}: items must be native Array(2)`);
+      assert(calls[0].args.items[1].path === 'src/b.ts', `${variant}: items[1].path mismatch`);
+      assert(page.sentMessages.length === 1 && page.sentMessages[0].includes('READ_OK:2'), `${variant}: expected 1 submitted result`);
+    }
+  });
+
+  // Pseudo-JSONL function_call drift (dual-block + bare names + missing function_call_end)
+  await runTest('Gemini pseudo-JSONL function_call drift (dual-block, bare names, missing end) creates 0 cards, 0 calls, and auto-recovers once', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    resetGeminiTurnGateForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/pseudo-jsonl-dual-block');
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [
+        ...state.availableTools,
+        { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+      ],
+      enabledTools: new Set([...state.enabledTools, 'webcodex.read_files']),
+    }));
+
+    const bad = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.textContent = [
+      '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+      '{"type": "parameter", "key": "project", "value": "~p10"}',
+      '{"type": "parameter", "key": "items", "value": [',
+      '  {"path": "a.ts"},',
+      ']}',
+    ].join('\n');
+    const pre2 = document.createElement('pre');
+    pre2.textContent = [
+      '{"type": "function_call", "call_id": "2", "name": "run_shell"}',
+      '{"type": "parameter", "key": "project", "value": "~p10"}',
+      '{"type": "parameter", "key": "command", "value": "git status"}',
+    ].join('\n');
+    bad.append(pre1, pre2);
+    document.body.appendChild(bad);
+
+    checkForUnprocessedFunctionCalls();
+    assert(bad.querySelectorAll('.function-block').length === 0, 'pseudo-JSONL drift must create 0 .function-block cards');
+    await waitFor(() => page.sentMessages.length >= 2, 6000, 'pseudo-JSONL drift must auto-recover once');
+    await sleep(300);
+    assert(page.sentMessages.length === 2, `expected exactly 1 auto-recovery send, got ${page.sentMessages.length - 1}`);
+    assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'auto-recovery must send full MCP instructions');
+    assert(calls.length === 1, `pseudo-JSONL drift must never execute tools, got ${calls.length} total calls`);
+  });
+
+  // Multi-block early-exit regression: 1st block finishes while 2nd is unclosed, then 2nd finishes
+  await runTest('Gemini multi-block drift re-evaluates auto-recovery once the 2nd <pre> finishes without duplicating the hint', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    resetGeminiTurnGateForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/pseudo-jsonl-multiblock-rescan');
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [
+        ...state.availableTools,
+        { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+      ],
+      enabledTools: new Set([...state.enabledTools, 'webcodex.read_files']),
+    }));
+
+    const bad = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.textContent = [
+      '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+      '{"type": "parameter", "key": "project", "value": "~p10"}',
+    ].join('\n');
+    const pre2 = document.createElement('pre');
+    // Unclosed JSON trailing fragment simulating 2nd block still streaming
+    pre2.textContent = [
+      '{"type": "function_call", "call_id": "2", "name": "run_shell"}',
+      '{"type": "parameter", "key": "command", "value": "pwd',
+    ].join('\n');
+    bad.append(pre1, pre2);
+    document.body.appendChild(bad);
+
+    checkForUnprocessedFunctionCalls();
+    await waitFor(() => bad.querySelectorAll('[data-mcp-shorthand-hint]').length === 1, 2000, '1st completed block should mount 1 hint');
+    await sleep(600);
+    assert(page.sentMessages.length === 1, 'auto-recovery must NOT fire while 2nd <pre> is still unclosed');
+
+    // Now complete 2nd <pre> and rescan
+    pre2.textContent = [
+      '{"type": "function_call", "call_id": "2", "name": "run_shell"}',
+      '{"type": "parameter", "key": "command", "value": "pwd"}',
+    ].join('\n');
+    checkForUnprocessedFunctionCalls();
+    await waitFor(() => page.sentMessages.length >= 2, 6000, 'completing 2nd <pre> must trigger auto-recovery once');
+    await sleep(300);
+    assert(bad.querySelectorAll('[data-mcp-shorthand-hint]').length <= 1, 'must never duplicate the hint bar');
+    assert(page.sentMessages.length === 2, `expected exactly 1 auto-recovery send, got ${page.sentMessages.length - 1}`);
+
+    // Additional rescan must not re-send
+    checkForUnprocessedFunctionCalls();
+    await sleep(400);
+    assert(page.sentMessages.length === 2, 'repeated rescan must not duplicate auto-recovery');
+    assert(calls.length === 1, 'drift must never execute tools');
+  });
+
+  // Manual mode & disabled / ambiguous bare-name negatives for pseudo-JSONL drift
+  await runTest('Gemini pseudo-JSONL drift respects manual mode (trusted click only) and blocks disabled or ambiguous bare tools', async () => {
+    // 1. Disabled target tool for bare name -> 0 hint, 0 auto-recovery
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      resetGeminiTurnGateForTests();
+      const { page } = await setupTrustedToolTurn('/app/pseudo-jsonl-disabled-bare');
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: [
+          ...state.availableTools,
+          { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+        ],
+        enabledTools: new Set(['webcodex.run_shell']), // read_files is disabled
+      }));
+
+      const bad = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+        '{"type": "parameter", "key": "project", "value": "~p10"}',
+      ].join('\n');
+      bad.appendChild(pre);
+      document.body.appendChild(bad);
+
+      checkForUnprocessedFunctionCalls();
+      await sleep(700);
+      assert(bad.querySelector('[data-mcp-shorthand-hint]') === null, 'disabled bare tool must show 0 hints');
+      assert(page.sentMessages.length === 1, 'disabled bare tool must trigger 0 auto-recoveries');
+    }
+
+    // 2. Ambiguous bare name across two enabled servers -> 0 hint, 0 auto-recovery
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      resetGeminiTurnGateForTests();
+      const { page } = await setupTrustedToolTurn('/app/pseudo-jsonl-ambiguous-bare');
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: [
+          ...state.availableTools,
+          { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+          { name: 'fs.read_files', description: 'FS read files', schema: '{}' },
+        ],
+        enabledTools: new Set([...state.enabledTools, 'webcodex.read_files', 'fs.read_files']),
+      }));
+
+      const bad = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+        '{"type": "parameter", "key": "project", "value": "~p10"}',
+      ].join('\n');
+      bad.appendChild(pre);
+      document.body.appendChild(bad);
+
+      checkForUnprocessedFunctionCalls();
+      await sleep(700);
+      assert(bad.querySelector('[data-mcp-shorthand-hint]') === null, 'ambiguous bare tool must show 0 hints');
+      assert(page.sentMessages.length === 1, 'ambiguous bare tool must trigger 0 auto-recoveries');
+    }
+
+    // 3. Manual mode (no prior trusted result + autoExecute=false): 0 auto-recovery, 1 hint, synthetic click ignored, trusted click sends once
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      resetGeminiTurnGateForTests();
+      window.__setMockPath('/app/pseudo-jsonl-manual');
+      const page = mountGeminiDom();
+      setupGeminiAdapter();
+      installRecoveryTools();
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: [
+          ...state.availableTools,
+          { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+        ],
+        enabledTools: new Set([...state.enabledTools, 'webcodex.read_files']),
+      }));
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoExecute: false },
+      }));
+      initializeGeminiTurnGate();
+      await automationService.initialize();
+      startDirectMonitoring();
+      try {
+        const bad = document.createElement('model-response');
+        const pre = document.createElement('pre');
+        pre.textContent = [
+          '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+          '{"type": "parameter", "key": "project", "value": "~p10"}',
+        ].join('\n');
+        bad.appendChild(pre);
+        document.body.appendChild(bad);
+
+        checkForUnprocessedFunctionCalls();
+        await waitFor(() => bad.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'manual hint must appear');
+        await sleep(700);
+        assert(page.sentMessages.length === 0, 'manual mode without prior trusted result must not auto-recover');
+
+        const btn = bad.querySelector<HTMLButtonElement>('[data-mcp-shorthand-retry]')!;
+        btn.click(); // synthetic click must be ignored
+        await sleep(400);
+        assert(page.sentMessages.length === 0, 'synthetic click must not trigger manual recovery');
+
+        clickTrusted(btn);
+        await waitFor(() => page.sentMessages.length >= 1, 6000, 'trusted click must trigger recovery once');
+        assert(page.sentMessages.length === 1, 'trusted click must send exactly once');
+      } finally {
+        useUIStore.setState(state => ({
+          ...state,
+          preferences: { ...state.preferences, autoExecute: true },
+        }));
+      }
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

@@ -129,3 +129,147 @@ test('parseGeminiShorthandBlock rejects prose, commas, arrays, unknown keys, non
     assert.equal(parseGeminiShorthandBlock(sample), null, `expected null for ${JSON.stringify(sample)}`);
   }
 });
+test('parseGeminiShorthandBlock parses pseudo-JSONL function_call drift (single/multi-call, missing end, trailing comma, description, end)', async () => {
+  const { parseGeminiShorthandBlock, mightBeGeminiShorthandText } = await loadRecovery();
+
+  const screenshotBlock1 = [
+    '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+    '{"type": "parameter", "key": "project", "value": "~p10"}',
+    '{"type": "parameter", "key": "items", "value": [',
+    '  {"path": "a.ts"},',
+    ']}',
+  ].join('\n');
+  assert.equal(mightBeGeminiShorthandText(screenshotBlock1), true);
+  const calls1 = parseGeminiShorthandBlock(screenshotBlock1);
+  assert.equal(calls1?.length, 1);
+  assert.equal(calls1?.[0].kind, 'function_call');
+  assert.equal(calls1?.[0].tool, 'read_files');
+  assert.equal(calls1?.[0].id, '1');
+  assert.equal(calls1?.[0].hasProtocolFollowUp, true);
+  assert.deepEqual(calls1?.[0].args, { project: '~p10', items: [{ path: 'a.ts' }] });
+
+  // Multi-call in a single block without function_call_end, plus description and function_call_end variant
+  const multiCall = [
+    '{"type": "function_call", "call_id": 1, "name": "read_files"}',
+    '{"type": "description", "text": "Read file a"}',
+    '{"type": "parameter", "key": "project", "value": "~p10"}',
+    '{"type": "function_call", "id": "2", "tool": "run_shell"}',
+    '{"type": "parameter", "key": "command", "value": "pwd"}',
+    '{"type": "function_call_end", "call_id": "2"}',
+  ].join('\n');
+  assert.equal(mightBeGeminiShorthandText(multiCall), true);
+  const calls2 = parseGeminiShorthandBlock(multiCall);
+  assert.equal(calls2?.length, 2);
+  assert.equal(calls2?.[0].tool, 'read_files');
+  assert.equal(calls2?.[0].id, 1);
+  assert.equal(calls2?.[0].hasProtocolFollowUp, true);
+  assert.equal(calls2?.[1].tool, 'run_shell');
+  assert.equal(calls2?.[1].id, '2');
+  assert.equal(calls2?.[1].hasProtocolFollowUp, true);
+  assert.deepEqual(calls2?.[1].args, { command: 'pwd' });
+
+  // Single-line function_call without follow-up sets hasProtocolFollowUp=false
+  const singleLine = parseGeminiShorthandBlock('{"type": "function_call", "name": "webcodex.list_projects"}');
+  assert.equal(singleLine?.length, 1);
+  assert.equal(singleLine?.[0].kind, 'function_call');
+  assert.equal(singleLine?.[0].hasProtocolFollowUp, false);
+});
+
+test('parseGeminiShorthandBlock strictly rejects invalid pseudo-JSONL drift blocks', async () => {
+  const { parseGeminiShorthandBlock, mightBeGeminiShorthandText } = await loadRecovery();
+
+  // Normal function_call_start must NOT trigger prefilter or parser
+  const normalJsonl = [
+    '{"type": "function_call_start", "name": "webcodex.read_files", "call_id": 1}',
+    '{"type": "parameter", "key": "project", "value": "~p10"}',
+    '{"type": "function_call_end", "call_id": 1}',
+  ].join('\n');
+  assert.equal(mightBeGeminiShorthandText(normalJsonl), false);
+  assert.equal(parseGeminiShorthandBlock(normalJsonl), null);
+
+  const invalidDriftSamples = [
+    // Mixed with function_call_start
+    '{"type": "function_call", "name": "read_files"}\n{"type": "function_call_start", "name": "webcodex.read_files"}',
+    // Leading orphan parameter
+    '{"type": "parameter", "key": "project", "value": "~p10"}',
+    // Parameter after function_call_end
+    '{"type": "function_call", "name": "read_files"}\n{"type": "function_call_end"}\n{"type": "parameter", "key": "a", "value": 1}',
+    // Unknown record type
+    '{"type": "function_call", "name": "read_files"}\n{"type": "result", "value": "ok"}',
+    // Unclosed JSON trailing fragment
+    '{"type": "function_call", "name": "read_files"}\n{"type": "parameter", "key": "items", "value": [{"path": "a.ts"',
+    // Unexpected prose
+    'Calling tool:\n{"type": "function_call", "name": "read_files"}\n{"type": "parameter", "key": "project", "value": "~p1"}',
+    // Extra keys on function_call (including args)
+    '{"type": "function_call", "tool": "a", "args": {}}',
+    '{"type": "function_call", "name": "read_files", "tool": "read_files"}',
+    '{"type": "function_call", "name": "read_files", "id": "1", "call_id": "1"}',
+  ];
+  for (const sample of invalidDriftSamples) {
+    assert.equal(parseGeminiShorthandBlock(sample), null, `expected null for ${JSON.stringify(sample)}`);
+  }
+});
+
+test('resolveDriftToolMatch enforces exact match precedence and bounded bare-name suffix inference', async () => {
+  const { resolveDriftToolMatch } = await loadRecovery();
+  const advertised = ['webcodex.read_files', 'webcodex.run_shell', 'webcodex.list_projects', 'mcp:status', 'fs/open', 'srv__ping'];
+  const enabled = ['webcodex.read_files', 'webcodex.run_shell', 'mcp:status', 'fs/open', 'srv__ping'];
+
+  // Exact match wins even for disabled advertised tool (returns isEnabled=false) or single-line function_call
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'webcodex.list_projects', kind: 'function_call', hasProtocolFollowUp: false }, advertised, enabled),
+    { matchedTool: 'webcodex.list_projects', isEnabled: false },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'webcodex.read_files', kind: 'bare' }, advertised, enabled),
+    { matchedTool: 'webcodex.read_files', isEnabled: true },
+  );
+
+  // Bare suffix inference succeeds across all namespace separators when unique & enabled
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'read_files', kind: 'function_call', hasProtocolFollowUp: true }, advertised, enabled),
+    { matchedTool: 'webcodex.read_files', isEnabled: true },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'status', kind: 'tool_call' }, advertised, enabled),
+    { matchedTool: 'mcp:status', isEnabled: true },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'open', kind: 'function_call', hasProtocolFollowUp: true }, advertised, enabled),
+    { matchedTool: 'fs/open', isEnabled: true },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'ping', kind: 'tool_call' }, advertised, enabled),
+    { matchedTool: 'srv__ping', isEnabled: true },
+  );
+
+  // Reject non-separator suffix
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'files', kind: 'function_call', hasProtocolFollowUp: true }, advertised, enabled),
+    null,
+  );
+  // Reject ambiguous match across multiple servers
+  assert.equal(
+    resolveDriftToolMatch(
+      { tool: 'read_files', kind: 'function_call', hasProtocolFollowUp: true },
+      ['webcodex.read_files', 'fs.read_files'],
+      ['webcodex.read_files', 'fs.read_files'],
+    ),
+    null,
+  );
+  // Reject disabled target for bare suffix inference
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'list_projects', kind: 'function_call', hasProtocolFollowUp: true }, advertised, enabled),
+    null,
+  );
+  // Reject 2-key bare shorthand bare-name inference
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'read_files', kind: 'bare' }, advertised, enabled),
+    null,
+  );
+  // Reject single-line bare function_call without protocol follow-up
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'read_files', kind: 'function_call', hasProtocolFollowUp: false }, advertised, enabled),
+    null,
+  );
+});

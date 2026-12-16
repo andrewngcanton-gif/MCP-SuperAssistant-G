@@ -240,3 +240,164 @@ test('containsJSONFunctionCalls only confirms top-level type=function_call_start
   assert.equal(laterTopLevelPending.detectionStatus, 'pending');
   assert.equal(laterTopLevelPending.hasFunctionCalls, false);
 });
+test('Issue #16: extractJSONParameters and extractJSONObjects preserve multi-line array parameters with and without trailing commas', async () => {
+  const { extractJSONParameters, extractJSONObjects, containsJSONFunctionCalls, splitJSONFunctionSegments } = await loadParser();
+
+  const withTrailingComma = [
+    '{"type": "function_call_start", "name": "webcodex.read_files", "call_id": 1}',
+    '{"type": "description", "text": "Read core sync files"}',
+    '{"type": "parameter", "key": "project", "value": "xxxx"}',
+    '{"type": "parameter", "key": "items", "value": [',
+    '  {"path": "a.ts", "start_line": 1, "limit": 300},',
+    '  {"path": "b.ts", "start_line": 1, "limit": 450},',
+    '  {"path": "c.ts", "start_line": 10, "limit": 120},',
+    ']}',
+    '{"type": "function_call_end", "call_id": 1}',
+  ].join('\n');
+
+  const paramsTrailing = extractJSONParameters(withTrailingComma);
+  assert.equal(paramsTrailing.project, 'xxxx');
+  assert.equal(Array.isArray(paramsTrailing.items), true);
+  assert.equal(paramsTrailing.items.length, 3);
+  assert.deepEqual(paramsTrailing.items[0], { path: 'a.ts', start_line: 1, limit: 300 });
+  assert.deepEqual(paramsTrailing.items[2], { path: 'c.ts', start_line: 10, limit: 120 });
+
+  const objects = extractJSONObjects(withTrailingComma);
+  assert.equal(objects.length, 5);
+  assert.ok(objects.some(o => o.includes('"items"') && o.includes('c.ts')));
+
+  const info = containsJSONFunctionCalls(fakeBlock(withTrailingComma));
+  assert.equal(info.detectionStatus, 'confirmed_mcp');
+  assert.equal(info.hasFunctionCalls, true);
+  assert.equal(info.isComplete, true);
+  assert.equal(info.hasParameters, true);
+
+  const segments = splitJSONFunctionSegments(withTrailingComma);
+  assert.equal(segments.length, 1);
+  assert.deepEqual(extractJSONParameters(segments[0]).items, paramsTrailing.items);
+
+  const withoutTrailingComma = withTrailingComma.replace('"limit": 120},', '"limit": 120}');
+  const paramsClean = extractJSONParameters(withoutTrailingComma);
+  assert.equal(paramsClean.project, 'xxxx');
+  assert.equal(Array.isArray(paramsClean.items), true);
+  assert.equal(paramsClean.items.length, 3);
+});
+
+test('Issue #16: multi-line nested object parameters, multi-line function_call_start, and string values with braces/commas', async () => {
+  const {
+    containsJSONFunctionCalls,
+    splitJSONFunctionSegments,
+    extractJSONFunctionInfo,
+    extractJSONParameters,
+    isJSONFunctionStreaming,
+  } = await loadParser();
+
+  const content = [
+    '{',
+    '  "type": "function_call_start",',
+    '  "name": "webcodex.edit_project_files",',
+    '  "call_id": 42,',
+    '}',
+    '{"type": "parameter", "key": "options", "value": {',
+    '  "mode": "patch",',
+    '  "snippet": "if (x) { return [1, 2,]; } // ,}"',
+    '}}',
+    '{"type": "function_call_end", "call_id": 42}',
+  ].join('\n');
+
+  const info = containsJSONFunctionCalls(fakeBlock(content));
+  assert.equal(info.detectionStatus, 'confirmed_mcp');
+  assert.equal(info.isComplete, true);
+  assert.equal(isJSONFunctionStreaming(content), false);
+
+  const fnInfo = extractJSONFunctionInfo(content);
+  assert.equal(fnInfo.functionName, 'webcodex.edit_project_files');
+  assert.equal(fnInfo.callId, '42');
+
+  const segments = splitJSONFunctionSegments(content);
+  assert.equal(segments.length, 1);
+  const params = extractJSONParameters(segments[0]);
+  assert.deepEqual(params.options, {
+    mode: 'patch',
+    snippet: 'if (x) { return [1, 2,]; } // ,}',
+  });
+});
+
+test('containsJSONFunctionCalls treats complete type="function_call" drift as not_mcp', async () => {
+  const { containsJSONFunctionCalls } = await loadParser();
+  const drift = [
+    '{"type": "function_call", "call_id": "1", "name": "read_files"}',
+    '{"type": "parameter", "key": "project", "value": "~p10"}',
+    '{"type": "parameter", "key": "items", "value": [{"path": "a.ts"}]}',
+  ].join('\n');
+  const info = containsJSONFunctionCalls(fakeBlock(drift));
+  assert.equal(info.detectionStatus, 'not_mcp');
+  assert.equal(info.hasFunctionCalls, false);
+
+  // Closed string value "function_call" without closing brace is also not_mcp
+  const partialClosed = containsJSONFunctionCalls(fakeBlock('{"type": "function_call", "name": "read_files"'));
+  assert.equal(partialClosed.detectionStatus, 'not_mcp');
+  assert.equal(partialClosed.hasFunctionCalls, false);
+});
+test('P1 regression: rejects JSON arrays and JS/TS code blocks wrapping function_call_start across Priority 3 and Priority 4', async () => {
+  const { containsJSONFunctionCalls, splitJSONFunctionSegments } = await loadParser();
+
+  const wrappedSamples = [
+    // 1. Top-level JSON array
+    '[{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}, {"type": "function_call_end", "call_id": 1}]',
+    // 2. TS single-quoted test array
+    "const lines = ['{\"type\": \"function_call_start\", \"name\": \"webcodex.run_shell\", \"call_id\": 1}', '{\"type\": \"parameter\", \"key\": \"command\", \"value\": \"echo hi\"}', '{\"type\": \"function_call_end\", \"call_id\": 1}'];",
+    // 3. JS template literal
+    'const s = `{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}\n{"type": "function_call_end", "call_id": 1}`;',
+    // 4. JS assignment statement
+    'const x = {"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1};',
+  ];
+
+  for (const sample of wrappedSamples) {
+    // Priority 4 (bare <pre>)
+    const bareInfo = containsJSONFunctionCalls(fakeBlock(sample));
+    assert.equal(bareInfo.detectionStatus, 'not_mcp', `Priority 4 expected not_mcp for ${sample}`);
+    assert.equal(bareInfo.hasFunctionCalls, false);
+    assert.equal(bareInfo.isComplete, false);
+
+    // Priority 3 (<pre><code>)
+    const codeInfo = containsJSONFunctionCalls(fakeBlock('wrapper', { codeText: sample }));
+    assert.equal(codeInfo.detectionStatus, 'not_mcp', `Priority 3 expected not_mcp for ${sample}`);
+    assert.equal(codeInfo.hasFunctionCalls, false);
+    assert.equal(codeInfo.isComplete, false);
+
+    // Segment splitter must return empty
+    assert.deepEqual(splitJSONFunctionSegments(sample), [], `expected 0 segments for ${sample}`);
+  }
+});
+
+test('stripProtocolBlockWrappers accepts valid Markdown jsonl fences and localized copy prefixes', async () => {
+  const { containsJSONFunctionCalls, splitJSONFunctionSegments, extractJSONParameters } = await loadParser();
+
+  const fenced = [
+    '```jsonl',
+    '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 9}',
+    '{"type": "parameter", "key": "command", "value": "echo ok"}',
+    '{"type": "function_call_end", "call_id": 9}',
+    '```',
+  ].join('\n');
+  const fencedInfo = containsJSONFunctionCalls(fakeBlock(fenced));
+  assert.equal(fencedInfo.detectionStatus, 'confirmed_mcp');
+  assert.equal(fencedInfo.hasFunctionCalls, true);
+  assert.equal(fencedInfo.isComplete, true);
+  const fencedSegs = splitJSONFunctionSegments(fenced);
+  assert.equal(fencedSegs.length, 1);
+  assert.equal(extractJSONParameters(fencedSegs[0]).command, 'echo ok');
+
+  const localized = [
+    'json复制代码{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 10}',
+    '{"type": "parameter", "key": "command", "value": "pwd"}',
+    '{"type": "function_call_end", "call_id": 10}',
+  ].join('\n');
+  const locInfo = containsJSONFunctionCalls(fakeBlock(localized));
+  assert.equal(locInfo.detectionStatus, 'confirmed_mcp');
+  assert.equal(locInfo.isComplete, true);
+  const locSegs = splitJSONFunctionSegments(localized);
+  assert.equal(locSegs.length, 1);
+  assert.equal(extractJSONParameters(locSegs[0]).command, 'pwd');
+});
