@@ -53,6 +53,15 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.4（2026-12-19）
+
+- **Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容（Issue #11）：**
+  - **纯函数 DOM 与编辑器边界模块（`geminiDom.ts`、`geminiEditor.ts`）：** 新增零依赖的 `pages/content/src/render_prescript/src/provenance/geminiDom.ts`，统一旧版 Angular（`<user-query>`、`<model-response>`、`div.query-content`）与新版 React/Base UI 胶囊页（`section[data-test-id="user-query"]`、`section[data-test-id="model-response"]`、`div[data-testid="user-prompt-content"]`、`div[data-testid="user-prompt-bubble"]`、`data-model-response-turn-id`）的选择器与消息身份提取（`collectGeminiModelResponseIds()`、`isInsideGeminiUserMessage()`）；新增 `pages/content/src/render_prescript/src/provenance/geminiEditor.ts`，按编辑器类型一次性选定写入策略（`lexical-paste` / `quill-block` / `native-value` / `plain-contenteditable`），以 `WeakMap` 跟踪未落定 Lexical 粘贴避免重试双贴与跨会话泄漏，`trimEdgeNewlines()` / `matchesExpectedAppendedDraft()` 保留内部空白与缩进以便真实改稿中止发送，并在清空后验证 Lexical 协调不会回滚旧草稿。
+  - **胶囊输入区按钮注入、芯片栏布局与自适应落地等待：** 在 `geminiControls.ts` 中新增 `isGeminiLexicalEditor()`、`isGeminiCapsuleComposer()` 与 `findGeminiCapsuleButtonInsertionPoint()`，配合 `gemini.adapter.ts` 与 `input-chips.ts` 将新版 32px MCP 按钮内联挂载至左侧 `+` 同列、将芯片栏叠放在三列 Grid 输入框上方。针对 Task 模式下多芯片长文本粘贴（如 ~181 行 / 3.1k 字符）曾触发的 `insertText returned false`，新增 `computeCapsuleChipFlushReconcileTimeoutMs()`（450–1800 ms，按行数与字符数线性计算，维持 15 ms 轮询且不改动 240 ms 公共默认值）与零正文泄漏的结构化诊断 `classifyLexicalMismatch()`，并仅在胶囊 chip flush 路径显式透传。
+  - **轮次门禁、简写自愈与 React 安全非破坏性结果折叠：** 将统一选择器接入 `geminiTurnGate.ts`、用户气泡防误执行守卫、`geminiShorthandRecovery.ts`、`gemini-shorthand-recovery.service.ts`、`functionBlock.ts`、`components.ts`、`automation.service.ts` 与消息计数；在 `functionResult.ts` 与 `functionResultObserver.ts` 中为新版 `div[data-testid="user-prompt-content"]` 实现 React 安全非破坏性兄弟挂载折叠及变更作用域观察生命周期，正确处理空壳晚到内容、前后用户正文保留、块间阅读顺序保护以及重挂载/孤儿节点清理。
+- **双架构 DOM 回归覆盖：**
+  - 新增 `scripts/dom-tests/gemini-capsule-compat.test.ts`（59 项旧版 Angular/Quill + 新版 React/Lexical 双 DOM 行为用例，含自适应等待上限与脱敏诊断校验），接入 `scripts/dom-tests/run.mjs` 默认 `pnpm test:dom`（10 套共 245 项），并同步更新 `docs/testing.md`。
+
 ### v0.3.3（2026-12-16）
 
 - **三层共享 JSONL 记录读取与协议加固（Issue #16，全宿主生效）：**

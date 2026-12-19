@@ -86,7 +86,7 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | v0.3.1 · 普通 MCP Compact 分区修复（#13）、Tools 延迟可见性与 WebCodex 提示词隔离 | 投影核心总量 ≤25 时普通 MCP 全量直出，超预算时按服务器轮转与操作多样性（含 `camelCase`）分配，WebCodex/Browser 延迟工具不占普通预算；WebCodex ≤5 归普通分配且无白名单时保底选 5 个；Reminder 区分省略核心名与延迟工具；Tools 面板同源展示直出/延迟计数与角标；补充 PowerShell 单引号 here-string、≤60s 短超时动态 `timeout_secs` 提示与显式 `webcodex` 命名空间隔离。 | [提示词单测] 中的 `Issue #13`、`WebCodex 17 + filesystem 16`、`>25 ordinary tools`、`camelCase operation names`、`small WebCodex subsets`、`large non-whitelist WebCodex`、`reminder omits over-budget core names`、`summarizeCompactToolVisibility`、`short default timeout`、`non-WebCodex isolation`；[元工具单测]；`packages/shared/tests/i18n.test.ts` |
 | 2026-12-12 · custom 自动化覆盖补齐 | Tools 面板的 Compact 计数/延迟角标/勾选与 Full/Compact、搜索/分组投影保持同源；InstructionManager 的真实文件导入（禁用态、非法 JSON、缺字段、超大元数据、读取失败、同文件重选）与 Blob 导出/再导入；Windows 根目录计划任务的查询/注册/启动/卸载、运行中/排队冲突先于写入中止、dry-run 只提示、特殊字符路径不展开；本地混合 34 工具（16 filesystem + `commands.run_process` + 17 WebCodex）经生产提示词、`tool_lookup`/`get_tool_schema` 与 JSONL 解析执行核心工具和延迟工具各 1 次。 | [AvailableTools DOM]、[自定义指令管理 DOM]、[Windows 计划任务 CLI 单测]、[混合工具 MCP 集成] |
 | 2026-12-12 · 浏览器闭环与 Windows CI | 真实独立 MCP 服务进程 + AI Studio 生产 renderer/turn gate/automation/adapter 的浏览器闭环：真实 `tools/list` 驱动生产提示词，卡片执行 core 与 deferred，markers 在真实发送 transcript 与展开结果中各 1 次；禁用卡片被 AI Studio 启用门控跳过；历史重绘不重放；服务端审计 core/deferred 各 1、禁用 0。Windows 两种安装模式的 Running/Queued 非 dry-run 均在写配置前中止；生成的查询脚本由真实 PowerShell + mock cmdlet 执行并验证根目录过滤；新增 `windows-launcher-verify` CI 作业。 | [混合浏览器闭环]、[Windows 计划任务 CLI 单测]、[AvailableTools DOM] |
-| 待发布（Issue #11）· Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容 | 旧版 Angular/Quill 与新版 React/Lexical 共用单适配器与同一组行为测试；新版 32px MCP 按钮挂入左侧 `+` 行内、芯片栏置于三列 Grid 上方；Lexical 合成粘贴防重/防跨会话泄漏/内部空白改稿保护/验证清空，并仅对胶囊 chip flush 传入自适应落地等待时限与脱敏失败诊断；轮次门禁、用户气泡防误触发、简写自愈接入统一 `geminiDom.ts`；新版用户气泡采用 React 安全非破坏性兄弟挂载折叠并支持空壳晚到、前后混排与块间正文保序。 | [Gemini 胶囊兼容 DOM]（59 项双 DOM 用例，已接入默认 `pnpm test:dom`） |
+| v0.3.4（Issue #11）· Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容 | 旧版 Angular/Quill 与新版 React/Lexical 共用单适配器与同一组行为测试；新版 32px MCP 按钮挂入左侧 `+` 行内、芯片栏置于三列 Grid 上方；Lexical 合成粘贴防重/防跨会话泄漏/内部空白改稿保护/验证清空，并仅对胶囊 chip flush 传入自适应落地等待时限与脱敏失败诊断；轮次门禁、用户气泡防误触发、简写自愈接入统一 `geminiDom.ts`；新版用户气泡采用 React 安全非破坏性兄弟挂载折叠并支持空壳晚到、前后混排与块间正文保序。 | [Gemini 胶囊兼容 DOM]（59 项双 DOM 用例，已接入默认 `pnpm test:dom`） |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
@@ -140,17 +140,18 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 - 尚未实测范围：
   - AI Studio Build / Apps、ChatGPT、Firefox、macOS / Linux 实机页面以及双块流式竞态实机时序本次未在真实浏览器复测（上述范围未触碰自动化门禁，由对应无头 Chrome DOM / 单测套件回归覆盖，macOS / Ubuntu / Windows CI 将随 `v0.3.3` 标签自动执行）。
 
-### fix/gemini-capsule-ui（Issue #11 Draft PR，2026-12-09；2026-12-18 rebase 至 v0.3.3）
+### v0.3.4（Issue #11，2026-12-19；基于 v0.3.3 rebase）
 
 - 变更与验证记录（独立 worktree `fix/gemini-capsule-ui`，基线 `676333d` / `v0.2.9`；2026-12-15 补充胶囊限定自适应等待与脱敏失败诊断；2026-12-18 已 rebase 至最新 `origin/custom` `683c1a0` / `v0.3.3`）：
-  - 本机构建与自动化回归验证（Windows 11，基于 `origin/custom` `683c1a0` / `v0.3.3`）：`pnpm build` **13/13** 通过（`dist/manifest.json` 版本 `0.3.3`，`dist/THIRD_PARTY_NOTICES.txt` 已生成且内容脚本包含胶囊适配代码）、`pnpm type-check` **11/11** 通过、`pnpm test:unit` **235 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例）、无头 Chrome `pnpm test:dom` 10 个套件共 **245 / 245 全部通过**（`v0.3.3` 原 9 套 186 + `gemini-capsule-compat.test.ts` 59）。
+  - 本机构建与自动化回归验证（Windows 11，基于 `origin/custom` `683c1a0` / `v0.3.3`）：`pnpm build` **13/13** 通过（`dist/THIRD_PARTY_NOTICES.txt` 已生成且内容脚本包含胶囊适配代码）、`pnpm type-check` **11/11** 通过、`pnpm test:unit` **235 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例）、无头 Chrome `pnpm test:dom` 10 个套件共 **245 / 245 全部通过**（`v0.3.3` 原 9 套 186 + `gemini-capsule-compat.test.ts` 59）。
+  - 基于 `v0.3.3` rebase 后的本机实机 Chrome 回归验证（2026-12-19）：用户确认 AI Studio / 旧版 Gemini 全部实机回归测试已完成通过。
   - 新版灰度胶囊界面社区实测反馈（2026-12-18）：两位灰测用户（`lostarcher` / `dreamforthat`）在补充自适应等待与诊断后的版本上反馈无异常。
   - 初版 Draft PR（`c486d67`）macOS CI（Run `#48302836967`）：构建 `13/13`、类型检查 `11/11`、单元测试 **`140/140`**、macOS Chrome DOM **`194/194`**、ZIP 许可证检查通过。
   - 初版用户实机 Chrome 回归验证（Windows 11 + Chrome `156.0.8078.47`，加载构建产物 `dist/`，配合本地 WebCodex）：
     - **AI Studio Playground**：实测 3 组新会话（每组连续 2 轮工具调用，首轮 `list_projects` + 第 2 轮只读工具）：第 1 组第 1 轮因中途疑似点击页面别处未自动执行，手动点击 **Run** 后正常回传并自动完成第 2 轮（1/1）；第 2、3 组均连续两轮各自动执行 1 次、各自动回传 1 次（未复现问题）；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
     - **旧版 Gemini Web**：MCP 按钮、悬浮菜单与侧栏显隐正常；连续两轮工具调用各自动执行 1 次、各自动回传 1 次；指令与工具结果气泡折叠/展开正常；F5 刷新后历史卡片自动执行 0 次，手动 **Run** 可用。
   - 早期灰测记录（`dreamforthat`，`#7571795974`、`#7684822301`）：单次工具调用、Lexical 写入回传与用户气泡折叠已跑通；Task 模式下双芯片（约 181 行 / 3.1k 字符）曾出现 `[InputChips] Chip flush insertText returned false`（两份 `<function_result>` 均完整落地），已通过胶囊限定自适应等待时限（450~1800ms）与脱敏失败诊断处理。
-- 尚未实测范围：**基于 v0.3.3 rebase 后的 AI Studio / 旧版 Gemini 实机 Chrome 回归（待验证）**、推送后的云端 CI、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
+- 尚未实测范围：推送后的云端 CI（将随分支推送与发布标签自动执行）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.3.2（2026-12-15）
 

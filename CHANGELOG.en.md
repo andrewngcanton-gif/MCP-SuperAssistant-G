@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.4 (2026-12-19)
+
+- **Added dual-architecture compatibility for Gemini's rolled-out React/Lexical capsule UI alongside the legacy Angular/Quill UI (#11).** On rolled-out Gemini pages, the 32px **MCP** button now mounts inline next to the left `+` control, pending chips stack cleanly above the 3-column composer grid, Lexical paste/clear operations verify exact draft preservation without cross-chat leakage or duplicate retries, and user result bubbles fold non-destructively in a React-safe way while preserving late content and mixed prompt order.
+- **Added capsule-scoped adaptive reconcile timing and sanitized diagnostics for large multi-chip flushes (#11).** Large multi-chip payloads in Gemini capsule Task mode now receive an adaptive Lexical reconciliation window (450–1800 ms, 15 ms polling) without changing the shared 240 ms default, eliminating false flush failures while keeping failure diagnostics strictly structural with zero user/tool text.
+
 ### v0.3.3 (2026-12-16)
 
 - **Fixed multi-line array/object JSON parameters being dropped (#16) and prevented code snippets from misfiring.** When a model pretty-prints structured parameters such as `items` across multiple lines (with or without a trailing comma), the extension now preserves native arrays/objects across all supported sites and keeps them intact in **View Raw** instead of dropping the field and hitting `missing required field` errors. At the same time, JSON arrays and JS/TS code blocks that quote or wrap `function_call_start` examples are strictly rejected so code snippets never render or auto-run as live tool cards.
