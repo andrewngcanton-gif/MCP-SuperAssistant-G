@@ -5,7 +5,7 @@
  */
 
 import type { ServerConfig, ConnectionStatus, Tool } from './stores';
-import type { McpToolErrorMeta } from '@extension/shared';
+import type { ImageSanitizationError, McpToolErrorMeta } from '@extension/shared';
 
 // Base message structure for all communication
 export interface BaseMessage {
@@ -28,6 +28,8 @@ export interface ResponseMessage<T = any> extends BaseMessage {
   error?: string;
   /** Trusted classification from the actual tool-call boundary (never inferred from text). */
   errorMeta?: McpToolErrorMeta;
+  /** Structured single-call image sanitization rejections from background (never parsed from text). */
+  imageSanitizationErrors?: ImageSanitizationError[];
   success?: boolean;
   processingTime?: number;
 }
@@ -42,6 +44,7 @@ export interface CallToolRequest {
 
 export interface CallToolResponse {
   result: any;
+  imageSanitizationErrors?: ImageSanitizationError[];
 }
 
 // Connection status

@@ -13,7 +13,7 @@ import { DEFAULT_CLIENT_CONFIG } from '../types/config.js';
 import type { TransportType, ITransportPlugin, PluginConfig } from '../types/plugin.js';
 import type { Primitive, NormalizedTool, PrimitivesResponse } from '../types/primitives.js';
 import type { AllEvents } from '../types/events.js';
-import { MCP_HEALTH_PING_TIMEOUT_MS } from '@extension/shared';
+import { MCP_HEALTH_PING_TIMEOUT_MS, sanitizeMcpResultForLogging } from '@extension/shared';
 import { createLogger } from '@extension/shared/lib/logger';
 
 
@@ -323,7 +323,7 @@ export class McpClient extends EventEmitter<AllEvents> {
       const result = await this.activePlugin.callTool(this.client, toolName, args);
 
       const duration = Date.now() - startTime;
-      this.emit('tool:call-completed', { toolName, result, duration });
+      this.emit('tool:call-completed', { toolName, result: sanitizeMcpResultForLogging(result), duration });
 
       return result;
     } catch (error) {

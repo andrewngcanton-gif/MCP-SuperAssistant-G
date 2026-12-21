@@ -27,6 +27,7 @@ import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
 import { handleCustomInstructionsMutation } from './custom-instructions';
 import { CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE } from '@extension/shared/lib/custom-instructions';
 import { attachRemoteToolCallErrorMeta } from './tool-call-error';
+import { sanitizeCallToolResultImages, type ImageSanitizationError } from '@extension/shared';
 
 // Import message types for type safety
 import type {
@@ -828,6 +829,7 @@ async function handleMcpMessage(
   
   try {
     let result: any = null;
+    let imageSanitizationErrors: ImageSanitizationError[] | undefined;
     const payload = message.payload || {};
 
     logger.debug(`Processing MCP message: ${messageType}`);
@@ -852,7 +854,21 @@ async function handleMcpMessage(
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
             result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
           }
-          logger.debug(`Tool call completed: ${toolName}`);
+          const sanitized = sanitizeCallToolResultImages(result);
+          result = sanitized.result;
+          if (sanitized.imageSanitizationErrors.length > 0) {
+            imageSanitizationErrors = sanitized.imageSanitizationErrors;
+          }
+          logger.debug('Tool call completed', {
+            toolName,
+            imageCount: sanitized.imageCount,
+            validImageCount: sanitized.validImageCount,
+            mimeTypes: sanitized.mimeTypes,
+            decodedBytes: sanitized.totalDecodedBytes,
+            durationMs: Date.now() - callStart,
+            imageSanitizationErrorCount: sanitized.imageSanitizationErrors.length,
+            isError: result?.isError === true,
+          });
         } catch (error) {
           // Only a remote mcp:call-tool failure may carry recovery classification. Browser tools
           // (local) and other message types must not reuse it.
@@ -1111,6 +1127,7 @@ async function handleMcpMessage(
     sendResponse({ 
       type: `${messageType}:response`,
       payload: result,
+      ...(imageSanitizationErrors ? { imageSanitizationErrors } : {}),
       success: true,
       timestamp: Date.now(),
       processingTime,
