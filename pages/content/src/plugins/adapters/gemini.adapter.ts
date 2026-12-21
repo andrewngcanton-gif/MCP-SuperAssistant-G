@@ -62,6 +62,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   // CSS selectors for Gemini's UI elements - loaded from configuration
   private config: AdapterConfig | null = null;
+  private dropListenerInjected = false;
 
   // Legacy selectors as fallbacks (will be removed once config system is stable)
   private readonly fallbackSelectors = {
@@ -780,23 +781,71 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return this.countComposerAttachments(ctx.root);
   }
 
-  private tryAttachViaHiddenFileInput(file: File, root: Element, explicitInput?: HTMLInputElement): boolean {
-    const fileInput =
-      explicitInput ??
-      root.querySelector<HTMLInputElement>(this.getSelector('fileInput')) ??
-      document.querySelector<HTMLInputElement>(this.getSelector('fileInput'));
-    if (!fileInput || fileInput.disabled) {
-      return false;
+  private async waitForHiddenInputReaction(
+    root: Element,
+    beforeCount: number,
+    signal?: AbortSignal,
+    windowMs = 250,
+  ): Promise<boolean> {
+    const check = () =>
+      this.countComposerAttachments(root) > beforeCount || this.hasComposerAttachmentLoading(root);
+    if (check()) return true;
+    const deadline = Date.now() + windowMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) return false;
+      await new Promise(resolve => setTimeout(resolve, 30));
+      if (check()) return true;
+    }
+    return check();
+  }
+
+  private findScopedFileInput(root: Element, explicitInput?: HTMLInputElement): HTMLInputElement | null {
+    if (explicitInput && !explicitInput.disabled) return explicitInput;
+    const selector = this.getSelector('fileInput');
+    const insideRoot = root.querySelector<HTMLInputElement>(selector);
+    if (insideRoot && !insideRoot.disabled) return insideRoot;
+    const wrapper = root.closest('input-area-v2, .input-area-container, .prompt-input-container, form');
+    const insideWrapper = wrapper?.querySelector<HTMLInputElement>(selector) ?? null;
+    return insideWrapper && !insideWrapper.disabled ? insideWrapper : null;
+  }
+
+  private async tryAttachViaHiddenFileInput(
+    files: File[],
+    root: Element,
+    signal?: AbortSignal,
+    explicitInput?: HTMLInputElement,
+  ): Promise<number> {
+    const fileInput = this.findScopedFileInput(root, explicitInput);
+    if (!fileInput || typeof DataTransfer !== 'function') {
+      return 0;
     }
     try {
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      fileInput.files = dt.files;
-      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
+      if (files.length === 1 || fileInput.multiple) {
+        const beforeCount = this.countComposerAttachments(root);
+        const dt = new DataTransfer();
+        for (const f of files) dt.items.add(f);
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, signal);
+        return reacted ? files.length : 0;
+      }
+      let attached = 0;
+      for (const f of files) {
+        if (signal?.aborted) break;
+        const beforeCount = this.countComposerAttachments(root);
+        const dt = new DataTransfer();
+        dt.items.add(f);
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, signal);
+        if (!reacted) break;
+        attached++;
+      }
+      return attached;
     } catch {
-      return false;
+      return 0;
     }
   }
 
@@ -933,15 +982,29 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         : '.text-input-field, .ql-editor';
 
     for (const file of files) {
-      if (options?.signal?.aborted) {
-        return { success: false, baselineCount, attachedCount, error: 'aborted' };
-      }
       if (!file || file.size === 0) {
         return { success: false, baselineCount, attachedCount, error: 'Invalid file: file is empty or null' };
       }
+    }
 
-      let ok = this.tryAttachViaHiddenFileInput(file, ctx.root, options?.inputElement);
-      let lastReason = 'hidden_input_unavailable';
+    const hiddenAttached = await this.tryAttachViaHiddenFileInput(files, ctx.root, options?.signal, options?.inputElement);
+    for (let i = 0; i < hiddenAttached; i++) {
+      const f = files[i];
+      attachedCount++;
+      this.emitExecutionCompleted(
+        'attachFile',
+        { fileName: f.name, fileType: f.type, fileSize: f.size },
+        { success: true, attachedCount },
+      );
+    }
+
+    for (const file of files.slice(hiddenAttached)) {
+      if (options?.signal?.aborted) {
+        return { success: false, baselineCount, attachedCount, error: 'aborted' };
+      }
+
+      let ok = false;
+      let lastReason = 'hidden_input_unresponsive';
 
       if (!ok) {
         const dropRes = await this.postDropWithAck(file, dropSelector, options?.signal);
@@ -1982,7 +2045,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private async injectFileDropListener(): Promise<boolean> {
-    if ((window as any).__mcpDragListener) {
+    if (this.dropListenerInjected) {
       return true;
     }
     try {
@@ -1997,6 +2060,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       });
 
       scriptEl.remove();
+      this.dropListenerInjected = true;
       return true;
     } catch (error) {
       this.context.logger.error('Failed to inject file drop listener:', error);

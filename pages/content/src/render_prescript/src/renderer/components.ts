@@ -1489,6 +1489,13 @@ export const displayResult = (
     // Unpack MCP text + ImageContent safely (never JSON.stringify results containing images).
     const extracted = extractResultAttachments(result);
     rawResultText = extracted.text;
+    const hostBlock = resultsPanel.closest<HTMLElement>('.function-block');
+    const cardId =
+      hostBlock?.getAttribute('data-block-id') ||
+      hostBlock?.id ||
+      resultsPanel.getAttribute('data-block-id') ||
+      resultsPanel.id ||
+      undefined;
 
     // Display text: pretty-print when the raw text itself is JSON.
     let displayText = rawResultText;
@@ -1596,7 +1603,8 @@ export const displayResult = (
         const d = (evt as CustomEvent).detail;
         if (!d) return;
         if (invocationId && d.invocationId && d.invocationId !== invocationId) return;
-        if (!invocationId && callId && d.callId && d.callId !== callId) return;
+        if (!invocationId && cardId && d.cardId && d.cardId !== cardId) return;
+        if (callId && d.callId && d.callId !== callId) return;
         statusSlot.innerHTML = '';
         if (d.status === 'attached') {
           return;
@@ -1623,6 +1631,7 @@ export const displayResult = (
             retryBtn.textContent = t('card.retryingAttachments');
             const retryDetail = {
               callId,
+              cardId,
               functionName,
               invocationId,
               originHref: delivery?.originHref,
@@ -1928,8 +1937,36 @@ export const displayResult = (
           if (success && message) {
             logger.debug(`Auto-attached file successfully: ${message}`);
 
-            // Insert the auto-attachment confirmation text
-            if (typeof adapter.insertText === 'function') {
+            // When MCP result also contains native ImageContent or image errors, route confirmation
+            // + image attachments through AutomationService so images are mounted and gated together.
+            if (extracted.files.length > 0 || extracted.errors.length > 0) {
+              const longEventDetail = {
+                result: message,
+                callId,
+                cardId,
+                functionName,
+                isFileAttachment: false,
+                fileName: '',
+                skipAutoInsertCheck: true,
+                provenance,
+                invocationId,
+                originHref: delivery?.originHref,
+                turnSessionId: delivery?.turnSessionId,
+                ...(extracted.attachments.length > 0
+                  ? {
+                      attachmentCount: extracted.attachments.length,
+                      attachmentNames: extracted.attachments.map((a: ExtractedImageAttachment) => a.name),
+                    }
+                  : {}),
+                ...(extracted.errors.length > 0 ? { imageSanitizationErrors: extracted.errors } : {}),
+              };
+              if (extracted.files.length > 0) {
+                resultAttachmentAuthority.bind(longEventDetail, extracted.files);
+              }
+              scheduleWork(() => {
+                document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: longEventDetail }));
+              });
+            } else if (typeof adapter.insertText === 'function') {
               try {
                 await adapter.insertText(message);
                 logger.debug('Auto-attachment confirmation text inserted successfully');
@@ -1995,6 +2032,7 @@ export const displayResult = (
       const eventDetail = {
         result: wrappedResult,
         callId,
+        cardId,
         functionName,
         skipAutoInsertCheck: false,
         provenance,

@@ -467,7 +467,9 @@ async function main(): Promise<void> {
       await sleep(300);
       assert(statusEvents.some(e => e.callId === '4' && e.status === 'blocked'), 'batch > 12 MiB must emit blocked status');
 
-      // 5) Retryable failure -> manual mcp:retry-attachments succeeds without re-running MCP tool
+      // 5) Retryable failure in a fresh batch -> manual mcp:retry-attachments succeeds without re-running MCP tool
+      automationService.cleanup();
+      await automationService.initialize();
       shouldFailNextAttach = true;
       const dFail: any = {
         functionName: 'webcodex.call_runtime_tool',
@@ -490,6 +492,229 @@ async function main(): Promise<void> {
       resultAttachmentAuthority.bind(retryDetail, [retryFile]);
       document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: retryDetail }));
       await waitFor(() => statusEvents.some(e => e.callId === '5' && e.status === 'attached'), 2000, 'manual retry must emit attached status');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  await runTest('P0-5: unresponsive or out-of-composer hidden file input falls back to drop/ACK, and multiple=true batches in one change', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/p0-5-fallback');
+    const page = mountGeminiComposer('capsule', { withHiddenInput: false });
+
+    // Out-of-composer hidden input must be ignored
+    const strayInput = document.createElement('input');
+    strayInput.type = 'file';
+    let strayChanged = 0;
+    strayInput.addEventListener('change', () => { strayChanged++; });
+    document.body.appendChild(strayInput);
+
+    // Unresponsive hidden input inside composer (ignores change event -> must fall back to drop)
+    const deadInput = document.createElement('input');
+    deadInput.type = 'file';
+    deadInput.style.display = 'none';
+    page.root.appendChild(deadInput);
+
+    let dropCount = 0;
+    const origPostMessage = window.postMessage.bind(window);
+    (window as any).postMessage = (data: any, targetOrigin: string, transfer?: any[]) => {
+      if (data?.type === 'MCP_DROP_FILE') {
+        dropCount++;
+        const chip = document.createElement('div');
+        chip.className = 'file-preview';
+        chip.textContent = data.fileName;
+        page.previews.appendChild(chip);
+        setTimeout(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { type: 'MCP_DROP_FILE_ACK', requestId: data.requestId, status: 'accepted' },
+              origin: window.location.origin,
+              source: window,
+            }),
+          );
+        }, 10);
+        return;
+      }
+      return origPostMessage(data, targetOrigin, transfer);
+    };
+    try {
+      const adapter = attachMockContext(new GeminiAdapter());
+      (adapter as any).injectFileDropListener = async () => true;
+      const res = await adapter.attachFiles([makePngFile('fallback.png')], { baselineCount: 0 });
+      assert(res.success && res.attachedCount === 1, `expected drop fallback success, got ${JSON.stringify(res)}`);
+      assert(dropCount === 1, `expected 1 drop fallback when hidden input is unresponsive, got ${dropCount}`);
+      assert(strayChanged === 0, 'out-of-composer file input must never be touched');
+
+      // Now test multiple=true single-change batching
+      deadInput.remove();
+      const multiInput = document.createElement('input');
+      multiInput.type = 'file';
+      multiInput.multiple = true;
+      multiInput.style.display = 'none';
+      let multiChangeEvents = 0;
+      multiInput.addEventListener('change', () => {
+        multiChangeEvents++;
+        for (const f of Array.from(multiInput.files ?? [])) {
+          const chip = document.createElement('div');
+          chip.className = 'file-preview';
+          chip.textContent = f.name;
+          page.previews.appendChild(chip);
+        }
+      });
+      page.root.appendChild(multiInput);
+      const multiRes = await adapter.attachFiles([makePngFile('m1.png'), makePngFile('m2.png')], { baselineCount: 1 });
+      assert(multiRes.success && multiRes.attachedCount === 2, `expected 2 attached via multiple input, got ${JSON.stringify(multiRes)}`);
+      assert(multiChangeEvents === 1, `expected single change event for multiple=true batch, got ${multiChangeEvents}`);
+    } finally {
+      window.postMessage = origPostMessage;
+    }
+  });
+
+  await runTest('P0-1/P0-2/P0-3/P0-4: cross-call_id disambiguation, cardId dedupe, partial error preservation, timeout broadcast & automation-off guard', async () => {
+    window.__setMockHost('test-auto.local');
+    window.__setMockPath('/app/p0-batch');
+    document.body.innerHTML = '';
+
+    const attachedNames: string[] = [];
+    let submitCount = 0;
+    let waitResult = true;
+    const statusEvents: any[] = [];
+    const onStatus = (ev: Event) => statusEvents.push((ev as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    const mockPlugin: any = {
+      name: 'MockP0',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => attachedNames.length,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        for (const f of files) attachedNames.push(f.name);
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => waitResult,
+      insertText: async () => true,
+      submitForm: async () => {
+        submitCount++;
+        return true;
+      },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'MockP0',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.02, autoSubmitDelay: 0.15 },
+    }));
+    await automationService.initialize();
+
+    try {
+      // P0-1 & P0-2: two parallel call_ids with identical filename 'loss.png' and NO invocationId (using cardId)
+      // Plus duplicate event for card-1 must be deduped
+      const c1: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '11',
+        cardId: 'card-11',
+        result: '<function_result call_id="11">exp1</function_result>',
+        originHref: window.location.href,
+      };
+      const c1Dup: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '11',
+        cardId: 'card-11',
+        result: '<function_result call_id="11">exp1</function_result>',
+        originHref: window.location.href,
+      };
+      const c2: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '12',
+        cardId: 'card-12',
+        result: '<function_result call_id="12">exp2</function_result>',
+        originHref: window.location.href,
+      };
+      resultAttachmentAuthority.bind(c1, [makePngFile('loss.png')]);
+      resultAttachmentAuthority.bind(c1Dup, [makePngFile('loss.png')]);
+      resultAttachmentAuthority.bind(c2, [makePngFile('loss.png')]);
+
+      // Simulate timeout on waitForAttachmentsReady (P0-4)
+      waitResult = false;
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: c1 }));
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: c1Dup }));
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: c2 }));
+
+      await waitFor(
+        () =>
+          statusEvents.some(e => e.cardId === 'card-11' && e.error === 'attachment_upload_timeout') &&
+          statusEvents.some(e => e.cardId === 'card-12' && e.error === 'attachment_upload_timeout'),
+        3000,
+        `Expected timeout broadcast to BOTH card-11 and card-12, got ${JSON.stringify(statusEvents)}`,
+      );
+      assert(
+        attachedNames.length === 2 && attachedNames[0] === 'loss.png' && attachedNames[1] === 'loss-2.png',
+        `Expected cross-call_id disambiguation [loss.png, loss-2.png] and cardId dedupe, got ${JSON.stringify(attachedNames)}`,
+      );
+      assert(submitCount === 0, 'Timed out batch must not auto-submit');
+
+      // Retry card-11 only -> must NOT auto-submit yet because card-12 is still unresolved
+      waitResult = true;
+      const r1: any = { callId: '11', cardId: 'card-11', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r1, [makePngFile('loss.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r1 }));
+      await waitFor(() => statusEvents.some(e => e.cardId === 'card-11' && e.status === 'attached'), 2000, 'card-11 retry should attach');
+      await sleep(300);
+      assert(submitCount === 0, 'Retrying only 1 of 2 failed cards must NOT prematurely auto-submit');
+
+      // Retry card-12 -> clears last failed item and resumes auto-submit!
+      const r2: any = { callId: '12', cardId: 'card-12', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r2, [makePngFile('loss-2.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r2 }));
+      await waitFor(() => submitCount === 1, 3000, 'Retrying final failed card must resume auto-submit');
+
+      // P0-3: Partial error in same result preserves valid image, blocks auto-submit, and blocks subsequent call_id
+      const countBeforeP03 = attachedNames.length;
+      const pPartial: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '13',
+        cardId: 'card-13',
+        result: '<function_result call_id="13">partial</function_result>',
+        originHref: window.location.href,
+        imageSanitizationErrors: [{ index: 1, reason: 'image_too_large' }],
+      };
+      resultAttachmentAuthority.bind(pPartial, [makePngFile('valid-keep.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: pPartial }));
+      await waitFor(() => attachedNames.length === countBeforeP03 + 1, 2000, 'Valid image in partial-error result must still be attached');
+
+      const pAfter: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '14',
+        cardId: 'card-14',
+        result: '<function_result call_id="14">after-fail</function_result>',
+        originHref: window.location.href,
+      };
+      resultAttachmentAuthority.bind(pAfter, [makePngFile('should-skip.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: pAfter }));
+      await sleep(300);
+      assert(!attachedNames.includes('should-skip.png'), 'Subsequent call_id in failed batch must skip attachFiles');
+      assert(submitCount === 1, 'Partial-error batch must block auto-submit');
+
+      // P0-4: Retry when automation autoInsert is turned off must be rejected
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoInsert: false },
+      }));
+      const rOff: any = { callId: '15', cardId: 'card-15', originHref: window.location.href };
+      resultAttachmentAuthority.bind(rOff, [makePngFile('off.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: rOff }));
+      await waitFor(
+        () => statusEvents.some(e => e.cardId === 'card-15' && e.status === 'failed' && e.retryable === false),
+        2000,
+        'Retry with automation disabled must emit non-retryable failed status',
+      );
     } finally {
       document.removeEventListener('mcp:attachment-status', onStatus);
       automationService.cleanup();

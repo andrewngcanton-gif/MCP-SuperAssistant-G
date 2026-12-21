@@ -477,7 +477,18 @@ class ContextBridge {
                 if (response.errorMeta) error.toolErrorMeta = response.errorMeta;
                 reject(error);
               } else {
-                resolve(response.payload !== undefined ? response.payload : response);
+                const resolved = response.payload !== undefined ? response.payload : response;
+                if (
+                  Array.isArray(response.imageSanitizationErrors) &&
+                  resolved &&
+                  typeof resolved === 'object' &&
+                  !Array.isArray(resolved) &&
+                  !('imageSanitizationErrors' in resolved)
+                ) {
+                  resolve({ ...resolved, imageSanitizationErrors: response.imageSanitizationErrors });
+                } else {
+                  resolve(resolved);
+                }
               }
             } else {
               // No response but no error either - this might be normal for some message types

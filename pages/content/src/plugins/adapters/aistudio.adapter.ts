@@ -647,14 +647,28 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     let attachedCount = 0;
 
     for (const file of files) {
-      if (options?.signal?.aborted) {
-        return { success: false, baselineCount, attachedCount, error: 'aborted' };
-      }
       if (!file || file.size === 0) {
         return { success: false, baselineCount, attachedCount, error: 'Invalid file: file is empty or null' };
       }
+    }
 
-      const ok = await attachFileToChatInput(file, { signal: options?.signal });
+    const hiddenAttached = await tryAttachAistudioHiddenInput(files, ctx.composerRoot, options?.signal);
+    for (let i = 0; i < hiddenAttached; i++) {
+      const f = files[i];
+      attachedCount++;
+      this.emitExecutionCompleted(
+        'attachFile',
+        { fileName: f.name, fileType: f.type, fileSize: f.size },
+        { success: true, attachedCount },
+      );
+    }
+
+    for (const file of files.slice(hiddenAttached)) {
+      if (options?.signal?.aborted) {
+        return { success: false, baselineCount, attachedCount, error: 'aborted' };
+      }
+
+      const ok = await attachFileToChatInput(file, { signal: options?.signal, skipHiddenInput: true });
       if (!ok) {
         this.emitExecutionFailed('attachFile', `AI Studio failed to attach ${file.name}`);
         return { success: false, baselineCount, attachedCount, error: `Failed to attach ${file.name}` };
@@ -1878,9 +1892,65 @@ export const insertToolResultToChatInput = (result: any): boolean => {
  * @param file The file to attach
  * @returns Promise that resolves to true if successful
  */
+const waitForAistudioInputReaction = async (
+  composerRoot: Element | null,
+  beforeCount: number,
+  signal?: AbortSignal,
+  windowMs = 250,
+): Promise<boolean> => {
+  const check = () =>
+    countAistudioAttachments(composerRoot) > beforeCount || hasAistudioAttachmentLoading(composerRoot);
+  if (check()) return true;
+  const deadline = Date.now() + windowMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (check()) return true;
+  }
+  return check();
+};
+
+const tryAttachAistudioHiddenInput = async (
+  files: File[],
+  composerRoot: Element | null,
+  signal?: AbortSignal,
+): Promise<number> => {
+  if (!composerRoot || typeof DataTransfer !== 'function') return 0;
+  const fileInput = composerRoot.querySelector<HTMLInputElement>('input[type="file"]');
+  if (!fileInput || fileInput.disabled) return 0;
+  try {
+    if (files.length === 1 || fileInput.multiple) {
+      const beforeCount = countAistudioAttachments(composerRoot);
+      const dt = new DataTransfer();
+      for (const f of files) dt.items.add(f);
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, signal);
+      return reacted ? files.length : 0;
+    }
+    let attached = 0;
+    for (const f of files) {
+      if (signal?.aborted) break;
+      const beforeCount = countAistudioAttachments(composerRoot);
+      const dt = new DataTransfer();
+      dt.items.add(f);
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, signal);
+      if (!reacted) break;
+      attached++;
+    }
+    return attached;
+  } catch {
+    return 0;
+  }
+};
+
 export const attachFileToChatInput = async (
   file: File,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; skipHiddenInput?: boolean },
 ): Promise<boolean> => {
   try {
     if (options?.signal?.aborted) {
@@ -1896,21 +1966,16 @@ export const attachFileToChatInput = async (
 
     const composerRoot = isApps
       ? findAistudioAppsComposerRoot(chatInput)
-      : (chatInput.closest<HTMLElement>('ms-prompt-input-wrapper, .prompt-input-wrapper, .input-container, footer, form') ??
+      : (chatInput.closest<HTMLElement>('ms-prompt-box, ms-prompt-input-wrapper, .prompt-input-wrapper, .input-container, footer, form') ??
          chatInput.parentElement);
 
-    // Priority 1: hidden input[type="file"] with real DataTransfer.files + input/change
-    const fileInput =
-      composerRoot?.querySelector<HTMLInputElement>('input[type="file"]') ??
-      document.querySelector<HTMLInputElement>('input[type="file"]');
-    if (fileInput && !fileInput.disabled && typeof DataTransfer === 'function') {
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      fileInput.files = dt.files;
-      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      logger.debug(`Attached file ${file.name} via hidden input[type="file"]`);
-      return true;
+    // Priority 1: scoped hidden input[type="file"] inside active composer with reaction check
+    if (!options?.skipHiddenInput) {
+      const hiddenOk = await tryAttachAistudioHiddenInput([file], composerRoot, options?.signal);
+      if (hiddenOk > 0) {
+        logger.debug(`Attached file ${file.name} via scoped hidden input[type="file"]`);
+        return true;
+      }
     }
 
     if (options?.signal?.aborted) {

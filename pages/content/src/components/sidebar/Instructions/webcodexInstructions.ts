@@ -191,7 +191,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
   }
   if (names.readFiles) {
     searchReadClauses.push(
-      `Combine needed file ranges into one \`${names.readFiles}\` call (use \`start_line\`+\`limit\`, not \`end_line\`).`,
+      `Combine needed file ranges into one \`${names.readFiles}\` call (use \`start_line\`+\`limit\`, not \`end_line\`); don't re-read.`,
     );
   }
   if (searchReadClauses.length > 0) {
@@ -200,7 +200,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
 
   if (names.editProjectFiles) {
     bullets.push(
-      `- \`${names.editProjectFiles}\`: \`project\`,\`changes[]\`(\`kind\`+\`path\`); no multiline/quote/angle/retry.`,
+      `- \`${names.editProjectFiles}\`: \`project\`+\`changes[]\`(\`kind\`,\`path\`); no multiline/quote/angle/retry.`,
     );
   }
 
@@ -227,12 +227,12 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
   if (names.callRuntimeTool) {
     const parts = [`\`${names.callRuntimeTool}\` inspect_project_artifact(action:"image")`];
     if (names.runShell) {
-      parts.push(`resize >4MiB via \`${names.runShell}\``);
+      parts.push('crop/>4MiB: run_shell');
     }
     if (names.readFiles) {
-      parts.push(`not \`${names.readFiles}\``);
+      parts.push('not read_files');
     }
-    bullets.push(`- Img: ${parts.join('; ')}.`);
+    bullets.push(`- PNG/JPG/WebP: ${parts.join('; ')}.`);
   }
 
   if (bullets.length === 0) return '';
