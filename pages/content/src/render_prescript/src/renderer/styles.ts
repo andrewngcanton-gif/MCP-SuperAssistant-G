@@ -1635,4 +1635,89 @@ const baseStyles = `
   .function-result-user-text { white-space: pre-wrap; word-break: break-word; }
 `;
 
-export const styles = baseStyles + (HOST_OVERRIDES[location.hostname] ?? '');
+
+const imageAttachmentStyles = `
+  .mcp-image-attachments {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mcp-image-attachments-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 8px;
+  }
+  .mcp-image-attachment-card {
+    border: 1px solid rgba(128, 128, 128, 0.25);
+    border-radius: 8px;
+    overflow: hidden;
+    background: rgba(128, 128, 128, 0.06);
+    display: flex;
+    flex-direction: column;
+  }
+  .mcp-image-attachment-thumb {
+    width: 100%;
+    height: 84px;
+    object-fit: cover;
+    display: block;
+    background: rgba(0, 0, 0, 0.04);
+  }
+  .mcp-image-attachment-meta {
+    padding: 4px 6px;
+    font-size: 11px;
+    line-height: 1.3;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .mcp-image-attachment-name {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mcp-image-attachment-detail {
+    opacity: 0.72;
+    font-size: 10px;
+  }
+  .mcp-image-attachment-errors {
+    font-size: 12px;
+    color: #b42318;
+    background: rgba(217, 45, 32, 0.08);
+    border: 1px solid rgba(217, 45, 32, 0.25);
+    border-radius: 6px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .mcp-image-attachment-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(217, 45, 32, 0.08);
+    border: 1px solid rgba(217, 45, 32, 0.25);
+    color: #b42318;
+  }
+  .mcp-image-attachment-retry-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(217, 45, 32, 0.4);
+    background: rgba(217, 45, 32, 0.12);
+    color: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .mcp-image-attachment-retry-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+`;
+
+export const styles = baseStyles + imageAttachmentStyles + (HOST_OVERRIDES[location.hostname] ?? '');

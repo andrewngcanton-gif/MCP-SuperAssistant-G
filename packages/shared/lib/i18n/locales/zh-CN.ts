@@ -281,6 +281,11 @@ export const zhCN: Record<MessageKey, string> = {
   'card.errServerUnavailable': '服务器未连接，请检查连接设置。',
   'card.errConnectionError': '连接服务器失败，请尝试重新连接。',
   'card.errServerError': '服务器发生错误，请检查服务器状态。',
+  'card.retryAttachments': '重试挂图',
+  'card.retryingAttachments': '重试中...',
+  'card.imageAttachmentsLabel': '图片附件（{count}）',
+  'card.attachmentFailed': '挂图失败：{reason}',
+  'card.attachmentBlocked': '图片已拦截：{reason}',
 
   'chips.mcpInstructions': 'MCP指令',
   'chips.mcpReminder': 'MCP提醒',

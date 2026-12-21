@@ -280,6 +280,11 @@ export const en = {
   'card.errServerUnavailable': 'Server is disconnected. Please check your connection settings.',
   'card.errConnectionError': 'Connection to server failed. Please try reconnecting.',
   'card.errServerError': 'Server error occurred. Please check server status.',
+  'card.retryAttachments': 'Retry attachments',
+  'card.retryingAttachments': 'Retrying...',
+  'card.imageAttachmentsLabel': 'Image attachments ({count})',
+  'card.attachmentFailed': 'Attachment failed: {reason}',
+  'card.attachmentBlocked': 'Image blocked: {reason}',
 
   'chips.mcpInstructions': 'MCP Instructions',
   'chips.mcpReminder': 'MCP Reminder',
