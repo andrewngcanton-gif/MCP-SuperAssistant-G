@@ -386,3 +386,81 @@ export const submitAistudioAppsInput = (
     }, checkInterval);
   });
 };
+
+/** Resolve the enclosing composer root for `/app/apps` and `/apps/<id>`. */
+export const findAistudioAppsComposerRoot = (input?: HTMLElement | null): HTMLElement | null => {
+  const el = input ?? findAistudioAppsInput();
+  if (!el) return null;
+  return (
+    el.closest<HTMLElement>(APPS_COMPOSER_ROOT_SELECTOR) ??
+    el.closest<HTMLElement>('.input-container') ??
+    el.closest<HTMLElement>('.prompt-input-wrapper') ??
+    el.parentElement
+  );
+};
+
+/** Count deduplicated native attachment items inside an AI Studio composer root. */
+export const countAistudioAttachments = (scope: ParentNode | null): number => {
+  if (!scope) return 0;
+  const selectors = [
+    '.attachment-preview',
+    '.file-preview',
+    '.media-preview',
+    '.prompt-attachment',
+    'ms-prompt-media',
+    'ms-image-chunk',
+    'ms-media-chip',
+    'ms-uploaded-file',
+    '[data-testid*="attachment"]',
+    '[data-test-id*="attachment"]',
+    '[data-testid*="file-preview"]',
+    '[data-test-id*="file-preview"]',
+    'img[src^="blob:"]',
+    'img[src^="data:image/"]',
+  ].join(', ');
+
+  const rawMatches = Array.from(scope.querySelectorAll<HTMLElement>(selectors)).filter(el => {
+    if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+    if (el.closest('#mcp-input-chips-host')) return false;
+    if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) return false;
+    return true;
+  });
+
+  const matchSet = new Set<Element>(rawMatches);
+  let count = 0;
+  for (const el of rawMatches) {
+    let parent: Element | null = el.parentElement;
+    let nested = false;
+    while (parent && parent !== scope) {
+      if (matchSet.has(parent)) {
+        nested = true;
+        break;
+      }
+      parent = parent.parentElement;
+    }
+    if (!nested) count++;
+  }
+  return count;
+};
+
+/** Return true when any attachment upload spinner/progress indicator is active inside scope. */
+export const hasAistudioAttachmentLoading = (scope: ParentNode | null): boolean => {
+  if (!scope) return false;
+  const loadingSelectors = [
+    '[aria-busy="true"]',
+    '[role="progressbar"]',
+    'mat-progress-spinner',
+    'mat-progress-bar',
+    '.uploading',
+    '.upload-progress',
+    '.loading-spinner',
+  ].join(', ');
+  for (const el of scope.querySelectorAll<HTMLElement>(loadingSelectors)) {
+    if (!el.isConnected || el.hidden || el.closest('[hidden]')) continue;
+    if (el.closest('#mcp-input-chips-host')) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') continue;
+    return true;
+  }
+  return false;
+};

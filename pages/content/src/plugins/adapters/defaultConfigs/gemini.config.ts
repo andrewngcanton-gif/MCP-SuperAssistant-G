@@ -13,8 +13,8 @@ export const GEMINI_DEFAULT_CONFIG: AdapterConfig = {
     fileUploadButton: 'button[aria-label="Add files"], button[aria-label*="attach"]',
     fileInput: 'input[type="file"]',
     mainPanel: '.chat-web, .main-content, .conversation-container',
-    dropZone: 'div[xapfileselectordropzone], .text-input-field, .input-area, .ql-editor, .chat-input-container',
-    filePreview: '.file-preview, .xap-filed-upload-preview, .attachment-preview',
+    dropZone: 'div[xapfileselectordropzone], div[data-test-id="prompt-input"][data-lexical-editor="true"], [data-lexical-editor="true"], .text-input-field, .input-area, .ql-editor, .chat-input-container',
+    filePreview: '.file-preview, .xap-filed-upload-preview, .attachment-preview, uploader-file-preview, [data-test-id*="file-preview"], [data-testid*="file-preview"], [data-test-id*="attachment-preview"], [data-testid*="attachment-preview"]',
     buttonInsertionContainer: '.leading-actions-wrapper, .input-area .actions, .chat-input-actions',
     fallbackInsertion: '.input-area, .chat-input-container, .conversation-input',
     

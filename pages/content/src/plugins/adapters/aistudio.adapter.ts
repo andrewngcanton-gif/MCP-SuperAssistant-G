@@ -1,5 +1,5 @@
 import { BaseAdapterPlugin } from './base.adapter';
-import type { AdapterCapability, PluginContext, ChipAnchors } from '../plugin-types';
+import type { AdapterCapability, PluginContext, ChipAnchors, AttachmentAttachResult, AttachmentReadyOptions } from '../plugin-types';
 // import {
 //   findChatInputElement,
 //   insertTextToChatInput,
@@ -15,14 +15,24 @@ import {
   isAistudioSendButtonEnabled,
 } from '../../render_prescript/src/provenance/aistudioTurnGate';
 import {
+  countAistudioAttachments,
   findAistudioAppsButtonInsertionPoint,
+  findAistudioAppsComposerRoot,
   findAistudioAppsInput,
+  findAistudioAppsSendButton,
   getAistudioAppsChipAnchors,
+  hasAistudioAttachmentLoading,
   insertTextToAistudioAppsInput,
   isAistudioAppsRoute,
+  isAistudioAppsSendButtonEnabled,
   submitAistudioAppsInput,
   waitForAistudioAppsIdle,
 } from './aistudio-apps';
+import {
+  getCurrentConversationSessionId,
+  isFirstTurnIdMigration,
+  isSameConversationContext,
+} from '../../render_prescript/src/provenance/conversationRoute';
 
 /**
  * AI Studio Adapter for Google AI Studio (aistudio.google.com)
@@ -594,144 +604,159 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
    * Attach a file to the AI Studio chat input
    * Enhanced with better error handling and integration with new architecture
    */
+  private resolveActiveComposerRoot(): { input: HTMLElement; composerRoot: HTMLElement; isApps: boolean } | null {
+    const isApps = isAistudioAppsRoute();
+    const input = isApps ? findAistudioAppsInput() : findChatInputElement();
+    if (!input) return null;
+    const composerRoot = isApps
+      ? findAistudioAppsComposerRoot(input)
+      : (input.closest<HTMLElement>('ms-prompt-input-wrapper, .prompt-input-wrapper, .input-container, footer, form') ??
+         input.parentElement);
+    if (!composerRoot) return null;
+    return { input, composerRoot, isApps };
+  }
+
+  getAttachmentCount(): number {
+    const ctx = this.resolveActiveComposerRoot();
+    if (!ctx) return 0;
+    return countAistudioAttachments(ctx.composerRoot);
+  }
+
+  async attachFiles(
+    files: File[],
+    options?: { baselineCount?: number; signal?: AbortSignal },
+  ): Promise<AttachmentAttachResult> {
+    if (options?.signal?.aborted) {
+      return { success: false, baselineCount: options.baselineCount ?? 0, attachedCount: 0, error: 'aborted' };
+    }
+    if (!Array.isArray(files) || files.length === 0) {
+      return { success: false, baselineCount: options?.baselineCount ?? 0, attachedCount: 0, error: 'No files provided' };
+    }
+
+    const ctx = this.resolveActiveComposerRoot();
+    if (!ctx) {
+      return {
+        success: false,
+        baselineCount: options?.baselineCount ?? 0,
+        attachedCount: 0,
+        error: 'Active AI Studio composer not found',
+      };
+    }
+
+    const baselineCount = options?.baselineCount ?? countAistudioAttachments(ctx.composerRoot);
+    let attachedCount = 0;
+
+    for (const file of files) {
+      if (options?.signal?.aborted) {
+        return { success: false, baselineCount, attachedCount, error: 'aborted' };
+      }
+      if (!file || file.size === 0) {
+        return { success: false, baselineCount, attachedCount, error: 'Invalid file: file is empty or null' };
+      }
+
+      const ok = await attachFileToChatInput(file, { signal: options?.signal });
+      if (!ok) {
+        this.emitExecutionFailed('attachFile', `AI Studio failed to attach ${file.name}`);
+        return { success: false, baselineCount, attachedCount, error: `Failed to attach ${file.name}` };
+      }
+
+      attachedCount++;
+      this.emitExecutionCompleted(
+        'attachFile',
+        { fileName: file.name, fileType: file.type, fileSize: file.size },
+        { success: true, attachedCount },
+      );
+    }
+
+    return { success: true, baselineCount, attachedCount };
+  }
+
+  async waitForAttachmentsReady(options: AttachmentReadyOptions): Promise<boolean> {
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 15000, 100), 30000);
+    const targetCount = options.baselineCount + options.expectedAddedCount;
+    const signal = options.signal;
+    let startHref = window.location.href;
+    const startSessionId = getCurrentConversationSessionId();
+    const startIsApps = isAistudioAppsRoute();
+
+    const isRouteValid = (): boolean => {
+      if (isAistudioAppsRoute() !== startIsApps) return false;
+      if (window.location.href !== startHref) {
+        if (isFirstTurnIdMigration(startHref, window.location.href)) {
+          startHref = window.location.href;
+          return true;
+        }
+        if (!isSameConversationContext(startHref, window.location.href, startSessionId)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const isReady = (): boolean => {
+      if (signal?.aborted || !isRouteValid()) return false;
+      const ctx = this.resolveActiveComposerRoot();
+      if (!ctx) return false;
+      if (countAistudioAttachments(ctx.composerRoot) < targetCount) return false;
+      if (hasAistudioAttachmentLoading(ctx.composerRoot)) return false;
+      if (ctx.isApps) {
+        const sendBtn = findAistudioAppsSendButton(ctx.composerRoot);
+        return Boolean(sendBtn && isAistudioAppsSendButtonEnabled(sendBtn));
+      }
+      const sendBtn = findAistudioSendButton(ctx.input);
+      return Boolean(sendBtn && isAistudioSendButtonEnabled(sendBtn));
+    };
+
+    if (signal?.aborted) return false;
+    if (isReady()) return true;
+
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      let observer: MutationObserver | null = null;
+
+      const finish = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        clearInterval(intervalId);
+        observer?.disconnect();
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+
+      const check = () => {
+        if (signal?.aborted || !isRouteValid()) {
+          finish(false);
+          return;
+        }
+        if (isReady()) finish(true);
+      };
+
+      const onAbort = () => finish(false);
+      const timeoutId = setTimeout(() => finish(false), timeoutMs);
+      const intervalId = setInterval(check, 100);
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const ctx = this.resolveActiveComposerRoot();
+      if (ctx?.composerRoot && typeof MutationObserver === 'function') {
+        observer = new MutationObserver(check);
+        observer.observe(ctx.composerRoot, { childList: true, subtree: true, attributes: true });
+      }
+    });
+  }
+
   async attachFile(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean> {
     this.context.logger.debug(`Attempting to attach file: ${file.name} (${file.size} bytes, ${file.type})`);
-
-    try {
-      // Validate file before attempting attachment
-      if (!file || file.size === 0) {
-        this.emitExecutionFailed('attachFile', 'Invalid file: file is empty or null');
-        return false;
-      }
-
-      // Check if file upload is supported on current page
-      if (!this.supportsFileUpload()) {
-        this.emitExecutionFailed('attachFile', 'File upload not supported on current page');
-        return false;
-      }
-
-      // Use the proven chatInputHandler method
-      const success = await attachFileToChatInput(file);
-
-      if (success) {
-        this.emitExecutionCompleted('attachFile', {
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size
-        }, {
-          success: true,
-          method: 'chatInputHandler'
-        });
-        this.context.logger.debug(`File attached successfully via chatInputHandler: ${file.name}`);
-        return true;
-      } else {
-        this.context.logger.warn(`File attachment failed via chatInputHandler for: ${file.name}`);
-        this.emitExecutionFailed('attachFile', 'chatInputHandler failed to attach file');
-        return false;
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`Error attaching file to AI Studio: ${errorMessage}`);
-      this.emitExecutionFailed('attachFile', errorMessage);
+    if (!file || file.size === 0) {
+      this.emitExecutionFailed('attachFile', 'Invalid file: file is empty or null');
       return false;
     }
-  }
-
-  /**
-   * Method 1: Attach file via drag and drop simulation
-   */
-  private async attachFileViaDragDrop(file: File): Promise<boolean> {
-    try {
-      const chatInput = findChatInputElement();
-      if (!chatInput) {
-        this.context.logger.debug('No chat input found for drag-drop');
-        return false;
-      }
-
-      // Create a DataTransfer object
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
-
-      // Create custom events
-      const dragOverEvent = new DragEvent('dragover', {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer: dataTransfer,
-      });
-
-      const dropEvent = new DragEvent('drop', {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer: dataTransfer,
-      });
-
-      // Prevent default on dragover to enable drop
-      chatInput.addEventListener('dragover', e => e.preventDefault(), { once: true });
-      chatInput.dispatchEvent(dragOverEvent);
-
-      // Simulate the drop event
-      chatInput.dispatchEvent(dropEvent);
-
-      return true;
-    } catch (error) {
-      this.context.logger.debug(`Drag-drop method failed: ${error}`);
+    if (!this.supportsFileUpload()) {
+      this.emitExecutionFailed('attachFile', 'File upload not supported on current page');
       return false;
     }
-  }
-
-  /**
-   * Method 1: Attach file via hidden file input (Firefox-compatible)
-   */
-  private async attachFileViaInput(file: File): Promise<boolean> {
-    try {
-      // Find file input element (AI Studio should have one for manual uploads)
-      const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
-      if (!fileInput) {
-        logger.debug('No file input element found');
-        return false;
-      }
-
-      // Create DataTransfer object and add the file
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
-
-      // Set the files property on the input element
-      fileInput.files = dataTransfer.files;
-
-      // Trigger the change event to notify the application
-      const changeEvent = new Event('change', { bubbles: true });
-      fileInput.dispatchEvent(changeEvent);
-
-      logger.debug(`File attached via input element: ${file.name}`);
-      return true;
-    } catch (error) {
-      logger.debug(`File input method failed: ${error}`);
-      return false;
-    }
-  }
-
-  /**
-   * Method 2: Copy file to clipboard as fallback
-   */
-  private async attachFileViaClipboard(file: File): Promise<boolean> {
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          [file.type]: file,
-        }),
-      ]);
-
-      // Focus the textarea to make it easier to paste
-      const chatInput = findChatInputElement();
-      if (chatInput) {
-        chatInput.focus();
-      }
-
-      return true;
-    } catch (error) {
-      this.context.logger.debug(`Clipboard method failed: ${error}`);
-      return false;
-    }
+    const res = await this.attachFiles([file]);
+    return res.success;
   }
 
   /**
@@ -1853,99 +1878,117 @@ export const insertToolResultToChatInput = (result: any): boolean => {
  * @param file The file to attach
  * @returns Promise that resolves to true if successful
  */
-export const attachFileToChatInput = async (file: File): Promise<boolean> => {
+export const attachFileToChatInput = async (
+  file: File,
+  options?: { signal?: AbortSignal },
+): Promise<boolean> => {
   try {
-    // Detect browser
-    const isFirefox = navigator.userAgent.toLowerCase().includes('firefox');
-
-    if (isFirefox) {
-      // Firefox: Use file input method (drag-drop simulation doesn't work)
-      logger.debug('Firefox detected: Using file input method');
-
-      let fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
-
-      // If no file input exists, try to trigger it by clicking the "Add" button
-      if (!fileInput) {
-        logger.debug('No file input found, attempting to click Add button to create it');
-        const addButton = document.querySelector('button[aria-label*="Insert assets"], button[iconname="add_circle"]') as HTMLButtonElement;
-        if (addButton) {
-          addButton.click();
-          logger.debug('Clicked Add button, waiting for file input to appear');
-
-          // Wait for file input to appear (with timeout)
-          await new Promise(resolve => setTimeout(resolve, 300));
-          fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
-        }
-      }
-
-      if (fileInput) {
-        const dataTransfer = new DataTransfer();
-        dataTransfer.items.add(file);
-        fileInput.files = dataTransfer.files;
-        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        logger.debug(`File attached via input element (Firefox): ${file.name}`);
-        return true;
-      }
-
-      logger.debug('Firefox file input method failed: No file input element found');
+    if (options?.signal?.aborted) {
       return false;
-    } else {
-      // Chrome/Other browsers: Use drag-and-drop method (works well)
-      logger.debug('Chrome/Other browser detected: Using drag-and-drop method');
+    }
 
-      const chatInput = isAistudioAppsRoute() ? findAistudioAppsInput() : findChatInputElement();
+    const isApps = isAistudioAppsRoute();
+    const chatInput = isApps ? findAistudioAppsInput() : findChatInputElement();
+    if (!chatInput) {
+      logger.debug('Could not find AI Studio input element for file attachment');
+      return false;
+    }
 
-      if (!chatInput) {
-        logger.debug('Could not find AiStudio input element for file attachment');
-        return false;
-      }
+    const composerRoot = isApps
+      ? findAistudioAppsComposerRoot(chatInput)
+      : (chatInput.closest<HTMLElement>('ms-prompt-input-wrapper, .prompt-input-wrapper, .input-container, footer, form') ??
+         chatInput.parentElement);
 
-      // Create a DataTransfer object
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
-
-      // Create custom events
-      const dragOverEvent = new DragEvent('dragover', {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer: dataTransfer,
-      });
-
-      const dropEvent = new DragEvent('drop', {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer: dataTransfer,
-      });
-
-      // Prevent default on dragover to enable drop
-      chatInput.addEventListener('dragover', e => e.preventDefault(), { once: true });
-      chatInput.dispatchEvent(dragOverEvent);
-
-      // Simulate the drop event
-      chatInput.dispatchEvent(dropEvent);
-
-      // Try clipboard as additional fallback
-      try {
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            [file.type]: file,
-          }),
-        ]);
-
-        // Focus the textarea to make it easier to paste
-        chatInput.focus();
-        logger.debug('File copied to clipboard, user can now paste manually if needed');
-      } catch (clipboardError) {
-        logger.debug(`Could not copy to clipboard: ${clipboardError}`);
-      }
-
-      logger.debug(`Attached file ${file.name} to AiStudio input (Chrome)`);
+    // Priority 1: hidden input[type="file"] with real DataTransfer.files + input/change
+    const fileInput =
+      composerRoot?.querySelector<HTMLInputElement>('input[type="file"]') ??
+      document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (fileInput && !fileInput.disabled && typeof DataTransfer === 'function') {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      logger.debug(`Attached file ${file.name} via hidden input[type="file"]`);
       return true;
     }
+
+    if (options?.signal?.aborted) {
+      return false;
+    }
+
+    // Priority 2: real dragenter -> dragover -> drop with real DataTransfer
+    const beforeCount = countAistudioAttachments(composerRoot);
+    if (typeof DataTransfer === 'function') {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+
+      const makeDragEvent = (type: string): Event => {
+        let evt: Event;
+        if (typeof DragEvent === 'function') {
+          try {
+            evt = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+          } catch {
+            evt = new Event(type, { bubbles: true, cancelable: true });
+          }
+        } else {
+          evt = new Event(type, { bubbles: true, cancelable: true });
+        }
+        if (!(evt as any).dataTransfer) {
+          Object.defineProperty(evt, 'dataTransfer', { value: dt, configurable: true });
+        }
+        return evt;
+      };
+
+      const dropTarget = composerRoot?.querySelector<HTMLElement>('[data-dropzone], .dropzone, .input-container') ?? chatInput;
+      dropTarget.dispatchEvent(makeDragEvent('dragenter'));
+      dropTarget.dispatchEvent(makeDragEvent('dragover'));
+      const dropEvent = makeDragEvent('drop');
+      dropTarget.dispatchEvent(dropEvent);
+
+      if (
+        dropEvent.defaultPrevented ||
+        countAistudioAttachments(composerRoot) > beforeCount ||
+        hasAistudioAttachmentLoading(composerRoot)
+      ) {
+        logger.debug(`Attached file ${file.name} via real drop event`);
+        return true;
+      }
+    }
+
+    if (options?.signal?.aborted) {
+      return false;
+    }
+
+    // Priority 3: controlled paste fallback (no clipboard API writes)
+    if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const pasteEvent = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      if (!pasteEvent.clipboardData) {
+        Object.defineProperty(pasteEvent, 'clipboardData', { value: dt, configurable: true });
+      }
+      chatInput.dispatchEvent(pasteEvent);
+
+      if (
+        pasteEvent.defaultPrevented ||
+        countAistudioAttachments(composerRoot) > beforeCount ||
+        hasAistudioAttachmentLoading(composerRoot)
+      ) {
+        logger.debug(`Attached file ${file.name} via controlled paste event`);
+        return true;
+      }
+    }
+
+    logger.debug(`Failed to attach file ${file.name}: no upload handler accepted input/drop/paste`);
+    return false;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    logger.debug(`Error attaching file to AiStudio input: ${errorMessage}`);
-    logger.error('Error attaching file to AiStudio input:', error);
+    logger.error(`Error attaching file to AI Studio input: ${errorMessage}`);
     return false;
   }
 };

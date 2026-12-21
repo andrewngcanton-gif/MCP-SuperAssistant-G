@@ -1,5 +1,5 @@
 import { BaseAdapterPlugin } from './base.adapter';
-import type { AdapterCapability, PluginContext, ChipAnchors, ComposerSnapshot } from '../plugin-types';
+import type { AdapterCapability, PluginContext, ChipAnchors, ComposerSnapshot, AttachmentAttachResult, AttachmentReadyOptions } from '../plugin-types';
 import { adapterConfigManager, type AdapterConfig } from './defaultConfigs';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
@@ -713,81 +713,337 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    * Attach a file to the Gemini chat input
    * Enhanced with better error handling and integration with new architecture
    */
-  async attachFile(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean> {
-    this.context.logger.debug(`Attempting to attach file: ${file.name} (${file.size} bytes, ${file.type})`);
+  private countComposerAttachments(root: Element): number {
+    const selectors = [
+      '.file-preview',
+      '.xap-filed-upload-preview',
+      '.attachment-preview',
+      'uploader-file-preview',
+      'file-preview-container',
+      '[data-test-id*="file-preview"]',
+      '[data-testid*="file-preview"]',
+      '[data-test-id*="attachment-preview"]',
+      '[data-testid*="attachment-preview"]',
+      '[data-test-id*="attachment-chip"]',
+      '[data-testid*="attachment-chip"]',
+      'img[src^="blob:"]',
+      'img[src^="data:image/"]',
+    ].join(', ');
 
-    try {
-      // Validate file before attempting attachment
-      if (!file || file.size === 0) {
-        this.emitExecutionFailed('attachFile', 'Invalid file: file is empty or null');
-        return false;
+    const rawMatches = Array.from(root.querySelectorAll<HTMLElement>(selectors)).filter(el => {
+      if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+      if (el.closest('#mcp-input-chips-host')) return false;
+      if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) return false;
+      return true;
+    });
+
+    const matchSet = new Set<Element>(rawMatches);
+    let count = 0;
+    for (const el of rawMatches) {
+      let parent: Element | null = el.parentElement;
+      let nested = false;
+      while (parent && parent !== root) {
+        if (matchSet.has(parent)) {
+          nested = true;
+          break;
+        }
+        parent = parent.parentElement;
       }
+      if (!nested) count++;
+    }
+    return count;
+  }
 
-      // Check if file upload is supported on current page
-      if (!this.supportsFileUpload()) {
-        this.emitExecutionFailed('attachFile', 'File upload not supported on current page');
-        return false;
-      }
+  private hasComposerAttachmentLoading(root: Element): boolean {
+    const loadingSelectors = [
+      '[aria-busy="true"]',
+      '[role="progressbar"]',
+      'mat-progress-spinner',
+      'mat-progress-bar',
+      '.uploading',
+      '.upload-progress',
+      '.loading-spinner',
+    ].join(', ');
+    for (const el of root.querySelectorAll<HTMLElement>(loadingSelectors)) {
+      if (!el.isConnected || el.hidden || el.closest('[hidden]')) continue;
+      if (el.closest('#mcp-input-chips-host')) continue;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') continue;
+      return true;
+    }
+    return false;
+  }
 
-      // Load drop listener script into page context
-      const success = await this.injectFileDropListener();
-      if (!success) {
-        this.emitExecutionFailed('attachFile', 'Failed to inject file drop listener');
-        return false;
-      }
+  getAttachmentCount(): number {
+    const ctx = this.resolveComposerContext();
+    if (!ctx) return 0;
+    return this.countComposerAttachments(ctx.root);
+  }
 
-      // Read file as DataURL and post primitives to page context
-      const dataUrl = await this.readFileAsDataURL(file);
-
-      // Post message to page context for file drop simulation
-      window.postMessage(
-        {
-          type: 'MCP_DROP_FILE',
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size,
-          lastModified: file.lastModified,
-          fileData: dataUrl,
-        },
-        '*'
-      );
-
-      // Check for file preview to confirm success
-      const previewFound = await this.checkFilePreview();
-
-      if (previewFound) {
-        this.emitExecutionCompleted('attachFile', {
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size,
-          inputElement: options?.inputElement?.tagName || 'unknown'
-        }, {
-          success: true,
-          previewFound: true,
-          method: 'drag-drop-simulation'
-        });
-        this.context.logger.debug(`File attached successfully: ${file.name}`);
-        return true;
-      } else {
-        // Still consider it successful even if preview not found (optimistic)
-        this.emitExecutionCompleted('attachFile', {
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size
-        }, {
-          success: true,
-          previewFound: false,
-          method: 'drag-drop-simulation'
-        });
-        this.context.logger.debug(`File attachment initiated (preview not confirmed): ${file.name}`);
-        return true;
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`Error attaching file to Gemini: ${errorMessage}`);
-      this.emitExecutionFailed('attachFile', errorMessage);
+  private tryAttachViaHiddenFileInput(file: File, root: Element, explicitInput?: HTMLInputElement): boolean {
+    const fileInput =
+      explicitInput ??
+      root.querySelector<HTMLInputElement>(this.getSelector('fileInput')) ??
+      document.querySelector<HTMLInputElement>(this.getSelector('fileInput'));
+    if (!fileInput || fileInput.disabled) {
       return false;
     }
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async postDropWithAck(
+    file: File,
+    dropSelector: string | undefined,
+    signal?: AbortSignal,
+    timeoutMs = 5000,
+  ): Promise<{ accepted: boolean; reason?: string }> {
+    if (signal?.aborted) {
+      return { accepted: false, reason: 'aborted' };
+    }
+
+    const injected = await this.injectFileDropListener();
+    if (!injected) {
+      return { accepted: false, reason: 'failed_to_inject_drop_listener' };
+    }
+    if (signal?.aborted) {
+      return { accepted: false, reason: 'aborted' };
+    }
+
+    const buffer = await file.arrayBuffer();
+    if (signal?.aborted) {
+      return { accepted: false, reason: 'aborted' };
+    }
+
+    const requestId = `mcp-drop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const expectedOrigin = window.location.origin;
+
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = (res: { accepted: boolean; reason?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(res);
+      };
+
+      const onAbort = () => finish({ accepted: false, reason: 'aborted' });
+      const onMessage = (event: MessageEvent) => {
+        if (event.source !== window || event.origin !== expectedOrigin) return;
+        const data = event.data;
+        if (!data || data.type !== 'MCP_DROP_FILE_ACK' || data.requestId !== requestId) return;
+        if (data.status === 'accepted') {
+          finish({ accepted: true });
+        } else {
+          finish({ accepted: false, reason: typeof data.reason === 'string' ? data.reason : 'drop_rejected' });
+        }
+      };
+
+      const timer = setTimeout(() => finish({ accepted: false, reason: 'drop_ack_timeout' }), timeoutMs);
+      window.addEventListener('message', onMessage);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      try {
+        window.postMessage(
+          {
+            type: 'MCP_DROP_FILE',
+            requestId,
+            fileName: file.name,
+            fileType: file.type,
+            lastModified: file.lastModified,
+            fileBuffer: buffer,
+            dropSelector,
+          },
+          expectedOrigin,
+          [buffer],
+        );
+      } catch (error) {
+        finish({ accepted: false, reason: error instanceof Error ? error.message : String(error) });
+      }
+    });
+  }
+
+  private tryAttachViaControlledPaste(file: File, input: HTMLElement, root: Element): boolean {
+    if (typeof DataTransfer !== 'function' || typeof ClipboardEvent !== 'function') {
+      return false;
+    }
+    try {
+      const beforeCount = this.countComposerAttachments(root);
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const pasteEvent = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      if (!pasteEvent.clipboardData) {
+        Object.defineProperty(pasteEvent, 'clipboardData', { value: dt, configurable: true });
+      }
+      input.dispatchEvent(pasteEvent);
+      return pasteEvent.defaultPrevented || this.countComposerAttachments(root) > beforeCount;
+    } catch {
+      return false;
+    }
+  }
+
+  async attachFiles(
+    files: File[],
+    options?: { baselineCount?: number; signal?: AbortSignal; inputElement?: HTMLInputElement },
+  ): Promise<AttachmentAttachResult> {
+    if (options?.signal?.aborted) {
+      return { success: false, baselineCount: options.baselineCount ?? 0, attachedCount: 0, error: 'aborted' };
+    }
+    if (!Array.isArray(files) || files.length === 0) {
+      return { success: false, baselineCount: options?.baselineCount ?? 0, attachedCount: 0, error: 'No files provided' };
+    }
+
+    const ctx = this.resolveComposerContext();
+    if (!ctx) {
+      return {
+        success: false,
+        baselineCount: options?.baselineCount ?? 0,
+        attachedCount: 0,
+        error: 'Active Gemini composer not found',
+      };
+    }
+
+    const baselineCount = options?.baselineCount ?? this.countComposerAttachments(ctx.root);
+    let attachedCount = 0;
+
+    const dropSelector = ctx.root.querySelector('div[xapfileselectordropzone]')
+      ? 'div[xapfileselectordropzone]'
+      : isGeminiLexicalEditor(ctx.input)
+        ? 'div[data-test-id="prompt-input"][data-lexical-editor="true"]'
+        : '.text-input-field, .ql-editor';
+
+    for (const file of files) {
+      if (options?.signal?.aborted) {
+        return { success: false, baselineCount, attachedCount, error: 'aborted' };
+      }
+      if (!file || file.size === 0) {
+        return { success: false, baselineCount, attachedCount, error: 'Invalid file: file is empty or null' };
+      }
+
+      let ok = this.tryAttachViaHiddenFileInput(file, ctx.root, options?.inputElement);
+      let lastReason = 'hidden_input_unavailable';
+
+      if (!ok) {
+        const dropRes = await this.postDropWithAck(file, dropSelector, options?.signal);
+        ok = dropRes.accepted;
+        if (!ok && dropRes.reason) lastReason = dropRes.reason;
+      }
+
+      if (!ok && !options?.signal?.aborted) {
+        ok = this.tryAttachViaControlledPaste(file, ctx.input, ctx.root);
+        if (!ok) lastReason = `${lastReason}; paste_unhandled`;
+      }
+
+      if (!ok) {
+        this.emitExecutionFailed('attachFile', `Failed to attach ${file.name}: ${lastReason}`);
+        return { success: false, baselineCount, attachedCount, error: lastReason };
+      }
+
+      attachedCount++;
+      this.emitExecutionCompleted(
+        'attachFile',
+        { fileName: file.name, fileType: file.type, fileSize: file.size },
+        { success: true, attachedCount },
+      );
+    }
+
+    return { success: true, baselineCount, attachedCount };
+  }
+
+  async waitForAttachmentsReady(options: AttachmentReadyOptions): Promise<boolean> {
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 15000, 100), 30000);
+    const targetCount = options.baselineCount + options.expectedAddedCount;
+    const signal = options.signal;
+    const startHref = window.location.href;
+
+    const isReady = (): boolean => {
+      if (signal?.aborted) return false;
+      if (window.location.href !== startHref && !isFirstTurnIdMigration(startHref, window.location.href)) {
+        return false;
+      }
+      const ctx = this.resolveComposerContext();
+      if (!ctx) return false;
+      if (this.countComposerAttachments(ctx.root) < targetCount) return false;
+      if (this.hasComposerAttachmentLoading(ctx.root)) return false;
+      const sendControl = this.findUsableSendControl(ctx.root);
+      if (!sendControl || this.isControlDisabled(sendControl)) return false;
+      return true;
+    };
+
+    if (signal?.aborted) return false;
+    if (isReady()) return true;
+
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      let observer: MutationObserver | null = null;
+
+      const finish = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        clearInterval(intervalId);
+        observer?.disconnect();
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+
+      const check = () => {
+        if (signal?.aborted) {
+          finish(false);
+          return;
+        }
+        if (window.location.href !== startHref && !isFirstTurnIdMigration(startHref, window.location.href)) {
+          finish(false);
+          return;
+        }
+        if (isReady()) finish(true);
+      };
+
+      const onAbort = () => finish(false);
+      const timeoutId = setTimeout(() => finish(false), timeoutMs);
+      const intervalId = setInterval(check, 100);
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const ctx = this.resolveComposerContext();
+      if (ctx?.root && typeof MutationObserver === 'function') {
+        observer = new MutationObserver(check);
+        observer.observe(ctx.root, { childList: true, subtree: true, attributes: true });
+      }
+    });
+  }
+
+  async attachFile(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean> {
+    this.context.logger.debug(`Attempting to attach file: ${file.name} (${file.size} bytes, ${file.type})`);
+    if (!file || file.size === 0) {
+      this.emitExecutionFailed('attachFile', 'Invalid file: file is empty or null');
+      return false;
+    }
+    if (!this.supportsFileUpload()) {
+      this.emitExecutionFailed('attachFile', 'File upload not supported on current page');
+      return false;
+    }
+    const res = await this.attachFiles([file], { inputElement: options?.inputElement });
+    return res.success;
   }
 
   /**
@@ -1726,47 +1982,26 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private async injectFileDropListener(): Promise<boolean> {
+    if ((window as any).__mcpDragListener) {
+      return true;
+    }
     try {
       const listenerUrl = this.context.chrome.runtime.getURL('dragDropListener.js');
       const scriptEl = document.createElement('script');
       scriptEl.src = listenerUrl;
-      
+
       await new Promise<void>((resolve, reject) => {
         scriptEl.onload = () => resolve();
         scriptEl.onerror = () => reject(new Error('Failed to load drop listener script'));
         (document.head || document.documentElement).appendChild(scriptEl);
       });
-      
+
       scriptEl.remove();
       return true;
     } catch (error) {
       this.context.logger.error('Failed to inject file drop listener:', error);
       return false;
     }
-  }
-
-  private readFileAsDataURL(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-  }
-
-  private async checkFilePreview(): Promise<boolean> {
-    return new Promise(resolve => {
-      setTimeout(() => {
-        const filePreview = document.querySelector(this.getSelector('filePreview'));
-        if (filePreview) {
-          this.context.logger.debug('File preview element found after attachment');
-          resolve(true);
-        } else {
-          this.context.logger.warn('File preview element not found after attachment');
-          resolve(false);
-        }
-      }, 500);
-    });
   }
 
   private emitExecutionCompleted(toolName: string, parameters: any, result: any): void {

@@ -83,6 +83,20 @@ export interface ComposerSnapshot {
   draft: string;
 }
 
+export interface AttachmentAttachResult {
+  success: boolean;
+  baselineCount: number;
+  attachedCount: number;
+  error?: string;
+}
+
+export interface AttachmentReadyOptions {
+  baselineCount: number;
+  expectedAddedCount: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export interface AdapterPlugin {
   readonly name: string;
   readonly version: string;
@@ -121,6 +135,18 @@ export interface AdapterPlugin {
   /** Returns a non-null reason if the composer drifted from a previously captured snapshot. */
   getComposerChange?(snapshot: ComposerSnapshot): string | null;
   attachFile?(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean>;
+  getAttachmentCount?(): number;
+  getMaxBatchImages?(): number;
+  attachFiles?(
+    files: File[],
+    options?: {
+      baselineCount?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<AttachmentAttachResult>;
+  waitForAttachmentsReady?(
+    options: AttachmentReadyOptions,
+  ): Promise<boolean>;
 
   // Optional capabilities
   captureScreenshot?(): Promise<string>;

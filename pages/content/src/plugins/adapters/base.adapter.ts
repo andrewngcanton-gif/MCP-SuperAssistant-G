@@ -3,7 +3,9 @@ import type {
   PluginContext,
   AdapterCapability,
   DetectedTool,
-  ChipAnchors
+  ChipAnchors,
+  AttachmentAttachResult,
+  AttachmentReadyOptions,
 } from '../plugin-types';
 
 /**
@@ -71,6 +73,31 @@ export abstract class BaseAdapterPlugin implements AdapterPlugin {
 
   async attachFile(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean> {
     this.context.logger.warn('attachFile not implemented by this adapter.');
+    return false;
+  }
+
+  getAttachmentCount(): number {
+    return 0;
+  }
+
+  async attachFiles(
+    _files: File[],
+    options?: {
+      baselineCount?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<AttachmentAttachResult> {
+    this.context?.logger?.warn('attachFiles not implemented by this adapter.');
+    return {
+      success: false,
+      baselineCount: options?.baselineCount ?? 0,
+      attachedCount: 0,
+      error: 'attachFiles not implemented by this adapter',
+    };
+  }
+
+  async waitForAttachmentsReady(_options: AttachmentReadyOptions): Promise<boolean> {
+    this.context?.logger?.warn('waitForAttachmentsReady not implemented by this adapter.');
     return false;
   }
 

@@ -3,97 +3,103 @@
   if (window.__mcpDragListener) return;
   window.__mcpDragListener = true;
 
-  window.addEventListener('message', async event => {
-    if (event.source !== window || !event.data || event.data.type !== 'MCP_DROP_FILE') return;
-    let file, fileName, fileType, lastModified, randomText;
-    if (event.data.fileData) {
-      // Use posted file
-      fileName = event.data.fileName;
-      fileType = event.data.fileType;
-      lastModified = event.data.lastModified;
-      const blob = await fetch(event.data.fileData).then(res => res.blob());
-      file = new File([blob], fileName, { type: fileType, lastModified });
-      randomText = null;
+  function sendAck(requestId, status, reason) {
+    if (!requestId) return;
+    const payload = { type: 'MCP_DROP_FILE_ACK', requestId, status };
+    if (reason) payload.reason = reason;
+    window.postMessage(payload, window.location.origin);
+  }
+
+  function findDropZone(customSelector) {
+    if (typeof customSelector === 'string' && customSelector.trim()) {
+      try {
+        const matched = document.querySelector(customSelector);
+        if (matched) return matched;
+      } catch {
+        // Ignore invalid selector
+      }
     }
-    // else {
-    //   // Fallback: generate random file as in reference
-    //   const timestamp = new Date().toISOString();
-    //   const randomId = Math.random().toString(36).substring(2, 15);
-    //   randomText = `Random Text File\n------------------\nCreated: ${timestamp}\nID: ${randomId}\nContent: This is sample text content for testing purposes.\nThe random seed value is: ${Math.random().toFixed(6)}\n\nAdditional lines of random text:\n${Array(5).fill(0).map(() => Math.random().toString(36).substring(2)).join('\\n')}`;
-    //   const blob = new Blob([randomText], { type: 'text/plain' });
-    //   fileName = `random_text_${Date.now()}.txt`;
-    //   file = new File([blob], fileName, { type: 'text/plain', lastModified: Date.now() });
-    // }
-    // Target the drop zone with multiple fallback selectors
-    const dropZone =
-      document.querySelector('div[xapfileselectordropzone]') ||
-      document.querySelector('.text-input-field') ||
-      document.querySelector('.input-area') ||
-      document.querySelector('.ql-editor');
-    if (!dropZone) {
-      console.error('Drop zone not found using any of the selectors');
-      return;
+    const selectors = [
+      'div[xapfileselectordropzone]',
+      'div[data-test-id="prompt-input"][data-lexical-editor="true"]',
+      '[data-lexical-editor="true"]',
+      '.text-input-field',
+      '.input-area',
+      '.ql-editor',
+      '.chat-input-container',
+    ];
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      if (el) return el;
     }
-    console.log(`Found drop zone: ${dropZone.className}`);
-    // Create a more complete DataTransfer-like object
-    const dataTransfer = {
-      files: [file],
-      types: ['Files', 'application/x-moz-file'],
-      items: [
-        {
-          kind: 'file',
-          type: file.type,
-          getAsFile: function () {
-            return file;
-          },
-        },
-      ],
-      getData: function (format) {
-        if (format && format.toLowerCase() === 'text/plain' && randomText) return randomText;
-        return '';
-      },
-      setData: function () {},
-      clearData: function () {},
-      dropEffect: 'copy',
-      effectAllowed: 'copyMove',
-    };
-    // Create more complete drag events sequence
-    const dragEnterEvent = new Event('dragenter', { bubbles: true, cancelable: true });
-    const dragOverEvent = new Event('dragover', { bubbles: true, cancelable: true });
-    const dropEvent = new Event('drop', { bubbles: true, cancelable: true });
-    // Attach dataTransfer to all events
-    [dragEnterEvent, dragOverEvent, dropEvent].forEach(event => {
-      Object.defineProperty(event, 'dataTransfer', {
+    return null;
+  }
+
+  function createDragEvent(type, dataTransfer) {
+    let evt;
+    if (typeof DragEvent === 'function') {
+      try {
+        evt = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer });
+      } catch {
+        evt = new Event(type, { bubbles: true, cancelable: true });
+      }
+    } else {
+      evt = new Event(type, { bubbles: true, cancelable: true });
+    }
+    if (!evt.dataTransfer) {
+      Object.defineProperty(evt, 'dataTransfer', {
         value: dataTransfer,
         writable: false,
+        configurable: true,
       });
-    });
-    // Simulate preventDefault() calls that would happen in a real drag
-    dragOverEvent.preventDefault = function () {
-      console.log('dragover preventDefault called');
-      Event.prototype.preventDefault.call(this);
-    };
-    dropEvent.preventDefault = function () {
-      console.log('drop preventDefault called');
-      Event.prototype.preventDefault.call(this);
-    };
-    // Complete drag simulation sequence
-    console.log('Starting drag simulation sequence');
-    console.log('1. Dispatching dragenter event');
-    dropZone.dispatchEvent(dragEnterEvent);
-    console.log('2. Dispatching dragover event');
-    dropZone.dispatchEvent(dragOverEvent);
-    console.log('3. Dispatching drop event');
-    dropZone.dispatchEvent(dropEvent);
-    console.log('Drag and drop simulation completed successfully');
-    // Validate the operation worked by checking for file preview element
-    // setTimeout(() => {
-    //   const filePreview = document.querySelector('.file-preview');
-    //   if (filePreview) {
-    //     console.log('Success: File preview element found in DOM');
-    //   } else {
-    //     console.warn('Note: File preview element not found in DOM. The operation might still have worked.');
-    //   }
-    // }, 1000);
+    }
+    return evt;
+  }
+
+  window.addEventListener('message', event => {
+    if (event.source !== window) return;
+    if (event.origin !== window.location.origin) return;
+    const data = event.data;
+    if (!data || data.type !== 'MCP_DROP_FILE') return;
+
+    const requestId = typeof data.requestId === 'string' ? data.requestId : '';
+
+    try {
+      const buffer = data.fileBuffer;
+      const isBuffer =
+        buffer instanceof ArrayBuffer ||
+        (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(buffer));
+      if (!isBuffer || typeof data.fileName !== 'string' || !data.fileName) {
+        sendAck(requestId, 'rejected', 'invalid_payload');
+        return;
+      }
+
+      const file = new File([buffer], data.fileName, {
+        type: typeof data.fileType === 'string' ? data.fileType : '',
+        lastModified: typeof data.lastModified === 'number' ? data.lastModified : Date.now(),
+      });
+
+      const dropZone = findDropZone(data.dropSelector);
+      if (!dropZone) {
+        sendAck(requestId, 'rejected', 'drop_zone_not_found');
+        return;
+      }
+
+      if (typeof DataTransfer !== 'function') {
+        sendAck(requestId, 'rejected', 'data_transfer_unavailable');
+        return;
+      }
+
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(file);
+
+      dropZone.dispatchEvent(createDragEvent('dragenter', dataTransfer));
+      dropZone.dispatchEvent(createDragEvent('dragover', dataTransfer));
+      dropZone.dispatchEvent(createDragEvent('drop', dataTransfer));
+
+      sendAck(requestId, 'accepted');
+    } catch (error) {
+      sendAck(requestId, 'rejected', error instanceof Error ? error.message : String(error));
+    }
   });
 })();
