@@ -446,6 +446,94 @@ export const releaseRemovedFoldedHost = (removedRoot: Element): void => {
   });
 };
 
+
+const NATIVE_ATTACHMENT_CONTAINER_SELECTOR = [
+  '.file-preview',
+  '.xap-filed-upload-preview',
+  '.attachment-preview',
+  'uploader-file-preview',
+  'file-preview-container',
+  'ms-prompt-media',
+  'ms-image-chunk',
+  'ms-media-chip',
+  'ms-uploaded-file',
+  '[data-test-id*="attachment"]',
+  '[data-testid*="attachment"]',
+  '[data-test-id*="file-preview"]',
+  '[data-testid*="file-preview"]',
+  '[data-test-id*="image-preview"]',
+  '[data-testid*="image-preview"]',
+  '[data-test-id*="uploaded-image"]',
+  '[data-testid*="uploaded-image"]',
+].join(', ');
+
+const AVATAR_OR_ICON_HINT_RE = /\b(avatar|profile|user-icon|user-avatar|account-icon|emoji|favicon|badge-icon|toolbar-icon|button-icon)\b/i;
+
+function isLikelyAvatarOrSmallIcon(img: HTMLImageElement): boolean {
+  const hints = [
+    img.className,
+    img.getAttribute('alt') || '',
+    img.getAttribute('aria-label') || '',
+    img.getAttribute('data-testid') || '',
+    img.getAttribute('data-test-id') || '',
+    img.closest('[data-testid], [data-test-id], [aria-label]')?.getAttribute('data-testid') || '',
+    img.closest('[data-testid], [data-test-id], [aria-label]')?.getAttribute('data-test-id') || '',
+    img.closest('[aria-label]')?.getAttribute('aria-label') || '',
+  ].join(' ');
+  if (AVATAR_OR_ICON_HINT_RE.test(hints)) {
+    return true;
+  }
+  const wAttr = Number(img.getAttribute('width') || 0);
+  const hAttr = Number(img.getAttribute('height') || 0);
+  const explicitSmall = (wAttr > 0 && wAttr <= 32) || (hAttr > 0 && hAttr <= 32);
+  if (explicitSmall && img.closest('button, .avatar, .profile, [role="button"]')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a user bubble contains native attachments or images that must never be
+ * hidden, moved, or replaced by folding. Covers blob:, data:image/, and remote http(s): images
+ * (e.g. lh3.googleusercontent.com after page reload). Excludes extension-created images
+ * ([data-mcp-extension-image="1"]) and reliably identifiable avatars/small icons.
+ * Defaults conservatively to true (protect) when an image cannot be reliably classified.
+ */
+export const hasNativeAttachmentInsideHost = (block: HTMLElement): boolean => {
+  if (!block) return false;
+
+  const containers = block.querySelectorAll<HTMLElement>(NATIVE_ATTACHMENT_CONTAINER_SELECTOR);
+  for (const el of containers) {
+    if (el.closest(`[${FOLDED_MOUNT_ATTR}]`)) continue;
+    if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) continue;
+    return true;
+  }
+
+  const images = block.querySelectorAll<HTMLImageElement>('img');
+  for (const img of images) {
+    if (img.getAttribute('data-mcp-extension-image') === '1') continue;
+    if (img.closest('[data-mcp-extension-image="1"]')) continue;
+    if (img.closest(`[${FOLDED_MOUNT_ATTR}]`)) continue;
+
+    const src = (img.getAttribute('src') || img.src || '').trim().toLowerCase();
+    if (isLikelyAvatarOrSmallIcon(img)) {
+      continue;
+    }
+    if (
+      src.startsWith('blob:') ||
+      src.startsWith('data:image/') ||
+      src.startsWith('https://') ||
+      src.startsWith('http://')
+    ) {
+      return true;
+    }
+    // Unclassifiable img element -> conservative protection (skip folding).
+    return true;
+  }
+
+  return false;
+};
+
 const mountFoldedBlock = (
   block: HTMLElement,
   mountNode: HTMLElement,
@@ -454,6 +542,9 @@ const mountFoldedBlock = (
   signature: string,
   trackInRenderedMap: boolean,
 ): boolean => {
+  if (hasNativeAttachmentInsideHost(block)) {
+    return false;
+  }
   const nonDestructive = isNonDestructiveHost(block);
   if (nonDestructive) {
     const parent = block.parentNode;
@@ -914,6 +1005,12 @@ const mountClassifiedFold = (block: HTMLElement, classified: ClassifiedFoldableC
  */
 export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { current: boolean }): boolean => {
   try {
+    if (hasNativeAttachmentInsideHost(block)) {
+      if (mountedResultFolds.get(block)?.nonDestructive) {
+        unmountNonDestructiveFold(block);
+      }
+      return false;
+    }
     const nonDestructive = isNonDestructiveHost(block);
     const existing = mountedResultFolds.get(block);
 

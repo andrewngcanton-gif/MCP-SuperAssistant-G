@@ -1,0 +1,503 @@
+import { GeminiAdapter } from '@src/plugins/adapters/gemini.adapter';
+import { AIStudioAdapter } from '@src/plugins/adapters/aistudio.adapter';
+import { automationService } from '@src/services/automation.service';
+import { resultAttachmentAuthority } from '@src/services/resultAttachmentAuthority';
+import { hasNativeAttachmentInsideHost } from '@src/render_prescript/src/renderer/functionResult';
+import { useUIStore } from '@src/stores/ui.store';
+import { useAdapterStore } from '@src/stores/adapter.store';
+import { DEFAULT_MAX_BATCH_IMAGES, MAX_BATCH_IMAGE_BYTES } from '@extension/shared';
+
+declare global {
+  interface Window {
+    __setMockHost: (h: string) => void;
+    __setMockPath: (p: string) => void;
+    __testResults?: Array<{ name: string; pass: boolean; error?: string }>;
+    __testsDone?: boolean;
+  }
+}
+
+const results: Array<{ name: string; pass: boolean; error?: string }> = [];
+const assert = (cond: unknown, msg: string): void => {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+};
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const waitFor = async (cond: () => boolean, ms: number, msg: string): Promise<void> => {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() >= deadline) throw new Error(msg);
+    await sleep(30);
+  }
+};
+
+async function runTest(name: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+    results.push({ name, pass: true });
+  } catch (err: any) {
+    results.push({ name, pass: false, error: err?.stack || String(err) });
+  }
+}
+
+function attachMockContext<T>(adapter: T): T {
+  const noop = () => {};
+  (adapter as any).context = {
+    logger: { debug: noop, info: noop, warn: noop, error: noop },
+    eventBus: { emit: noop, on: noop, off: noop },
+    stores: { ui: useUIStore.getState() },
+  };
+  return adapter;
+}
+
+function makePngFile(name: string, sizeBytes = 64): File {
+  const bytes = new Uint8Array(sizeBytes);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return new File([bytes], name, { type: 'image/png' });
+}
+
+function mountGeminiComposer(variant: 'legacy' | 'capsule', opts?: { withHiddenInput?: boolean }) {
+  document.body.innerHTML = '';
+  const root = document.createElement('div');
+  root.className = variant === 'capsule' ? 'prompt-input-container' : 'input-area-container';
+  const inner = document.createElement('div');
+  inner.className = variant === 'capsule' ? 'prompt-input-inner' : 'input-area';
+
+  const editor = document.createElement('div');
+  editor.setAttribute('contenteditable', 'true');
+  if (variant === 'capsule') {
+    editor.setAttribute('data-test-id', 'prompt-input');
+    editor.setAttribute('data-lexical-editor', 'true');
+    editor.setAttribute('role', 'textbox');
+  } else {
+    editor.className = 'ql-editor textarea new-input-ui';
+  }
+  Object.assign(editor.style, { width: '320px', height: '48px', display: 'block' });
+
+  const previews = document.createElement('div');
+  previews.className = 'attachment-previews';
+
+  const sendBtn = document.createElement('button');
+  sendBtn.type = 'button';
+  sendBtn.className = 'send-button';
+  sendBtn.setAttribute('aria-label', 'Send message');
+  sendBtn.disabled = false;
+  Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+
+  let fileInput: HTMLInputElement | null = null;
+  if (opts?.withHiddenInput !== false) {
+    fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/*';
+    fileInput.style.display = 'none';
+    fileInput.addEventListener('change', () => {
+      const files = Array.from(fileInput?.files ?? []);
+      for (const f of files) {
+        const chip = document.createElement('div');
+        chip.className = 'file-preview';
+        chip.setAttribute('data-testid', 'attachment-preview');
+        chip.textContent = f.name;
+        previews.appendChild(chip);
+      }
+    });
+    inner.appendChild(fileInput);
+  }
+
+  inner.append(previews, editor, sendBtn);
+  root.appendChild(inner);
+  document.body.appendChild(root);
+
+  const addLoadingSpinner = () => {
+    const sp = document.createElement('div');
+    sp.setAttribute('role', 'progressbar');
+    sp.className = 'upload-spinner';
+    previews.appendChild(sp);
+    return sp;
+  };
+
+  const addPreexistingPreview = (label: string) => {
+    const chip = document.createElement('div');
+    chip.className = 'file-preview';
+    chip.setAttribute('data-testid', 'attachment-preview');
+    chip.textContent = label;
+    previews.appendChild(chip);
+    return chip;
+  };
+
+  return { root, editor, previews, sendBtn, fileInput, addLoadingSpinner, addPreexistingPreview };
+}
+
+function mountAistudioPlayground() {
+  document.body.innerHTML = '';
+  const promptBox = document.createElement('ms-prompt-box');
+  const box = document.createElement('div');
+  box.className = 'prompt-box-container';
+  const previews = document.createElement('div');
+  previews.className = 'uploaded-files';
+
+  const ta = document.createElement('textarea');
+  ta.className = 'cdk-textarea-autosize textarea';
+  ta.setAttribute('aria-label', 'Enter a prompt');
+  Object.assign(ta.style, { width: '320px', height: '48px', display: 'block' });
+
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = 'image/*';
+  fileInput.style.display = 'none';
+  fileInput.addEventListener('change', () => {
+    for (const f of Array.from(fileInput.files ?? [])) {
+      const chip = document.createElement('ms-prompt-media');
+      chip.textContent = f.name;
+      previews.appendChild(chip);
+    }
+  });
+
+  const msRun = document.createElement('ms-run-button');
+  const runBtn = document.createElement('button');
+  runBtn.type = 'submit';
+  runBtn.textContent = 'Run  Ctrl  keyboard_return';
+  Object.assign(runBtn.style, { width: '80px', height: '36px', display: 'inline-block' });
+  msRun.appendChild(runBtn);
+
+  box.append(previews, ta, fileInput, msRun);
+  promptBox.appendChild(box);
+  document.body.appendChild(promptBox);
+
+  return { promptBox, box, previews, ta, fileInput, runBtn };
+}
+
+function mountAistudioApps() {
+  document.body.innerHTML = '';
+  const form = document.createElement('ms-applet-generator-form');
+  const container = document.createElement('div');
+  container.className = 'input-container';
+  const previews = document.createElement('div');
+  previews.className = 'apps-previews';
+
+  const editor = document.createElement('div');
+  editor.className = 'textarea prompt-textarea';
+  editor.setAttribute('role', 'textbox');
+  editor.setAttribute('contenteditable', 'plaintext-only');
+  Object.assign(editor.style, { width: '320px', height: '48px', display: 'block' });
+
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = 'image/*';
+  fileInput.style.display = 'none';
+  fileInput.addEventListener('change', () => {
+    for (const f of Array.from(fileInput.files ?? [])) {
+      const chip = document.createElement('ms-uploaded-file');
+      chip.textContent = f.name;
+      previews.appendChild(chip);
+    }
+  });
+
+  const buttonsRow = document.createElement('div');
+  buttonsRow.className = 'buttons-row';
+  const sendBtn = document.createElement('button');
+  sendBtn.type = 'button';
+  sendBtn.setAttribute('aria-label', 'Send');
+  sendBtn.textContent = 'Send';
+  Object.assign(sendBtn.style, { width: '60px', height: '36px', display: 'inline-block' });
+  buttonsRow.appendChild(sendBtn);
+
+  container.append(previews, editor, fileInput, buttonsRow);
+  form.appendChild(container);
+  document.body.appendChild(form);
+
+  return { form, container, previews, editor, fileInput, sendBtn };
+}
+
+async function main(): Promise<void> {
+  await runTest('Gemini legacy Quill attaches via hidden input and respects baseline+delta & loading spinner', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/legacy-img');
+    const page = mountGeminiComposer('legacy');
+    page.addPreexistingPreview('user-existing.png');
+    const spinner = page.addLoadingSpinner();
+
+    const origClipboardWrite = navigator.clipboard?.write;
+    let clipboardWrites = 0;
+    if (navigator.clipboard) {
+      (navigator.clipboard as any).write = () => {
+        clipboardWrites++;
+        return Promise.resolve();
+      };
+    }
+    try {
+      const adapter = attachMockContext(new GeminiAdapter());
+      const baseline = adapter.getAttachmentCount();
+      assert(baseline === 1, `expected baseline 1, got ${baseline}`);
+
+      const res = await adapter.attachFiles([makePngFile('mcp-legacy.png')], { baselineCount: baseline });
+      assert(res.success && res.attachedCount === 1, `attachFiles failed: ${JSON.stringify(res)}`);
+      assert(adapter.getAttachmentCount() === 2, 'expected 2 total previews after attach');
+      assert(clipboardWrites === 0, 'must never call navigator.clipboard.write()');
+
+      let readyResolved = false;
+      const readyPromise = adapter
+        .waitForAttachmentsReady({ baselineCount: 1, expectedAddedCount: 1, timeoutMs: 2500 })
+        .then(v => {
+          readyResolved = true;
+          return v;
+        });
+      await sleep(180);
+      assert(!readyResolved, 'waitForAttachmentsReady must wait while spinner is visible');
+      spinner.remove();
+      assert((await readyPromise) === true, 'waitForAttachmentsReady must resolve true after spinner disappears');
+    } finally {
+      if (navigator.clipboard && origClipboardWrite) {
+        (navigator.clipboard as any).write = origClipboardWrite;
+      }
+    }
+  });
+
+  await runTest('Gemini capsule Lexical falls back to main-world MCP_DROP_FILE + ACK when hidden input absent', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/capsule-img');
+    const page = mountGeminiComposer('capsule', { withHiddenInput: false });
+    const dropMessages: any[] = [];
+
+    const origPostMessage = window.postMessage.bind(window);
+    let capturedTargetOrigin: string | undefined;
+    let capturedTransfer: any[] | undefined;
+    (window as any).postMessage = (data: any, targetOrigin: string, transfer?: any[]) => {
+      if (data?.type === 'MCP_DROP_FILE') {
+        dropMessages.push(data);
+        capturedTargetOrigin = targetOrigin;
+        capturedTransfer = transfer;
+        const chip = document.createElement('div');
+        chip.className = 'file-preview';
+        chip.textContent = data.fileName || 'dropped.png';
+        page.previews.appendChild(chip);
+        setTimeout(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { type: 'MCP_DROP_FILE_ACK', requestId: data.requestId, status: 'accepted' },
+              origin: window.location.origin,
+              source: window,
+            }),
+          );
+        }, 10);
+        return;
+      }
+      return origPostMessage(data, targetOrigin, transfer);
+    };
+    try {
+      const adapter = attachMockContext(new GeminiAdapter());
+      (adapter as any).injectFileDropListener = async () => true;
+      const res = await adapter.attachFiles([makePngFile('mcp-capsule.png')], { baselineCount: 0 });
+      assert(res.success && res.attachedCount === 1, `capsule drop attach failed: ${JSON.stringify(res)}`);
+      assert(dropMessages.length === 1, `expected 1 MCP_DROP_FILE message, got ${dropMessages.length}`);
+      assert(capturedTargetOrigin === window.location.origin && capturedTargetOrigin !== '*', `targetOrigin must match origin, got ${capturedTargetOrigin}`);
+      assert(dropMessages[0].fileBuffer instanceof ArrayBuffer, 'MCP_DROP_FILE must transfer ArrayBuffer');
+      assert(Array.isArray(capturedTransfer) && capturedTransfer.length === 1 && capturedTransfer[0] === dropMessages[0].fileBuffer, 'fileBuffer must be in transfer list');
+      const ready = await adapter.waitForAttachmentsReady({ baselineCount: 0, expectedAddedCount: 1, timeoutMs: 2000 });
+      assert(ready === true, 'capsule waitForAttachmentsReady must resolve true');
+    } finally {
+      window.postMessage = origPostMessage;
+    }
+  });
+
+  await runTest('Gemini attachFiles stops immediately when AbortSignal is aborted', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/abort-test');
+    mountGeminiComposer('legacy');
+    const adapter = attachMockContext(new GeminiAdapter());
+    const ac = new AbortController();
+    ac.abort();
+    const res = await adapter.attachFiles([makePngFile('never.png')], { baselineCount: 0, signal: ac.signal });
+    assert(!res.success && res.attachedCount === 0 && res.error === 'aborted', `expected aborted result, got ${JSON.stringify(res)}`);
+  });
+
+  await runTest('AI Studio Playground attaches via hidden input and respects upload readiness', async () => {
+    window.__setMockHost('aistudio.google.com');
+    window.__setMockPath('/prompts/new_chat');
+    const page = mountAistudioPlayground();
+    const adapter = attachMockContext(new AIStudioAdapter());
+    const res = await adapter.attachFiles([makePngFile('aistudio-pg.png')], { baselineCount: 0 });
+    assert(res.success && res.attachedCount === 1, `AI Studio Playground attach failed: ${JSON.stringify(res)}`);
+    assert(page.previews.querySelectorAll('ms-prompt-media').length === 1, 'expected 1 ms-prompt-media preview');
+    const ready = await adapter.waitForAttachmentsReady({ baselineCount: 0, expectedAddedCount: 1, timeoutMs: 2000 });
+    assert(ready === true, 'AI Studio Playground waitForAttachmentsReady must succeed');
+  });
+
+  await runTest('AI Studio Apps (/app/apps) attaches via hidden input without clipboard API', async () => {
+    window.__setMockHost('aistudio.google.com');
+    window.__setMockPath('/app/apps');
+    const page = mountAistudioApps();
+    const adapter = attachMockContext(new AIStudioAdapter());
+    const res = await adapter.attachFiles([makePngFile('aistudio-apps.png')], { baselineCount: 0 });
+    assert(res.success && res.attachedCount === 1, `AI Studio Apps attach failed: ${JSON.stringify(res)}`);
+    assert(page.previews.querySelectorAll('ms-uploaded-file').length === 1, 'expected 1 ms-uploaded-file preview');
+    const ready = await adapter.waitForAttachmentsReady({ baselineCount: 0, expectedAddedCount: 1, timeoutMs: 2000 });
+    assert(ready === true, 'AI Studio Apps waitForAttachmentsReady must succeed');
+  });
+
+  await runTest('hasNativeAttachmentInsideHost protects remote https:, blob:, data:image/ in real DOM and skips extension/avatar images', async () => {
+    const makeDiv = (html: string) => {
+      const d = document.createElement('div');
+      d.innerHTML = html;
+      return d;
+    };
+    assert(hasNativeAttachmentInsideHost(makeDiv('<img src="https://lh3.googleusercontent.com/reloaded-img" />')) === true, 'remote https img must be protected');
+    assert(hasNativeAttachmentInsideHost(makeDiv('<img src="blob:https://gemini.google.com/abc" />')) === true, 'blob img must be protected');
+    assert(hasNativeAttachmentInsideHost(makeDiv('<img src="data:image/png;base64,AAAA" />')) === true, 'data:image img must be protected');
+    assert(hasNativeAttachmentInsideHost(makeDiv('<img data-mcp-extension-image="1" src="blob:https://gemini.google.com/ext" />')) === false, 'extension img must be ignored');
+    assert(hasNativeAttachmentInsideHost(makeDiv('<img class="user-avatar" src="https://lh3.googleusercontent.com/avatar" />')) === false, 'user-avatar must be ignored');
+    assert(hasNativeAttachmentInsideHost(makeDiv('<button><img width="16" height="16" src="https://example.com/icon.png" /></button>')) === false, 'small button icon must be ignored');
+  });
+
+  await runTest('AutomationService coalesces parallel image results, dedupes duplicates, blocks on sanitization/limit errors, and supports retry', async () => {
+    window.__setMockHost('test-auto.local');
+    window.__setMockPath('/app/auto-batch');
+    document.body.innerHTML = '';
+
+    const attachedCalls: string[][] = [];
+    const insertedTexts: string[] = [];
+    let submitCount = 0;
+    let waitCalls = 0;
+    let shouldFailNextAttach = false;
+    const statusEvents: any[] = [];
+
+    const onStatus = (ev: Event) => statusEvents.push((ev as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    const mockPlugin: any = {
+      name: 'MockGemini',
+      hostnames: ['gemini.google.com'],
+      getAttachmentCount: () => attachedCalls.reduce((n, g) => n + g.length, 0),
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        if (shouldFailNextAttach) {
+          shouldFailNextAttach = false;
+          return { success: false, baselineCount: options?.baselineCount ?? 0, attachedCount: 0, error: 'drop_timeout' };
+        }
+        attachedCalls.push(files.map(f => f.name));
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => {
+        waitCalls++;
+        return true;
+      },
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      insertText: async (text: string) => {
+        insertedTexts.push(text);
+        return true;
+      },
+      submitForm: async () => {
+        submitCount++;
+        return true;
+      },
+      insertTextIntoInput: async (text: string) => {
+        insertedTexts.push(text);
+        return true;
+      },
+      triggerSubmission: async () => {
+        submitCount++;
+        return true;
+      },
+    };
+
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'MockGemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.05, autoSubmitDelay: 0.1 },
+    }));
+    await automationService.initialize();
+
+    try {
+      // 1) Mixed text + image, followed by duplicate event
+      const d1: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '1',
+        invocationId: 'inv-1',
+        result: '<function_result call_id="1">image ok</function_result>',
+        originHref: window.location.href,
+        isFileAttachment: false,
+      };
+      resultAttachmentAuthority.bind(d1, [makePngFile('shot-1.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+
+      await waitFor(() => submitCount >= 1, 3000, 'Expected 1 coalesced submit for mixed text+image');
+      await sleep(200);
+      assert(attachedCalls.length === 1 && attachedCalls[0][0] === 'shot-1.png', `expected 1 attach call, got ${JSON.stringify(attachedCalls)}`);
+      assert(insertedTexts.some(t => !t.includes('data:image/')), 'inserted text must not contain Base64');
+      assert(waitCalls >= 1, 'waitForAttachmentsReady fence must be invoked before submit');
+      assert(submitCount === 1, `duplicate event must not double-submit, got ${submitCount}`);
+
+      // 2) Sanitization error blocks auto-submit
+      const dErr: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '2',
+        invocationId: 'inv-2',
+        result: '<function_result call_id="2">bad img</function_result>',
+        originHref: window.location.href,
+        imageSanitizationErrors: [{ index: 0, reason: 'mime_not_allowed' }],
+      };
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dErr }));
+      await sleep(300);
+      assert(statusEvents.some(e => e.callId === '2' && e.status === 'blocked'), 'sanitization error must emit blocked status');
+      assert(submitCount === 1, 'sanitization error must block auto-submit');
+
+      // 3) Batch limit > 8 images blocks auto-submit
+      const dLimit: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '3',
+        invocationId: 'inv-3',
+        result: '<function_result call_id="3">too many</function_result>',
+        originHref: window.location.href,
+      };
+      const nineFiles = Array.from({ length: DEFAULT_MAX_BATCH_IMAGES + 1 }, (_, i) => makePngFile(`bulk-${i}.png`));
+      resultAttachmentAuthority.bind(dLimit, nineFiles);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dLimit }));
+      await sleep(300);
+      assert(statusEvents.some(e => e.callId === '3' && e.status === 'blocked'), 'batch > 8 images must emit blocked status');
+      assert(submitCount === 1, 'batch > 8 images must block auto-submit');
+
+      // 4) Batch bytes > 12 MiB blocks auto-submit
+      const dBytes: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '4',
+        invocationId: 'inv-4',
+        result: '<function_result call_id="4">too big</function_result>',
+        originHref: window.location.href,
+      };
+      resultAttachmentAuthority.bind(dBytes, [makePngFile('huge.png', MAX_BATCH_IMAGE_BYTES + 1024)]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dBytes }));
+      await sleep(300);
+      assert(statusEvents.some(e => e.callId === '4' && e.status === 'blocked'), 'batch > 12 MiB must emit blocked status');
+
+      // 5) Retryable failure -> manual mcp:retry-attachments succeeds without re-running MCP tool
+      shouldFailNextAttach = true;
+      const dFail: any = {
+        functionName: 'webcodex.call_runtime_tool',
+        callId: '5',
+        invocationId: 'inv-5',
+        result: '<function_result call_id="5">retry me</function_result>',
+        originHref: window.location.href,
+      };
+      const retryFile = makePngFile('retry-1.png');
+      resultAttachmentAuthority.bind(dFail, [retryFile]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dFail }));
+      await sleep(300);
+      assert(statusEvents.some(e => e.callId === '5' && e.status === 'failed' && e.retryable === true), 'failure must emit retryable failed status');
+
+      const retryDetail: any = {
+        callId: '5',
+        invocationId: 'inv-5',
+        originHref: window.location.href,
+      };
+      resultAttachmentAuthority.bind(retryDetail, [retryFile]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: retryDetail }));
+      await waitFor(() => statusEvents.some(e => e.callId === '5' && e.status === 'attached'), 2000, 'manual retry must emit attached status');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  window.__testResults = results;
+  window.__testsDone = true;
+}
+
+void main();

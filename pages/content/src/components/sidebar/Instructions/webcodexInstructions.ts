@@ -26,6 +26,7 @@ export interface WebCodexFileTools {
   runScript?: string;
   searchProjectTexts?: string;
   readFiles?: string;
+  callRuntimeTool?: string;
 }
 
 const parseToolSchemaObject = (tool: AdvertisedTool | undefined): Record<string, unknown> | null => {
@@ -80,6 +81,7 @@ const BASE_NAMES = [
   'list_projects',
   'search_project_texts',
   'read_files',
+  'call_runtime_tool',
 ] as const;
 type BaseName = (typeof BASE_NAMES)[number];
 
@@ -125,7 +127,8 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
         group.has('search_project_texts') ||
         group.has('read_files') ||
         group.has('run_shell') ||
-        group.has('run_script'))
+        group.has('run_script') ||
+        group.has('call_runtime_tool'))
     );
 
   // Prefer an explicit WebCodex namespace, even when run_shell (or all guided tools) is disabled
@@ -159,7 +162,8 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
   const script = group.get('run_script')?.full;
   const search = group.get('search_project_texts')?.full;
   const read = group.get('read_files')?.full;
-  if (!edit && !shell && !script && !search && !read) return null;
+  const runtime = group.get('call_runtime_tool')?.full;
+  if (!edit && !shell && !script && !search && !read && !runtime) return null;
 
   return {
     ...(edit ? { editProjectFiles: edit } : {}),
@@ -168,6 +172,7 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
     ...(script ? { runScript: script } : {}),
     ...(search ? { searchProjectTexts: search } : {}),
     ...(read ? { readFiles: read } : {}),
+    ...(runtime ? { callRuntimeTool: runtime } : {}),
   };
 };
 
@@ -186,7 +191,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
   }
   if (names.readFiles) {
     searchReadClauses.push(
-      `Combine needed file ranges into one \`${names.readFiles}\` call (use \`start_line\`+\`limit\`, not \`end_line\`; targeted when scouting; full context for files you edit); never re-read unchanged code.`,
+      `Combine needed file ranges into one \`${names.readFiles}\` call (use \`start_line\`+\`limit\`, not \`end_line\`).`,
     );
   }
   if (searchReadClauses.length > 0) {
@@ -195,7 +200,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
 
   if (names.editProjectFiles) {
     bullets.push(
-      `- \`${names.editProjectFiles}\`: \`project\` and \`changes[]\` with \`kind\`+\`path\`. Skip multiline, quote-heavy or angle-bracket edits. Never retry on error.`,
+      `- \`${names.editProjectFiles}\`: \`project\`,\`changes[]\`(\`kind\`+\`path\`); no multiline/quote/angle/retry.`,
     );
   }
 
@@ -217,6 +222,17 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
     bullets.push(
       `- No WebCodex \`run_shell\` is available; stop and report instead of inventing tools (within project permissions/scope).`,
     );
+  }
+
+  if (names.callRuntimeTool) {
+    const parts = [`\`${names.callRuntimeTool}\` inspect_project_artifact(action:"image")`];
+    if (names.runShell) {
+      parts.push(`resize >4MiB via \`${names.runShell}\``);
+    }
+    if (names.readFiles) {
+      parts.push(`not \`${names.readFiles}\``);
+    }
+    bullets.push(`- Img: ${parts.join('; ')}.`);
   }
 
   if (bullets.length === 0) return '';
