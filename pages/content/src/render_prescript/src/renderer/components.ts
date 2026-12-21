@@ -1622,9 +1622,29 @@ export const displayResult = (
             attributes: { type: 'button' },
             textContent: t('card.retryAttachments'),
           }) as HTMLButtonElement;
-          const failedFiles = Array.isArray(d.failedNames) && d.failedNames.length > 0
-            ? d.failedNames.map((n: string) => cardFilesByName.get(n)).filter((f: File | undefined): f is File => Boolean(f))
-            : extracted.files;
+          let failedFiles: File[] = [];
+          if (Array.isArray(d.failedItems) && d.failedItems.length > 0) {
+            for (const item of d.failedItems as Array<{ index?: number; originalName?: string; targetName?: string }>) {
+              const baseFile =
+                (typeof item.index === 'number' ? extracted.files[item.index] : undefined) ??
+                (item.originalName ? cardFilesByName.get(item.originalName) : undefined) ??
+                (item.targetName ? cardFilesByName.get(item.targetName) : undefined);
+              if (!baseFile) continue;
+              const targetName = item.targetName && item.targetName.trim() ? item.targetName : baseFile.name;
+              failedFiles.push(
+                targetName !== baseFile.name
+                  ? new File([baseFile], targetName, { type: baseFile.type, lastModified: baseFile.lastModified })
+                  : baseFile,
+              );
+            }
+          } else if (Array.isArray(d.failedNames) && d.failedNames.length > 0) {
+            failedFiles = d.failedNames
+              .map((n: string) => cardFilesByName.get(n))
+              .filter((f: File | undefined): f is File => Boolean(f));
+          }
+          if (failedFiles.length === 0) {
+            failedFiles = [...extracted.files];
+          }
           retryBtn.onclick = () => {
             if (disposed || !resultsPanel.isConnected || failedFiles.length === 0) return;
             retryBtn.disabled = true;
@@ -1947,7 +1967,7 @@ export const displayResult = (
                 functionName,
                 isFileAttachment: false,
                 fileName: '',
-                skipAutoInsertCheck: true,
+                skipAutoInsertCheck: false,
                 provenance,
                 invocationId,
                 originHref: delivery?.originHref,

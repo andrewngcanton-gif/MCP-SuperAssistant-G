@@ -785,7 +785,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     root: Element,
     beforeCount: number,
     signal?: AbortSignal,
-    windowMs = 250,
+    windowMs = 550,
   ): Promise<boolean> {
     const check = () =>
       this.countComposerAttachments(root) > beforeCount || this.hasComposerAttachmentLoading(root);

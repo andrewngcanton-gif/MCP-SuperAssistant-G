@@ -1241,10 +1241,11 @@ test('buildWebCodexFileEditGuidance emits dynamic image inspection rule only whe
     { name: 'mcp__webcodex__run_shell', schema: '{}' },
     { name: 'mcp__webcodex__read_files', schema: '{}' },
   ]);
-  assert.ok(withAll.includes('mcp__webcodex__call_runtime_tool'));
-  assert.ok(withAll.includes('inspect_project_artifact(action:"image")'));
-  assert.ok(withAll.includes('mcp__webcodex__run_shell'));
-  assert.ok(withAll.includes('mcp__webcodex__read_files'));
+  const imgLine = withAll.split('\n').find(line => line.includes('PNG/JPG/WebP:')) ?? '';
+  assert.ok(imgLine.includes('mcp__webcodex__call_runtime_tool'), `expected dynamic call_runtime_tool on image line: ${imgLine}`);
+  assert.ok(imgLine.includes('inspect_project_artifact(action:"image")'), `expected action:image on image line: ${imgLine}`);
+  assert.ok(imgLine.includes('mcp__webcodex__run_shell'), `expected dynamic run_shell on image line: ${imgLine}`);
+  assert.ok(imgLine.includes('mcp__webcodex__read_files'), `expected dynamic read_files on image line: ${imgLine}`);
 
   const runtimeOnly = buildWebCodexFileEditGuidance([
     { name: 'wc.call_runtime_tool', schema: '{}' },

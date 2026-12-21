@@ -1896,7 +1896,7 @@ const waitForAistudioInputReaction = async (
   composerRoot: Element | null,
   beforeCount: number,
   signal?: AbortSignal,
-  windowMs = 250,
+  windowMs = 550,
 ): Promise<boolean> => {
   const check = () =>
     countAistudioAttachments(composerRoot) > beforeCount || hasAistudioAttachmentLoading(composerRoot);

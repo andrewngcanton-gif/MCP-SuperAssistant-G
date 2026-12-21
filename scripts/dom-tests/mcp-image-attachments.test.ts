@@ -3,6 +3,7 @@ import { AIStudioAdapter } from '@src/plugins/adapters/aistudio.adapter';
 import { automationService } from '@src/services/automation.service';
 import { resultAttachmentAuthority } from '@src/services/resultAttachmentAuthority';
 import { hasNativeAttachmentInsideHost } from '@src/render_prescript/src/renderer/functionResult';
+import { displayResult } from '@src/render_prescript/src/renderer/components';
 import { useUIStore } from '@src/stores/ui.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
 import { DEFAULT_MAX_BATCH_IMAGES, MAX_BATCH_IMAGE_BYTES } from '@extension/shared';
@@ -717,6 +718,192 @@ async function main(): Promise<void> {
       );
     } finally {
       document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  await runTest('Round-2 P0-2 & P1-1/P1-3: real displayResult() cards disambiguate loss.png -> loss-2.png, serialize attachFiles, and real retry button clicks succeed', async () => {
+    window.__setMockHost('test-auto.local');
+    window.__setMockPath('/app/real-cards');
+    document.body.innerHTML = '';
+
+    const attachedNames: string[] = [];
+    let inFlightAttach = 0;
+    let maxConcurrentAttach = 0;
+    let waitResult = false;
+    let lastWaitExpected = 0;
+    let submitCount = 0;
+
+    const mockPlugin: any = {
+      name: 'MockRealCard',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => attachedNames.length,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        inFlightAttach++;
+        if (inFlightAttach > maxConcurrentAttach) maxConcurrentAttach = inFlightAttach;
+        await sleep(40);
+        for (const f of files) attachedNames.push(f.name);
+        inFlightAttach--;
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async (opts: { expectedAddedCount: number }) => {
+        lastWaitExpected = opts.expectedAddedCount;
+        return waitResult;
+      },
+      insertText: async () => true,
+      submitForm: async () => {
+        submitCount++;
+        return true;
+      },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'MockRealCard',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.02, autoSubmitDelay: 0.12 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const mountCard = (blockId: string, callId: string) => {
+        const block = document.createElement('div');
+        block.className = 'function-block';
+        block.setAttribute('data-block-id', blockId);
+        const panel = document.createElement('div');
+        panel.setAttribute('data-call-id', callId);
+        panel.setAttribute('data-function-name', 'webcodex.call_runtime_tool');
+        const loading = document.createElement('div');
+        panel.appendChild(loading);
+        block.appendChild(panel);
+        document.body.appendChild(block);
+        return { block, panel, loading };
+      };
+
+      const c1 = mountCard('blk-real-1', '101');
+      const c2 = mountCard('blk-real-2', '102');
+      const mcpImageResult = {
+        content: [
+          { type: 'text', text: 'path: loss.png' },
+          { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' },
+        ],
+      };
+
+      // Dispatch both real displayResult() calls concurrently with NO invocationId (Gemini style)
+      displayResult(c1.panel, c1.loading, true, mcpImageResult, 10, { originHref: window.location.href });
+      displayResult(c2.panel, c2.loading, true, mcpImageResult, 10, { originHref: window.location.href });
+
+      await waitFor(
+        () =>
+          c1.panel.querySelector('.mcp-image-attachment-retry-btn') !== null &&
+          c2.panel.querySelector('.mcp-image-attachment-retry-btn') !== null,
+        4000,
+        'Expected real retry buttons to render on both cards after timeout',
+      );
+
+      assert(maxConcurrentAttach === 1, `attachFiles must be serialized across parallel call_ids, got maxConcurrent=${maxConcurrentAttach}`);
+      assert(
+        attachedNames.length === 2 && attachedNames[0] === 'loss.png' && attachedNames[1] === 'loss-2.png',
+        `Expected disambiguated initial attach [loss.png, loss-2.png], got ${JSON.stringify(attachedNames)}`,
+      );
+      assert(submitCount === 0, 'Timed out batch must not auto-submit');
+
+      // Click the REAL rendered retry button on card 2 (which was renamed to loss-2.png!)
+      waitResult = true;
+      const btn2 = c2.panel.querySelector<HTMLButtonElement>('.mcp-image-attachment-retry-btn')!;
+      btn2.click();
+      await waitFor(() => attachedNames.length === 3, 2500, 'Clicking real retry button on renamed card-2 must re-attach');
+      assert(attachedNames[2] === 'loss-2.png', `Card-2 retry must preserve disambiguated name loss-2.png, got ${attachedNames[2]}`);
+      assert(submitCount === 0, 'Retrying only card-2 must wait for card-1 before auto-submitting');
+
+      // Click the REAL rendered retry button on card 1 -> completes batch and resumes auto-submit with cumulative count 2
+      const btn1 = c1.panel.querySelector<HTMLButtonElement>('.mcp-image-attachment-retry-btn')!;
+      btn1.click();
+      await waitFor(() => submitCount === 1, 3000, 'Clicking final real retry button must resume auto-submit');
+      assert(attachedNames[3] === 'loss.png', `Card-1 retry must use loss.png, got ${attachedNames[3]}`);
+      assert(lastWaitExpected === 2, `Cumulative expectedAddedCount after retrying 2 cards must be 2, got ${lastWaitExpected}`);
+    } finally {
+      automationService.cleanup();
+    }
+  });
+
+  await runTest('Round-2 P0-1: long-text + MCP image path dispatches skipAutoInsertCheck:false and mounts image + confirmation text', async () => {
+    window.__setMockHost('test-auto.local');
+    window.__setMockPath('/app/long-text-img');
+    document.body.innerHTML = '';
+
+    const attachedFiles: string[] = [];
+    const insertedTexts: string[] = [];
+    let submitCount = 0;
+
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => attachedFiles.length,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFile: async (file: File) => {
+        attachedFiles.push(file.name);
+        return true;
+      },
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        for (const f of files) attachedFiles.push(f.name);
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => true,
+      insertText: async (t: string) => {
+        insertedTexts.push(t);
+        return true;
+      },
+      submitForm: async () => {
+        submitCount++;
+        return true;
+      },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.02, autoSubmitDelay: 0.1 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const block = document.createElement('div');
+      block.className = 'function-block';
+      block.setAttribute('data-block-id', 'blk-long-1');
+      const panel = document.createElement('div');
+      panel.setAttribute('data-call-id', '201');
+      panel.setAttribute('data-function-name', 'webcodex.call_runtime_tool');
+      const loading = document.createElement('div');
+      panel.appendChild(loading);
+      block.appendChild(panel);
+      document.body.appendChild(block);
+
+      const longText = 'path: big-chart.png\n' + 'x'.repeat(45000);
+      const longImgResult = {
+        content: [
+          { type: 'text', text: longText },
+          { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' },
+        ],
+      };
+
+      displayResult(panel, loading, true, longImgResult, 20, { originHref: window.location.href });
+      await waitFor(() => submitCount === 1, 3500, 'Long-text + image result must NOT be dropped by skipAutoInsertCheck and must submit');
+      assert(attachedFiles.includes('big-chart.png'), `MCP image big-chart.png must be mounted alongside long text file, got ${JSON.stringify(attachedFiles)}`);
+      assert(insertedTexts.length >= 1, 'Confirmation text must be inserted into composer');
+    } finally {
       automationService.cleanup();
     }
   });
