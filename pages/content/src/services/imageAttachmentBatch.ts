@@ -298,6 +298,9 @@ export class ImageAttachmentBatchState {
     retryKey: string,
     descriptors: readonly ImageFileDescriptor[],
   ): { items: ImageAttachmentItem[]; itemIds: string[] } {
+    if (this._closed) {
+      return { items: [], itemIds: [] };
+    }
     const items: ImageAttachmentItem[] = [];
     const itemIds: string[] = [];
     const existingIds = this.itemIdsByRetryKey.get(retryKey) ?? [];
@@ -338,6 +341,20 @@ export class ImageAttachmentBatchState {
     items: ImageAttachmentItem[];
     itemIds: string[];
   } {
+    if (this._closed) {
+      return {
+        ok: false,
+        limitCheck: {
+          ok: false,
+          totalCount: this.expectedAddedCount,
+          totalBytes: this.effectiveBytes,
+          maxBatchImages,
+          maxBatchBytes,
+        },
+        items: [],
+        itemIds: [],
+      };
+    }
     const existing = this.getItemsForRetryKey(retryKey);
     const usedExistingIds = new Set<string>();
     const resolved: ImageAttachmentItem[] = [];
@@ -459,7 +476,7 @@ export class ImageAttachmentBatchState {
   public reconcileWithHost(
     hostCount: number,
     rawHostNames: readonly string[],
-    options?: { markUnmatchedFailed?: boolean },
+    options?: { markUnmatchedFailed?: boolean; retryItemIds?: readonly string[] },
   ): HostReconciliationResult {
     const markUnmatchedFailed = options?.markUnmatchedFailed !== false;
     const normalizedHostNames = Array.isArray(rawHostNames)
@@ -510,13 +527,17 @@ export class ImageAttachmentBatchState {
 
       const allConfirmed =
         !this._blocked && !this._untrackedFailure && unconfirmedByRetryKey.size === 0 && this.itemsById.size > 0;
+      const retryItemsConfirmed =
+        Array.isArray(options?.retryItemIds) &&
+        options.retryItemIds.length > 0 &&
+        options.retryItemIds.every(id => this.itemsById.get(id)?.status === 'attached');
       return {
         mode: 'named',
         allConfirmed,
         confirmedItemIds,
         unconfirmedByRetryKey,
         shouldRetryReadiness: allConfirmed,
-        skipRetryAttach: allConfirmed,
+        skipRetryAttach: allConfirmed || retryItemsConfirmed,
       };
     }
 

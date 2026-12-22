@@ -148,11 +148,43 @@ test('close() marks closed BEFORE aborting signal and blocks stale writes', () =
   assert.equal(batch.isCurrentAndOpen(id), false);
   assert.equal(batch.attachmentsReleaseAllowed, false);
 
-  // Stale callback cannot mutate closed batch
+  // Stale callback, registerFiles, and prepareRetry cannot mutate closed batch
   const res = batch.applyAttachResult(planned.itemIds, { success: true, baselineCount: 0, attachedCount: 1 });
   assert.deepEqual(res.attachedItemIds, []);
+  const regClosed = batch.registerFiles('k2', [{ index: 0, originalName: 'b.png', byteSize: 50 }]);
+  assert.deepEqual(regClosed.items, []);
+  assert.deepEqual(regClosed.itemIds, []);
+  assert.equal(batch.getItemsForRetryKey('k2').length, 0);
+  const prepClosed = batch.prepareRetry('k1', [{ index: 0, originalName: 'a.png', byteSize: 100 }], 8, MAX_BATCH_IMAGE_BYTES);
+  assert.equal(prepClosed.ok, false);
+  assert.deepEqual(prepClosed.items, []);
+  assert.deepEqual(prepClosed.itemIds, []);
+  assert.equal(batch.expectedAddedCount, 1);
   const nextBatch = new ImageAttachmentBatchState();
   assert.ok(nextBatch.batchId > id);
   assert.equal(nextBatch.isCurrentAndOpen(id), false);
   assert.equal(nextBatch.isCurrentAndOpen(nextBatch.batchId), true);
+});
+
+test('named host reconcileWithHost skips retry for single late-arriving card via retryItemIds while keeping allConfirmed false', () => {
+  const batch = new ImageAttachmentBatchState();
+  batch.recordBaseline(0, []);
+  const p1 = batch.registerFiles('k1', [{ index: 0, originalName: 'card1.png', byteSize: 100 }]);
+  const p2 = batch.registerFiles('k2', [{ index: 0, originalName: 'card2.png', byteSize: 200 }]);
+  batch.applyAttachResult(p1.itemIds, { success: false, baselineCount: 0, attachedCount: 0, error: 'fail1' });
+  batch.applyAttachResult(p2.itemIds, { success: false, baselineCount: 0, attachedCount: 0, error: 'fail2' });
+
+  // Only card1.png arrived late on host; retrying card1 should skip duplicate attach while batch remains unconfirmed
+  const recCard1 = batch.reconcileWithHost(1, ['card1.png'], { markUnmatchedFailed: false, retryItemIds: p1.itemIds });
+  assert.equal(recCard1.mode, 'named');
+  assert.equal(recCard1.allConfirmed, false);
+  assert.equal(recCard1.skipRetryAttach, true);
+  assert.equal(batch.getItem(p1.itemIds[0])?.status, 'attached');
+  assert.equal(batch.getItem(p2.itemIds[0])?.status, 'failed');
+  assert.equal(batch.attachmentsReleaseAllowed, false);
+
+  // Retrying card2 must NOT skip attach because card2.png is still missing
+  const recCard2 = batch.reconcileWithHost(1, ['card1.png'], { markUnmatchedFailed: false, retryItemIds: p2.itemIds });
+  assert.equal(recCard2.allConfirmed, false);
+  assert.equal(recCard2.skipRetryAttach, false);
 });

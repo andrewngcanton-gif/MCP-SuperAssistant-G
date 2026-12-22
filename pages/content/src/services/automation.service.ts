@@ -1627,21 +1627,17 @@ export class AutomationService {
       this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'Draft edited by user', retryable: false });
       return;
     }
-    const maxBatchImages = typeof activePlugin.getMaxBatchImages === 'function' ? Math.min(DEFAULT_MAX_BATCH_IMAGES, activePlugin.getMaxBatchImages()) : DEFAULT_MAX_BATCH_IMAGES;
-    const descriptors = files.map((file, idx) => ({ index: idx, originalName: file.name, byteSize: file.size }));
-    const prepared = batch.prepareRetry(retryKey, descriptors, maxBatchImages, MAX_BATCH_IMAGE_BYTES);
-    if (!prepared.ok) {
-      batch.markBlocked();
-      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: prepared.limitCheck.reason === 'batch_image_count_exceeded' ? `batch_image_count_exceeded (${prepared.limitCheck.totalCount}/${prepared.limitCheck.maxBatchImages})` : 'batch_image_bytes_exceeded', retryable: false });
+    if (!batch.isCurrentAndOpen(batchId) || this.imageBatch !== batch) {
       return;
     }
-    const retryFiles = this.materializeBatchFiles(files, prepared.items);
-    const retryItemIds = prepared.itemIds;
-    this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'retrying', retryable: false });
+    const maxBatchImages = typeof activePlugin.getMaxBatchImages === 'function' ? Math.min(DEFAULT_MAX_BATCH_IMAGES, activePlugin.getMaxBatchImages()) : DEFAULT_MAX_BATCH_IMAGES;
+    const descriptors = files.map((file, idx) => ({ index: idx, originalName: file.name, byteSize: file.size }));
     const retryGeneration = this.submitBatchResetGeneration;
     const signal = batch.ensureAbortSignal();
     let retryAbortedByContext = false;
+    let retryBlockedByLimit = false;
     let skippedBecauseAlreadyAttached = false;
+    let retryItemIds: string[] = [];
     const res = await this.runSerializedImageAttachment(async () => {
       const retryHref = typeof window !== 'undefined' ? window.location.href : '';
       const retryPrefs = await this.getAutomationState();
@@ -1649,10 +1645,24 @@ export class AutomationService {
         retryAbortedByContext = true;
         return { success: false, baselineCount: 0, attachedCount: 0, error: 'aborted' };
       }
+      const prepared = batch.prepareRetry(retryKey, descriptors, maxBatchImages, MAX_BATCH_IMAGE_BYTES);
+      if (!prepared.ok) {
+        if (!batch.isCurrentAndOpen(batchId) || this.imageBatch !== batch) {
+          retryAbortedByContext = true;
+          return { success: false, baselineCount: 0, attachedCount: 0, error: 'aborted' };
+        }
+        batch.markBlocked();
+        retryBlockedByLimit = true;
+        this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: prepared.limitCheck.reason === 'batch_image_count_exceeded' ? `batch_image_count_exceeded (${prepared.limitCheck.totalCount}/${prepared.limitCheck.maxBatchImages})` : 'batch_image_bytes_exceeded', retryable: false });
+        return { success: false, baselineCount: 0, attachedCount: 0, error: 'blocked' };
+      }
+      const retryFiles = this.materializeBatchFiles(files, prepared.items);
+      retryItemIds = prepared.itemIds;
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'retrying', retryable: false });
       const freshBaseline = typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : 0;
       const rawHostNames = typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : [];
       if (savedCtx?.batchActive && savedCtx.generation === this.submitBatchGeneration && Array.isArray(rawHostNames) && rawHostNames.length > 0) {
-        const recCheck = batch.reconcileWithHost(freshBaseline, rawHostNames, { markUnmatchedFailed: false });
+        const recCheck = batch.reconcileWithHost(freshBaseline, rawHostNames, { markUnmatchedFailed: false, retryItemIds });
         if (recCheck.skipRetryAttach) {
           skippedBecauseAlreadyAttached = true;
           return { success: true, baselineCount: batch.baselineCount ?? freshBaseline, attachedCount: 0 };
@@ -1660,6 +1670,9 @@ export class AutomationService {
       }
       return activePlugin.attachFiles(retryFiles, { baselineCount: freshBaseline, signal });
     });
+    if (retryBlockedByLimit) {
+      return;
+    }
     const afterRetryHref = typeof window !== 'undefined' ? window.location.href : '';
     const afterRetryPrefs = await this.getAutomationState();
     if (retryAbortedByContext || signal.aborted || !batch.isCurrentAndOpen(batchId) || this.imageBatch !== batch || !afterRetryPrefs?.autoInsert || retryGeneration !== this.submitBatchResetGeneration || (detail.originHref && afterRetryHref && !isSameConversationContext(detail.originHref, afterRetryHref, detail.turnSessionId))) {
@@ -1675,7 +1688,7 @@ export class AutomationService {
       }
     }
     this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'attached', retryable: false });
-    if (batch.attachmentsReleaseAllowed && savedCtx?.batchActive && savedCtx.batchId === batch.batchId && preferences?.autoSubmit) {
+    if (batch.attachmentsReleaseAllowed && savedCtx?.batchActive && savedCtx.batchId === batch.batchId && afterRetryPrefs?.autoSubmit) {
       const resumeDetail =
         (this.submitBatchDetails.values().next().value as ToolExecutionCompleteDetail | undefined) ??
         {
@@ -1685,7 +1698,7 @@ export class AutomationService {
           originHref: savedCtx.originHref,
           turnSessionId: savedCtx.turnSessionId,
         };
-      this.scheduleCoalescedSubmit(resumeDetail, preferences.autoSubmitDelay);
+      this.scheduleCoalescedSubmit(resumeDetail, afterRetryPrefs.autoSubmitDelay);
     }
   }
 
@@ -1770,6 +1783,9 @@ export class AutomationService {
           if (!attachBatch.isCurrentAndOpen(attachBatchId) || this.imageBatch !== attachBatch || !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))) {
             attachmentContextCancelled = true;
             return;
+          }
+          if (!attachBatch.originHref && originHref) {
+            attachBatch.setScope(originHref, originSessionId);
           }
           if (!attachBatch.attachmentsReleaseAllowed) {
             if (consumedImages && consumedImages.length > 0) {
@@ -1999,6 +2015,8 @@ export class AutomationService {
     if (this.submitBatchOriginHref && isFirstTurnIdMigration(this.submitBatchOriginHref, currentHref)) {
       inputChips.migrateChipsHref(this.submitBatchOriginHref, currentHref, ['tool-result']);
       this.submitBatchOriginHref = currentHref;
+    }
+    if (this.imageBatch.originHref && isFirstTurnIdMigration(this.imageBatch.originHref, currentHref)) {
       this.imageBatch.migrateScope(currentHref);
     }
   }
@@ -2024,6 +2042,13 @@ export class AutomationService {
 
   private reconcileActiveBatchForCurrentHref(currentHref: string): void {
     if (!currentHref) return;
+    this.migrateBatchForFirstTurnId(currentHref);
+    if (
+      this.imageBatch.originHref &&
+      !isSameConversationContext(this.imageBatch.originHref, currentHref, this.imageBatch.sessionId)
+    ) {
+      this.closeAndReplaceImageBatch();
+    }
     if (!this.isBatchInSameConversation(currentHref)) {
       const batchHref = this.submitBatchComposerSnapshot?.href ?? this.submitBatchOriginHref;
       if (batchHref) inputChips.pruneChipsForHref(batchHref, ['tool-result']);

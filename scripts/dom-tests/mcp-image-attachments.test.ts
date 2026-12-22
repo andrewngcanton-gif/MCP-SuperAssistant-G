@@ -1847,7 +1847,31 @@ async function main(): Promise<void> {
             notifyGeminiSubmission(null, 'user');
           } else {
             window.__setMockHost('aistudio.google.com');
-            beginUserSubmission('manual user follow-up');
+            const footer = document.createElement('footer');
+            const promptBox = document.createElement('ms-prompt-box');
+            const ta = document.createElement('textarea');
+            ta.className = 'cdk-textarea-autosize textarea';
+            ta.setAttribute('aria-label', 'Enter a prompt');
+            ta.value = 'tool-result-payload';
+            const msRun = document.createElement('ms-run-button');
+            msRun.className = 'composer-send-button';
+            const runBtn = document.createElement('button');
+            runBtn.type = 'submit';
+            runBtn.className = 'mat-mdc-tooltip-trigger ctrl-enter-submits ms-button-primary';
+            runBtn.setAttribute('aria-label', 'Run');
+            runBtn.textContent = 'Run';
+            msRun.appendChild(runBtn);
+            promptBox.append(ta, msRun);
+            footer.appendChild(promptBox);
+            document.body.appendChild(footer);
+            const aiAdapter = attachMockContext(new AIStudioAdapter());
+            const toolOk = await aiAdapter.submitForm({ submissionKind: 'tool-result' });
+            assert(toolOk, 'AIStudioAdapter.submitForm(tool-result) should succeed');
+            assert(boundaryEvents.length === 0, `tool-result submitForm must NOT emit user boundary, got ${JSON.stringify(boundaryEvents)}`);
+            ta.value = 'manual user follow-up';
+            const userOk = await aiAdapter.submitForm({ submissionKind: 'user' });
+            assert(userOk, 'AIStudioAdapter.submitForm(user) should succeed');
+            footer.remove();
             window.__setMockHost('test-auto.local');
           }
         } finally {
@@ -2048,6 +2072,62 @@ async function main(): Promise<void> {
       document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d2 }));
       await waitFor(() => readyCalls >= 3, 8000, 'anonymous pending should perform bounded waitForAttachmentsReady retries');
       assert(submitCount === 0, 'anonymous pending count must never bypass waitForAttachmentsReady to submit');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 29. Round-7: autoSubmit=false cross-conversation navigation closes imageBatch independently
+  // ==========================================================================
+  await runTest('Round-7: autoSubmit=false cross-conversation navigation closes imageBatch independently without polluting next conversation', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/r7-conv-a');
+    document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+    const seenNames: string[] = [];
+    let failAttach = true;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['gemini.google.com'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => 0,
+      getAttachedFileNames: () => [],
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        seenNames.push(...files.map(f => f.name));
+        if (failAttach) {
+          return { success: false, baselineCount: options?.baselineCount ?? 0, attachedCount: 0, error: 'conv_a_fail' };
+        }
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => true,
+      insertText: async () => true,
+      submitForm: async () => true,
+    };
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'gemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: false, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 } }));
+    await automationService.initialize();
+    try {
+      // Conversation A: autoSubmit=false, image fails -> imageBatch binds conv A scope and marks failed
+      const dA: any = { result: 'rA', callId: '1101', cardId: 'card-1101', originHref: window.location.href };
+      resultAttachmentAuthority.bind(dA, [makePngFile('loss.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dA }));
+      await waitFor(() => statusEvents.some(e => e.cardId === 'card-1101' && e.status === 'failed'), 3500, 'conv A failure event');
+
+      // Navigate to Conversation B without ever enabling autoSubmit
+      failAttach = false;
+      window.__setMockPath('/app/r7-conv-b');
+      const dB: any = { result: 'rB', callId: '1102', cardId: 'card-1102', originHref: window.location.href };
+      resultAttachmentAuthority.bind(dB, [makePngFile('loss.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: dB }));
+      await waitFor(() => seenNames.length === 2, 3500, 'conv B should attach without prior-failure block');
+      assert(seenNames[0] === 'loss.png' && seenNames[1] === 'loss.png', `expected fresh loss.png in conv B, got ${JSON.stringify(seenNames)}`);
+      assert(!statusEvents.some(e => e.cardId === 'card-1102' && e.error === 'prior_batch_attachment_failed'), `conv B must not be blocked by conv A failure: ${JSON.stringify(statusEvents)}`);
     } finally {
       document.removeEventListener('mcp:attachment-status', onStatus);
       automationService.cleanup();
