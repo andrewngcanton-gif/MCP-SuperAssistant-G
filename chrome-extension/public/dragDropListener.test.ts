@@ -140,3 +140,27 @@ test('dragDropListener rejects cross-origin messages and invalid payloads', () =
   assert.equal(postedMessages[0].data.status, 'rejected');
   assert.equal(postedMessages[0].data.reason, 'invalid_payload');
 });
+
+test('dragDropListener enforces strict dropSelector scoping without falling back to global selectors', () => {
+  const { win, messageListeners, postedMessages, dispatchedEvents } = createMockHarness();
+  const [handler] = Array.from(messageListeners);
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+
+  handler({
+    source: win,
+    origin: 'https://gemini.google.com',
+    data: {
+      type: 'MCP_DROP_FILE',
+      requestId: 'req-missing-scoped',
+      fileName: 'plot.png',
+      fileType: 'image/png',
+      fileBuffer: bytes.buffer,
+      dropSelector: '[data-mcp-drop-target="nonexistent-token"]',
+    },
+  });
+
+  assert.equal(dispatchedEvents.length, 0);
+  assert.equal(postedMessages.length, 1);
+  assert.equal(postedMessages[0].data.status, 'rejected');
+  assert.equal(postedMessages[0].data.reason, 'drop_zone_not_found');
+});

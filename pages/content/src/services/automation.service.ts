@@ -227,6 +227,7 @@ export class AutomationService {
   private pendingSubmitTimer: number | null = null;
   private submitDeferStart = 0;
   private submitBatchGeneration = 0;
+  private submitBatchResetGeneration = 0;
   private pendingInserts = new Set<ToolExecutionCompleteDetail>();
   private activeSubmitPromise: Promise<unknown> | null = null;
   private submitBatchComposerSnapshot: ComposerSnapshot | null = null;
@@ -285,7 +286,10 @@ export class AutomationService {
   private submitBatchFailedRetryKeys = new Set<string>();
   private submitBatchImageItems = new Map<
     string,
-    { detail: ToolExecutionCompleteDetail; items: Array<{ index: number; originalName: string; targetName: string; file: File }> }
+    {
+      detail: ToolExecutionCompleteDetail;
+      items: Array<{ index: number; originalName: string; targetName: string; file: File; status: 'pending' | 'attached' | 'failed' }>;
+    }
   >();
   private submitBatchRetryAttachedCount = 0;
   private submitBatchRetryBaseline: number | null = null;
@@ -516,6 +520,19 @@ export class AutomationService {
    * Claim a logical AI Studio delivery before any async effect starts. A duplicate completion for
    * the same invocation is dropped on arrival, not merely deduped at the final send.
    */
+  private getLogicalDeliveryKey(
+    detail: ToolExecutionCompleteDetail,
+    originHref: string,
+    originSessionId: number | null,
+  ): string | null {
+    if (detail.invocationId) return detail.invocationId;
+    if (detail.cardId && detail.callId && !detail.skipAutoInsertCheck) {
+      const session = originSessionId ?? 'none';
+      return `card:${originHref}|${session}|${detail.cardId}|${detail.callId}`;
+    }
+    return null;
+  }
+
   private claimInvocationDelivery(invocationId?: string | null): boolean {
     if (!invocationId) return true;
     const now = Date.now();
@@ -870,9 +887,14 @@ export class AutomationService {
     this.trackedContexts.add(detail);
     logger.debug('[AutomationService] Tool execution complete event received:', detail);
 
-    // One logical delivery per actual invocation. This runs before any await so two duplicate
-    // events cannot both pass the context check and insert twice.
-    if (!this.claimInvocationDelivery(detail.invocationId)) return;
+    // One logical delivery per actual invocation (or Gemini cardId+callId). Runs before any await
+    // so two duplicate completion events cannot race and insert text or images twice.
+    const earlyHref = typeof window !== 'undefined' ? window.location.href : '';
+    const earlyOriginHref = detail.originHref || earlyHref;
+    const earlySessionId =
+      detail.turnSessionId !== undefined ? detail.turnSessionId : getCurrentConversationSessionId();
+    const logicalDeliveryKey = this.getLogicalDeliveryKey(detail, earlyOriginHref, earlySessionId);
+    if (!this.claimInvocationDelivery(logicalDeliveryKey)) return;
 
     // Recovery authorization is private: the renderer recorded it against this exact event object.
     const recoveryAuthority = takeGeminiRecoveryAuthority(detail);
@@ -990,6 +1012,9 @@ export class AutomationService {
       // Handle Auto Insert and Auto Submit logic
       // Skip auto-insert if skipAutoInsertCheck is true (for manual actions)
       const shouldAutoInsert = automationState.autoInsert && !detail.skipAutoInsertCheck;
+      if (!shouldAutoInsert && logicalDeliveryKey && logicalDeliveryKey.startsWith('card:')) {
+        this.invocationStates.delete(logicalDeliveryKey);
+      }
       
       if (shouldAutoInsert) {
         const currentHref = typeof window !== 'undefined' ? window.location.href : arrivalHref;
@@ -1037,7 +1062,7 @@ export class AutomationService {
 
         const insertSuccess = await this.handleAutoInsert(detail, originHref, originSessionId, recoveryAuthority);
         if (insertSuccess) {
-          this.markInvocationDelivered(detail.invocationId);
+          this.markInvocationDelivered(logicalDeliveryKey);
           this.captureInsertedComposer(detail);
           if (unknownAuthority?.mode === 'auto' && unknownAuthority.chainKey && unknownAuthority.roundKey) {
             markUnknownRecoveryRoundDelivered(unknownAuthority.chainKey, unknownAuthority.roundKey);
@@ -1139,6 +1164,10 @@ export class AutomationService {
       if (!effect || activeEffect === effect) affected.add(detail);
     }
     for (const detail of affected) this.markContextCancelled(detail);
+    this.submitBatchResetGeneration++;
+    if (this.submitBatchAbortController && !this.submitBatchAbortController.signal.aborted) {
+      this.submitBatchAbortController.abort();
+    }
     if (!effect || effect === 'submit') {
       this.resetCoalescedSubmitState(true);
     }
@@ -1516,6 +1545,23 @@ export class AutomationService {
     return `${idPart}|${detail.callId ?? ''}`;
   }
 
+  private async isInsertAttachmentContextStillValid(
+    detail: ToolExecutionCompleteDetail,
+    originHref: string,
+    originSessionId: number | null,
+    batchGeneration: number,
+  ): Promise<boolean> {
+    if (this.cancelledContexts.has(detail)) return false;
+    if (batchGeneration !== this.submitBatchResetGeneration) return false;
+    const nowHref = typeof window !== 'undefined' ? window.location.href : '';
+    if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) return false;
+    if (!detail.provenance && originHref && nowHref && !isSameConversationContext(originHref, nowHref, originSessionId)) {
+      inputChips.pruneChipsNotForHref(nowHref, ['tool-result']);
+      return false;
+    }
+    return this.isEffectContextValid(detail, 'insert');
+  }
+
   private runSerializedImageAttachment<T>(task: () => Promise<T>): Promise<T> {
     const next = this.imageAttachQueue.then(task, task);
     this.imageAttachQueue = next.then(() => undefined, () => undefined);
@@ -1650,15 +1696,53 @@ export class AutomationService {
       retryable: false,
     });
 
+    const retryGeneration = this.submitBatchResetGeneration;
     const signal = this.ensureSubmitBatchAbortSignal();
+    let retryAbortedByContext = false;
+    let skippedBecauseAlreadyAttached = false;
     const res = await this.runSerializedImageAttachment(async () => {
+      const retryHref = typeof window !== 'undefined' ? window.location.href : '';
+      const retryPrefs = await this.getAutomationState();
+      if (
+        signal.aborted ||
+        !retryPrefs?.autoInsert ||
+        retryGeneration !== this.submitBatchResetGeneration ||
+        (detail.originHref && retryHref && !isSameConversationContext(detail.originHref, retryHref, detail.turnSessionId))
+      ) {
+        retryAbortedByContext = true;
+        return { success: false, baselineCount: 0, attachedCount: 0, error: 'aborted' };
+      }
       const freshBaseline =
         typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : 0;
+      // If the host finished mounting all expected batch attachments after a readiness timeout,
+      // skip calling attachFiles() again to avoid duplicating already-mounted images.
+      if (
+        savedCtx?.batchActive &&
+        savedCtx.generation === this.submitBatchGeneration &&
+        this.submitBatchBaselineCount !== null &&
+        this.submitBatchExpectedAddedCount > 0 &&
+        freshBaseline >= this.submitBatchBaselineCount + this.submitBatchExpectedAddedCount
+      ) {
+        skippedBecauseAlreadyAttached = true;
+        return { success: true, baselineCount: this.submitBatchBaselineCount, attachedCount: 0 };
+      }
       if (this.submitBatchRetryBaseline === null) {
         this.submitBatchRetryBaseline = freshBaseline;
       }
       return activePlugin.attachFiles(files, { baselineCount: freshBaseline, signal });
     });
+
+    const afterRetryHref = typeof window !== 'undefined' ? window.location.href : '';
+    const afterRetryPrefs = await this.getAutomationState();
+    if (
+      retryAbortedByContext ||
+      signal.aborted ||
+      !afterRetryPrefs?.autoInsert ||
+      retryGeneration !== this.submitBatchResetGeneration ||
+      (detail.originHref && afterRetryHref && !isSameConversationContext(detail.originHref, afterRetryHref, detail.turnSessionId))
+    ) {
+      return;
+    }
 
     if (!res.success) {
       const unattached = files.slice(res.attachedCount);
@@ -1686,7 +1770,15 @@ export class AutomationService {
       return;
     }
 
-    this.submitBatchRetryAttachedCount += res.attachedCount;
+    const rec = this.submitBatchImageItems.get(retryKey);
+    if (rec) {
+      for (const it of rec.items) {
+        if (it.status === 'failed' || it.status === 'pending') it.status = 'attached';
+      }
+    }
+    if (!skippedBecauseAlreadyAttached) {
+      this.submitBatchRetryAttachedCount += res.attachedCount;
+    }
     this.submitBatchFailedRetryKeys.delete(retryKey);
     this.pendingRetryContexts.delete(retryKey);
     this.emitAttachmentStatus({
@@ -1708,8 +1800,10 @@ export class AutomationService {
       savedCtx.generation === this.submitBatchGeneration &&
       preferences?.autoSubmit
     ) {
-      this.submitBatchBaselineCount = this.submitBatchRetryBaseline ?? res.baselineCount;
-      this.submitBatchExpectedAddedCount = Math.max(this.submitBatchRetryAttachedCount, res.attachedCount);
+      if (!skippedBecauseAlreadyAttached) {
+        this.submitBatchBaselineCount = this.submitBatchRetryBaseline ?? res.baselineCount;
+        this.submitBatchExpectedAddedCount = Math.max(this.submitBatchRetryAttachedCount, res.attachedCount);
+      }
       this.submitBatchAttachmentFailed = false;
       this.scheduleCoalescedSubmit(savedCtx.detail, preferences.autoSubmitDelay);
     }
@@ -1785,10 +1879,16 @@ export class AutomationService {
       logger.debug('[AutomationService] Using adapter for auto insert:', activePlugin.name);
 
       // Handle MCP native ImageContent attachments first (does NOT suppress text insertion).
+      const batchGeneration = this.submitBatchResetGeneration;
       const consumedImages = resultAttachmentAuthority.consume(detail);
       const imageErrors = Array.isArray(detail.imageSanitizationErrors) ? detail.imageSanitizationErrors : [];
+      let attachmentContextCancelled = false;
       if ((consumedImages && consumedImages.length > 0) || imageErrors.length > 0) {
         await this.runSerializedImageAttachment(async () => {
+          if (!(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))) {
+            attachmentContextCancelled = true;
+            return;
+          }
           if (this.submitBatchAttachmentFailed) {
             if (consumedImages && consumedImages.length > 0) {
               this.emitAttachmentStatus({
@@ -1883,16 +1983,27 @@ export class AutomationService {
                     : 0;
               const { files: uniqueFiles, items: mappedItems } = this.disambiguateBatchImageFiles(consumedImages);
               const retryKey = this.getImageRetryKey(detail);
-              this.submitBatchImageItems.set(retryKey, { detail, items: mappedItems });
+              const trackedItems = mappedItems.map(item => ({ ...item, status: 'pending' as 'pending' | 'attached' | 'failed' }));
+              this.submitBatchImageItems.set(retryKey, { detail, items: trackedItems });
               const attachRes = await activePlugin.attachFiles(uniqueFiles, { baselineCount, signal });
+              if (
+                signal.aborted ||
+                !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))
+              ) {
+                attachmentContextCancelled = true;
+                return;
+              }
               this.submitBatchBaselineCount = attachRes.baselineCount;
               if (attachRes.success) {
                 this.submitBatchExpectedAddedCount += attachRes.attachedCount;
                 this.submitBatchImageBytes += incomingBytes;
               } else {
+                for (let idx = attachRes.attachedCount; idx < trackedItems.length; idx++) {
+                  trackedItems[idx].status = 'failed';
+                }
                 this.submitBatchAttachmentFailed = true;
                 this.submitBatchFailedRetryKeys.add(retryKey);
-                const failedMapped = mappedItems.slice(attachRes.attachedCount);
+                const failedMapped = trackedItems.slice(attachRes.attachedCount);
                 this.pendingRetryContexts.set(retryKey, {
                   detail,
                   generation: this.submitBatchGeneration,
@@ -1914,6 +2025,14 @@ export class AutomationService {
             }
           }
         });
+      }
+
+      if (
+        attachmentContextCancelled ||
+        !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))
+      ) {
+        logger.debug('[AutomationService] Auto insert aborted after image attachment: context invalidated');
+        return false;
       }
 
       // Handle file attachment
@@ -1956,6 +2075,11 @@ export class AutomationService {
             fileName: detail.file?.name
           });
           return false;
+        }
+        for (const record of this.submitBatchImageItems.values()) {
+          for (const entry of record.items) {
+            if (entry.status === 'pending') entry.status = 'attached';
+          }
         }
       }
       
@@ -2052,6 +2176,7 @@ export class AutomationService {
   private resetCoalescedSubmitState(bumpGeneration = true): void {
     if (bumpGeneration) {
       this.submitBatchGeneration++;
+      this.submitBatchResetGeneration++;
     }
     if (this.pendingSubmitTimer !== null) {
       window.clearTimeout(this.pendingSubmitTimer);
@@ -2535,24 +2660,61 @@ export class AutomationService {
             this.submitBatchRetryAttachedCount = 0;
             this.submitBatchRetryBaseline = null;
             if (this.submitBatchImageItems.size > 0) {
+              const baseline = this.submitBatchBaselineCount ?? 0;
+              const currentHostCount =
+                typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : baseline;
+              let confirmedRemaining = Math.max(0, currentHostCount - baseline);
+              let anyUnconfirmed = false;
               for (const [retryKey, item] of this.submitBatchImageItems.entries()) {
-                this.submitBatchFailedRetryKeys.add(retryKey);
-                this.pendingRetryContexts.set(retryKey, {
-                  detail: item.detail,
-                  generation: this.submitBatchGeneration,
-                  batchActive: true,
-                });
+                const unconfirmedItems: Array<{ index: number; originalName: string; targetName: string }> = [];
+                for (const entry of item.items) {
+                  if (entry.status === 'attached') continue;
+                  if (confirmedRemaining > 0) {
+                    entry.status = 'attached';
+                    confirmedRemaining--;
+                  } else {
+                    entry.status = 'failed';
+                    unconfirmedItems.push({
+                      index: entry.index,
+                      originalName: entry.originalName,
+                      targetName: entry.targetName,
+                    });
+                  }
+                }
+                if (unconfirmedItems.length > 0) {
+                  anyUnconfirmed = true;
+                  this.submitBatchFailedRetryKeys.add(retryKey);
+                  this.pendingRetryContexts.set(retryKey, {
+                    detail: item.detail,
+                    generation: this.submitBatchGeneration,
+                    batchActive: true,
+                  });
+                  this.emitAttachmentStatus({
+                    invocationId: item.detail.invocationId,
+                    cardId: item.detail.cardId,
+                    callId: item.detail.callId,
+                    originHref: item.detail.originHref,
+                    turnSessionId: item.detail.turnSessionId,
+                    status: 'failed',
+                    error: 'attachment_upload_timeout',
+                    retryable: !this.submitBatchAttachmentBlocked,
+                    failedNames: unconfirmedItems.map(i => i.targetName),
+                    failedItems: unconfirmedItems,
+                  });
+                }
+              }
+              // If host already shows all expected attachments (timeout was due to spinner/Send settle),
+              // do not mark any already-attached file as retryable (would duplicate uploads).
+              if (!anyUnconfirmed) {
                 this.emitAttachmentStatus({
-                  invocationId: item.detail.invocationId,
-                  cardId: item.detail.cardId,
-                  callId: item.detail.callId,
-                  originHref: item.detail.originHref,
-                  turnSessionId: item.detail.turnSessionId,
+                  invocationId: detail.invocationId,
+                  cardId: detail.cardId,
+                  callId: detail.callId,
+                  originHref: detail.originHref,
+                  turnSessionId: detail.turnSessionId,
                   status: 'failed',
                   error: 'attachment_upload_timeout',
-                  retryable: !this.submitBatchAttachmentBlocked,
-                  failedNames: item.items.map(i => i.targetName),
-                  failedItems: item.items.map(({ index, originalName, targetName }) => ({ index, originalName, targetName })),
+                  retryable: false,
                 });
               }
             } else {

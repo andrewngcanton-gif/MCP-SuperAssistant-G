@@ -989,6 +989,7 @@ const attachResultAsFile = async (
   button: HTMLButtonElement,
   iconSpan: HTMLElement | null,
   skipAutoInsertCheck: boolean = false,
+  suppressDirectTextInsert: boolean = false,
 ): Promise<{ success: boolean; message: string | null }> => {
   // Early validation for better performance
   if (!adapter) {
@@ -1086,6 +1087,11 @@ const attachResultAsFile = async (
           confirmationText = `File attached successfully: ${fileName}`;
           setButtonState(t('card.attached'), 'attach-success', true);
 
+          if (suppressDirectTextInsert) {
+            resetButtonState();
+            return { success: true, message: confirmationText };
+          }
+
           // Insert the confirmation text into the input field
           if (typeof adapter.insertText === 'function') {
             try {
@@ -1164,6 +1170,11 @@ const attachResultAsFile = async (
         // This is optimistic handling for better UX
         confirmationText = `File attachment initiated: ${fileName}`;
         setButtonState(t('card.attached'), 'attach-success', true);
+
+        if (suppressDirectTextInsert) {
+          resetButtonState();
+          return { success: true, message: confirmationText };
+        }
 
         // Insert the confirmation text into the input field
         if (typeof adapter.insertText === 'function') {
@@ -1623,10 +1634,15 @@ export const displayResult = (
             textContent: t('card.retryAttachments'),
           }) as HTMLButtonElement;
           let failedFiles: File[] = [];
-          if (Array.isArray(d.failedItems) && d.failedItems.length > 0) {
+          const hasExplicitItems = Array.isArray(d.failedItems) && d.failedItems.length > 0;
+          const hasExplicitNames = Array.isArray(d.failedNames) && d.failedNames.length > 0;
+          const hasExplicitFilter = hasExplicitItems || hasExplicitNames;
+          if (hasExplicitItems) {
             for (const item of d.failedItems as Array<{ index?: number; originalName?: string; targetName?: string }>) {
               const baseFile =
-                (typeof item.index === 'number' ? extracted.files[item.index] : undefined) ??
+                (typeof item.index === 'number' && item.index >= 0 && item.index < extracted.files.length
+                  ? extracted.files[item.index]
+                  : undefined) ??
                 (item.originalName ? cardFilesByName.get(item.originalName) : undefined) ??
                 (item.targetName ? cardFilesByName.get(item.targetName) : undefined);
               if (!baseFile) continue;
@@ -1637,13 +1653,22 @@ export const displayResult = (
                   : baseFile,
               );
             }
-          } else if (Array.isArray(d.failedNames) && d.failedNames.length > 0) {
+          }
+          if (failedFiles.length === 0 && hasExplicitNames) {
             failedFiles = d.failedNames
               .map((n: string) => cardFilesByName.get(n))
               .filter((f: File | undefined): f is File => Boolean(f));
           }
-          if (failedFiles.length === 0) {
+          if (failedFiles.length === 0 && !hasExplicitFilter) {
             failedFiles = [...extracted.files];
+          }
+          if (failedFiles.length === 0 && hasExplicitFilter) {
+            retryBtn.disabled = true;
+            retryBtn.setAttribute('data-mapping-error', '1');
+            row.appendChild(createOptimizedElement('span', {
+              className: 'mcp-image-attachment-mapping-error',
+              textContent: ' (attachment retry mapping unresolved)',
+            }));
           }
           retryBtn.onclick = () => {
             if (disposed || !resultsPanel.isConnected || failedFiles.length === 0) return;
@@ -1952,7 +1977,7 @@ export const displayResult = (
         }) as HTMLButtonElement,
       };
 
-      attachResultAsFile(adapter, functionName, callId, rawResultText, fakeElements.button, null, true) // Set to true to prevent double attachment
+      attachResultAsFile(adapter, functionName, callId, rawResultText, fakeElements.button, null, true, extracted.files.length > 0 || extracted.errors.length > 0) // Suppress direct text insert when AutomationService handles mixed image + text
         .then(async ({ success, message }) => {
           if (success && message) {
             logger.debug(`Auto-attached file successfully: ${message}`);

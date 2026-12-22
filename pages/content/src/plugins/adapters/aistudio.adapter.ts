@@ -668,7 +668,13 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
         return { success: false, baselineCount, attachedCount, error: 'aborted' };
       }
 
-      const ok = await attachFileToChatInput(file, { signal: options?.signal, skipHiddenInput: true });
+      // Final race guard: if a late hidden-input handler already added the preview/spinner, do not double-attach.
+      const alreadyLanded =
+        countAistudioAttachments(ctx.composerRoot) > baselineCount + attachedCount ||
+        hasAistudioAttachmentLoading(ctx.composerRoot);
+      const ok = alreadyLanded
+        ? true
+        : await attachFileToChatInput(file, { signal: options?.signal, skipHiddenInput: true });
       if (!ok) {
         this.emitExecutionFailed('attachFile', `AI Studio failed to attach ${file.name}`);
         return { success: false, baselineCount, attachedCount, error: `Failed to attach ${file.name}` };
@@ -1895,11 +1901,15 @@ export const insertToolResultToChatInput = (result: any): boolean => {
 const waitForAistudioInputReaction = async (
   composerRoot: Element | null,
   beforeCount: number,
+  fileInput: HTMLInputElement,
+  inputAssigned: boolean,
   signal?: AbortSignal,
-  windowMs = 550,
+  windowMs = 1500,
 ): Promise<boolean> => {
   const check = () =>
-    countAistudioAttachments(composerRoot) > beforeCount || hasAistudioAttachmentLoading(composerRoot);
+    countAistudioAttachments(composerRoot) > beforeCount ||
+    hasAistudioAttachmentLoading(composerRoot) ||
+    (inputAssigned && (fileInput.files?.length ?? 0) === 0);
   if (check()) return true;
   const deadline = Date.now() + windowMs;
   while (Date.now() < deadline) {
@@ -1908,6 +1918,17 @@ const waitForAistudioInputReaction = async (
     if (check()) return true;
   }
   return check();
+};
+
+const clearAistudioHiddenInput = (fileInput: HTMLInputElement): void => {
+  try {
+    if (typeof DataTransfer === 'function') {
+      fileInput.files = new DataTransfer().files;
+    }
+    fileInput.value = '';
+  } catch {
+    // Ignore read-only value errors
+  }
 };
 
 const tryAttachAistudioHiddenInput = async (
@@ -1924,10 +1945,15 @@ const tryAttachAistudioHiddenInput = async (
       const dt = new DataTransfer();
       for (const f of files) dt.items.add(f);
       fileInput.files = dt.files;
+      const inputAssigned = (fileInput.files?.length ?? 0) > 0;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, signal);
-      return reacted ? files.length : 0;
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal);
+      if (!reacted) {
+        clearAistudioHiddenInput(fileInput);
+        return 0;
+      }
+      return files.length;
     }
     let attached = 0;
     for (const f of files) {
@@ -1936,10 +1962,14 @@ const tryAttachAistudioHiddenInput = async (
       const dt = new DataTransfer();
       dt.items.add(f);
       fileInput.files = dt.files;
+      const inputAssigned = (fileInput.files?.length ?? 0) > 0;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, signal);
-      if (!reacted) break;
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal);
+      if (!reacted) {
+        clearAistudioHiddenInput(fileInput);
+        break;
+      }
       attached++;
     }
     return attached;

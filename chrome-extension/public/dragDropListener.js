@@ -12,11 +12,17 @@
 
   function findDropZone(customSelector) {
     if (typeof customSelector === 'string' && customSelector.trim()) {
+      const trimmed = customSelector.trim();
       try {
-        const matched = document.querySelector(customSelector);
-        if (matched) return matched;
+        if (typeof document.querySelectorAll === 'function') {
+          const matches = document.querySelectorAll(trimmed);
+          if (matches.length === 1) return { el: matches[0], reason: null };
+          return { el: null, reason: matches.length > 1 ? 'drop_zone_ambiguous' : 'drop_zone_not_found' };
+        }
+        const matched = document.querySelector(trimmed);
+        return matched ? { el: matched, reason: null } : { el: null, reason: 'drop_zone_not_found' };
       } catch {
-        // Ignore invalid selector
+        return { el: null, reason: 'invalid_drop_selector' };
       }
     }
     const selectors = [
@@ -30,9 +36,9 @@
     ];
     for (const selector of selectors) {
       const el = document.querySelector(selector);
-      if (el) return el;
+      if (el) return { el: el, reason: null };
     }
-    return null;
+    return { el: null, reason: 'drop_zone_not_found' };
   }
 
   function createDragEvent(type, dataTransfer) {
@@ -79,9 +85,10 @@
         lastModified: typeof data.lastModified === 'number' ? data.lastModified : Date.now(),
       });
 
-      const dropZone = findDropZone(data.dropSelector);
+      const found = findDropZone(data.dropSelector);
+      const dropZone = found && found.el;
       if (!dropZone) {
-        sendAck(requestId, 'rejected', 'drop_zone_not_found');
+        sendAck(requestId, 'rejected', (found && found.reason) || 'drop_zone_not_found');
         return;
       }
 

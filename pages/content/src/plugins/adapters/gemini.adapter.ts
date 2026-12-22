@@ -784,11 +784,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   private async waitForHiddenInputReaction(
     root: Element,
     beforeCount: number,
+    fileInput: HTMLInputElement,
+    inputAssigned: boolean,
     signal?: AbortSignal,
-    windowMs = 550,
+    windowMs = 1500,
   ): Promise<boolean> {
     const check = () =>
-      this.countComposerAttachments(root) > beforeCount || this.hasComposerAttachmentLoading(root);
+      this.countComposerAttachments(root) > beforeCount ||
+      this.hasComposerAttachmentLoading(root) ||
+      (inputAssigned && (fileInput.files?.length ?? 0) === 0);
     if (check()) return true;
     const deadline = Date.now() + windowMs;
     while (Date.now() < deadline) {
@@ -797,6 +801,17 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       if (check()) return true;
     }
     return check();
+  }
+
+  private clearHiddenFileInput(fileInput: HTMLInputElement): void {
+    try {
+      if (typeof DataTransfer === 'function') {
+        fileInput.files = new DataTransfer().files;
+      }
+      fileInput.value = '';
+    } catch {
+      // Ignore read-only value errors
+    }
   }
 
   private findScopedFileInput(root: Element, explicitInput?: HTMLInputElement): HTMLInputElement | null {
@@ -825,10 +840,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         const dt = new DataTransfer();
         for (const f of files) dt.items.add(f);
         fileInput.files = dt.files;
+        const inputAssigned = (fileInput.files?.length ?? 0) > 0;
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, signal);
-        return reacted ? files.length : 0;
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal);
+        if (!reacted) {
+          this.clearHiddenFileInput(fileInput);
+          return 0;
+        }
+        return files.length;
       }
       let attached = 0;
       for (const f of files) {
@@ -837,10 +857,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         const dt = new DataTransfer();
         dt.items.add(f);
         fileInput.files = dt.files;
+        const inputAssigned = (fileInput.files?.length ?? 0) > 0;
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, signal);
-        if (!reacted) break;
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal);
+        if (!reacted) {
+          this.clearHiddenFileInput(fileInput);
+          break;
+        }
         attached++;
       }
       return attached;
@@ -975,11 +999,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     const baselineCount = options?.baselineCount ?? this.countComposerAttachments(ctx.root);
     let attachedCount = 0;
 
-    const dropSelector = ctx.root.querySelector('div[xapfileselectordropzone]')
-      ? 'div[xapfileselectordropzone]'
-      : isGeminiLexicalEditor(ctx.input)
-        ? 'div[data-test-id="prompt-input"][data-lexical-editor="true"]'
-        : '.text-input-field, .ql-editor';
+    const dropTargetEl =
+      ctx.root.querySelector<HTMLElement>('div[xapfileselectordropzone]') ??
+      (isGeminiLexicalEditor(ctx.input)
+        ? ctx.input
+        : ctx.root.querySelector<HTMLElement>('.text-input-field, .ql-editor') ?? ctx.input);
 
     for (const file of files) {
       if (!file || file.size === 0) {
@@ -1006,10 +1030,22 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       let ok = false;
       let lastReason = 'hidden_input_unresponsive';
 
+      // Final race guard: if a late hidden-input handler already added the preview/spinner, do not double-attach.
+      if (this.countComposerAttachments(ctx.root) > baselineCount + attachedCount || this.hasComposerAttachmentLoading(ctx.root)) {
+        ok = true;
+      }
+
       if (!ok) {
-        const dropRes = await this.postDropWithAck(file, dropSelector, options?.signal);
-        ok = dropRes.accepted;
-        if (!ok && dropRes.reason) lastReason = dropRes.reason;
+        const dropToken = `mcp-dz-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        dropTargetEl.setAttribute('data-mcp-drop-target', dropToken);
+        const scopedDropSelector = `[data-mcp-drop-target="${dropToken}"]`;
+        try {
+          const dropRes = await this.postDropWithAck(file, scopedDropSelector, options?.signal);
+          ok = dropRes.accepted;
+          if (!ok && dropRes.reason) lastReason = dropRes.reason;
+        } finally {
+          dropTargetEl.removeAttribute('data-mcp-drop-target');
+        }
       }
 
       if (!ok && !options?.signal?.aborted) {
