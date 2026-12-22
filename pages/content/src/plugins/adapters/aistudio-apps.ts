@@ -285,6 +285,7 @@ export const waitForAistudioAppsIdle = (
 export const submitAistudioAppsInput = (
   maxWaitTime = 5000,
   canProceed?: () => boolean,
+  submissionKind?: 'user' | 'tool-result' | 'recovery',
 ): Promise<boolean> => {
   const input = findAistudioAppsInput();
   if (!input) return Promise.resolve(false);
@@ -318,7 +319,7 @@ export const submitAistudioAppsInput = (
     if (hasAistudioAppsStopControl(scope)) return 'waiting';
     const button = findAistudioAppsSendButton(scope);
     if (button && isAistudioAppsSendButtonEnabled(button)) {
-      notifyAistudioAppsSubmission('adapter');
+      notifyAistudioAppsSubmission(submissionKind === 'user' ? 'user' : 'adapter');
       button.click();
       return 'clicked';
     }
@@ -363,7 +364,7 @@ export const submitAistudioAppsInput = (
           resolve(false);
           return;
         }
-        notifyAistudioAppsSubmission('adapter');
+        notifyAistudioAppsSubmission(submissionKind === 'user' ? 'user' : 'adapter');
         input.focus();
         const isMac =
           typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');

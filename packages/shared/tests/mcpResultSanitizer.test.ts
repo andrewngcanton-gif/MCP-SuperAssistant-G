@@ -138,3 +138,26 @@ test('logging sanitizers redact raw Base64 completely and preserve diagnostic me
   assert.ok(!bridgeStr.includes(png));
   assert.equal((bridgeSummary.resultSummary as any).imageCount, 1);
 });
+
+test('sanitizeCallToolResultImages merges and deduplicates upstream imageSanitizationErrors', () => {
+  const validPng = makePngBase64();
+  const input = {
+    imageSanitizationErrors: [
+      { index: 0, reason: 'upstream_limit', mimeType: 'image/png', decodedBytes: 123 },
+      { index: 0, reason: 'upstream_limit', mimeType: 'image/png', decodedBytes: 123 },
+      { index: 1, reason: 'unsupported_mime_type', mimeType: 'image/svg+xml', decodedBytes: 5 },
+    ],
+    content: [
+      { type: 'image', mimeType: 'image/png', data: validPng },
+      { type: 'image', mimeType: 'image/svg+xml', data: Buffer.from('<svg/>').toString('base64') },
+    ],
+  };
+  const sanitized = sanitizeCallToolResultImages(input);
+  assert.equal(sanitized.validImageCount, 1);
+  assert.equal(sanitized.imageSanitizationErrors.length, 2);
+  assert.deepEqual(
+    sanitized.imageSanitizationErrors.map(e => e.reason),
+    ['upstream_limit', 'unsupported_mime_type'],
+  );
+  assert.equal(sanitized.result.imageSanitizationErrors.length, 2);
+});

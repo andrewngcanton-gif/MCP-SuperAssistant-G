@@ -1,3 +1,4 @@
+import { dispatchUserSubmissionBoundary } from './userSubmissionBoundary';
 // Copyright (c) 2026 andrewngcanton-gif
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -799,6 +800,15 @@ export const notifyGeminiSubmission = (
     activeTurnCompletedSources.clear();
     activeTurnSawStopClear = false;
   }
+  if (submissionKind === "user" && !isSyntheticUserEcho) {
+    dispatchUserSubmissionBoundary({
+      host: 'gemini',
+      kind: 'user',
+      sessionId: sessionGeneration,
+      turnId: activeSubmissionTurnId,
+      href: isBrowser() ? location.href : undefined,
+    });
+  }
   if (isGeminiNewChatPath(currentPath)) {
     const baselineResponses = new WeakSet<Element>();
     queryGeminiModelResponses().forEach(el => baselineResponses.add(el));
@@ -938,6 +948,13 @@ export const notifyGeminiRegeneration = (controlHint?: Element | null): void => 
   activeTurnModelResponse = null;
   activeTurnCompletedSources.clear();
   activeTurnSawStopClear = false;
+  dispatchUserSubmissionBoundary({
+    host: 'gemini',
+    kind: 'regenerate',
+    sessionId: sessionGeneration,
+    turnId: activeSubmissionTurnId,
+    href: isBrowser() ? location.href : undefined,
+  });
 };
 
 const recordActiveLandingTurnElements = (element: HTMLElement, source: HTMLElement, modelResponse: Element | null): void => {

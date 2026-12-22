@@ -10,7 +10,7 @@ import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
 import {
   abortExtensionSubmission,
-  beginExtensionSubmission,
+  beginExtensionSubmission, beginUserSubmission,
   findAistudioSendButton,
   isAistudioSendButtonEnabled,
 } from '../../render_prescript/src/provenance/aistudioTurnGate';
@@ -448,6 +448,8 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
   async submitForm(options?: {
     formElement?: HTMLFormElement;
     canProceed?: () => boolean;
+    /** Distinguishes a real user send (e.g. chip flush) from extension tool-result sends. */
+    submissionKind?: 'user' | 'tool-result' | 'recovery';
     /** Automation may defer instead of forcing Enter/form submission while the real control is busy. */
     deferWhenBusy?: boolean;
     onBusy?: () => void;
@@ -468,7 +470,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
         return false;
       }
       try {
-        const success = await submitAistudioAppsInput(5000, options?.canProceed);
+        const success = await submitAistudioAppsInput(5000, options?.canProceed, options?.submissionKind);
         if (success) {
           this.emitExecutionCompleted(
             'submitForm',
@@ -506,7 +508,11 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     let beganNextCycle = false;
     let busy = false;
     const beginForDispatch = (): void => {
-      beginExtensionSubmission();
+      if (options?.submissionKind === 'user') {
+        beginUserSubmission();
+      } else {
+        beginExtensionSubmission();
+      }
       beganNextCycle = true;
     };
 

@@ -248,6 +248,30 @@ export function sanitizeCallToolResultImages(rawResult: unknown): SanitizedCallT
   const originalContent = resultObj.content as unknown[];
   const sanitizedContent: unknown[] = [];
   const imageSanitizationErrors: ImageSanitizationError[] = [];
+  const seenErrorKeys = new Set<string>();
+  const pushUniqueError = (err: ImageSanitizationError): void => {
+    const key = `${err.index}|${err.reason}|${err.mimeType ?? ''}`;
+    if (seenErrorKeys.has(key)) return;
+    seenErrorKeys.add(key);
+    imageSanitizationErrors.push(err);
+  };
+  if (Array.isArray(resultObj.imageSanitizationErrors)) {
+    for (const rawErr of resultObj.imageSanitizationErrors) {
+      if (!rawErr || typeof rawErr !== 'object') continue;
+      const candidate = rawErr as Record<string, unknown>;
+      if (typeof candidate.reason !== 'string' || !candidate.reason.trim()) continue;
+      const idx = typeof candidate.index === 'number' && Number.isFinite(candidate.index) ? candidate.index : -1;
+      const normalizedErr: ImageSanitizationError = {
+        index: idx,
+        reason: candidate.reason,
+        ...(typeof candidate.mimeType === 'string' ? { mimeType: candidate.mimeType } : {}),
+        ...(typeof candidate.decodedBytes === 'number' && Number.isFinite(candidate.decodedBytes)
+          ? { decodedBytes: candidate.decodedBytes }
+          : {}),
+      };
+      pushUniqueError(normalizedErr);
+    }
+  }
   const mimeTypes: string[] = [];
 
   let imageCount = 0;
@@ -264,13 +288,13 @@ export function sanitizeCallToolResultImages(rawResult: unknown): SanitizedCallT
     imageCount++;
     const validation = validateImageContentBlock(item, i);
     if (!validation.ok) {
-      imageSanitizationErrors.push(validation.error);
+      pushUniqueError(validation.error);
       continue;
     }
 
     const { mimeType, cleanBase64, decodedBytes } = validation.value;
     if (validImageCount >= MAX_IMAGES_PER_TOOL_RESULT) {
-      imageSanitizationErrors.push({
+      pushUniqueError({
         index: i,
         reason: 'too_many_images',
         mimeType,
@@ -280,7 +304,7 @@ export function sanitizeCallToolResultImages(rawResult: unknown): SanitizedCallT
     }
 
     if (totalDecodedBytes + decodedBytes > MAX_SINGLE_RESULT_IMAGE_BYTES) {
-      imageSanitizationErrors.push({
+      pushUniqueError({
         index: i,
         reason: 'result_image_bytes_exceeded',
         mimeType,
@@ -302,8 +326,8 @@ export function sanitizeCallToolResultImages(rawResult: unknown): SanitizedCallT
 
   if (imageCount === 0) {
     return {
-      result: rawResult,
-      imageSanitizationErrors: [],
+      result: imageSanitizationErrors.length > 0 ? { ...resultObj, imageSanitizationErrors } : rawResult,
+      imageSanitizationErrors,
       imageCount: 0,
       validImageCount: 0,
       totalDecodedBytes: 0,

@@ -1,3 +1,4 @@
+import { dispatchUserSubmissionBoundary } from './userSubmissionBoundary';
 // Copyright (c) 2026 andrewngcanton-gif
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -347,6 +348,13 @@ export const notifyAistudioAppsSubmission = (origin: 'user' | 'adapter' | 'adapt
     return;
   } else if (origin === 'user' && Date.now() >= suppressAppsUserEchoUntil) {
     noteUnknownNewTask(`apps:${sessionGeneration}`);
+    dispatchUserSubmissionBoundary({
+      host: 'aistudio-apps',
+      kind: 'user',
+      sessionId: sessionGeneration,
+      turnId: null,
+      href: isBrowser() ? location.href : undefined,
+    });
   }
   snapshotExistingDomAsHistorical();
   claimedInTurn.clear();

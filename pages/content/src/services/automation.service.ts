@@ -55,6 +55,8 @@ import {
   type ImageSanitizationError,
 } from '@extension/shared';
 import { resultAttachmentAuthority } from './resultAttachmentAuthority';
+import { ImageAttachmentBatchState, type ImageRetryContext } from './imageAttachmentBatch';
+import { USER_SUBMISSION_BOUNDARY_EVENT } from '../render_prescript/src/provenance/userSubmissionBoundary';
 import { useCurrentAdapter } from '../hooks/useAdapter';
 import { eventBus } from '../events/event-bus';
 import {
@@ -276,28 +278,11 @@ export class AutomationService {
   private submitBatchDetails = new Set<ToolExecutionCompleteDetail>();
   // Image attachment batch state (shared across parallel call_ids in the same turn)
   private retryAttachmentsListener: ((event: Event) => void) | null = null;
-  private submitBatchBaselineCount: number | null = null;
-  private submitBatchBaselineImageNames: string[] | null = null;
-  private submitBatchExpectedAddedCount = 0;
-  private submitBatchImageBytes = 0;
-  private submitBatchAttachmentFailed = false;
-  private submitBatchAttachmentBlocked = false;
-  private submitBatchAbortController: AbortController | null = null;
-  private submitBatchUsedImageNames = new Set<string>();
-  private submitBatchFailedRetryKeys = new Set<string>();
-  private submitBatchImageItems = new Map<
-    string,
-    {
-      detail: ToolExecutionCompleteDetail;
-      items: Array<{ index: number; originalName: string; targetName: string; file: File; status: 'pending' | 'attached' | 'failed' }>;
-    }
-  >();
-  private submitBatchRetryAttachedCount = 0;
-  private submitBatchRetryBaseline: number | null = null;
+  private userSubmissionBoundaryListener: ((event: Event) => void) | null = null;
+  private imageBatch: ImageAttachmentBatchState = new ImageAttachmentBatchState();
   private submitBatchReadyRetryCount = 0;
   private imageAttachQueue: Promise<void> = Promise.resolve();
   private imageDeliveryKeys = new Map<string, number>();
-  private pendingRetryContexts = new Map<string, { detail: ToolExecutionCompleteDetail; generation: number; batchActive: boolean }>();
 
   // Private constructor for singleton pattern
   private constructor() {}
@@ -370,8 +355,11 @@ export class AutomationService {
       document.removeEventListener('mcp:retry-attachments', this.retryAttachmentsListener);
       this.retryAttachmentsListener = null;
     }
+    if (this.userSubmissionBoundaryListener) {
+      document.removeEventListener(USER_SUBMISSION_BOUNDARY_EVENT, this.userSubmissionBoundaryListener);
+      this.userSubmissionBoundaryListener = null;
+    }
     this.imageDeliveryKeys.clear();
-    this.pendingRetryContexts.clear();
 
     // Drop any delayed submit so a torn-down page cannot submit into a later conversation.
     this.resetCoalescedSubmitState(true);
@@ -433,6 +421,13 @@ export class AutomationService {
       void this.handleRetryAttachmentsEvent(event as CustomEvent<ToolExecutionCompleteDetail>);
     };
     document.addEventListener('mcp:retry-attachments', this.retryAttachmentsListener);
+    if (this.userSubmissionBoundaryListener) {
+      document.removeEventListener(USER_SUBMISSION_BOUNDARY_EVENT, this.userSubmissionBoundaryListener);
+    }
+    this.userSubmissionBoundaryListener = () => {
+      this.handleUserSubmissionBoundary();
+    };
+    document.addEventListener(USER_SUBMISSION_BOUNDARY_EVENT, this.userSubmissionBoundaryListener);
     logger.debug('[AutomationService] Tool execution event listener registered');
   }
 
@@ -1086,7 +1081,7 @@ export class AutomationService {
 
         // Only proceed with auto submit if auto insert was successful
         // and auto submit is enabled. Coalesce so a multi-call batch submits once.
-        if (insertSuccess && !this.submitBatchAttachmentFailed && automationState.autoSubmit && (await this.isEffectContextValid(detail, 'submit'))) {
+        if (insertSuccess && this.imageBatch.attachmentsReleaseAllowed && automationState.autoSubmit && (await this.isEffectContextValid(detail, 'submit'))) {
           const adapterState = storeRefs.getCurrentAdapterState
             ? await storeRefs.getCurrentAdapterState()
             : null;
@@ -1170,9 +1165,7 @@ export class AutomationService {
     for (const detail of affected) this.markContextCancelled(detail);
     if (!effect || effect === 'insert') {
       this.submitBatchResetGeneration++;
-      if (this.submitBatchAbortController && !this.submitBatchAbortController.signal.aborted) {
-        this.submitBatchAbortController.abort();
-      }
+      this.closeAndReplaceImageBatch();
     }
     if (!effect || effect === 'submit') {
       this.resetCoalescedSubmitState(true, effect !== 'submit');
@@ -1539,11 +1532,15 @@ export class AutomationService {
     return true;
   }
 
-  private ensureSubmitBatchAbortSignal(): AbortSignal {
-    if (!this.submitBatchAbortController || this.submitBatchAbortController.signal.aborted) {
-      this.submitBatchAbortController = new AbortController();
-    }
-    return this.submitBatchAbortController.signal;
+  private closeAndReplaceImageBatch(): void {
+    this.imageBatch.close();
+    this.imageBatch = new ImageAttachmentBatchState();
+    this.submitBatchReadyRetryCount = 0;
+  }
+
+  private handleUserSubmissionBoundary(): void {
+    this.closeAndReplaceImageBatch();
+    this.submitBatchResetGeneration++;
   }
 
   private getImageRetryKey(detail: ToolExecutionCompleteDetail): string {
@@ -1574,30 +1571,15 @@ export class AutomationService {
     return next;
   }
 
-  private disambiguateBatchImageFiles(
-    files: File[],
-  ): { files: File[]; items: Array<{ index: number; originalName: string; targetName: string; file: File }> } {
-    const items = files.map((file, index) => {
-      const originalName = file.name;
-      const lower = originalName.toLowerCase();
-      if (!this.submitBatchUsedImageNames.has(lower)) {
-        this.submitBatchUsedImageNames.add(lower);
-        return { index, originalName, targetName: originalName, file };
-      }
-      const dotIdx = originalName.lastIndexOf('.');
-      const stem = dotIdx > 0 ? originalName.slice(0, dotIdx) : originalName;
-      const ext = dotIdx > 0 ? originalName.slice(dotIdx) : '';
-      let seq = 2;
-      let candidate = `${stem}-${seq}${ext}`;
-      while (this.submitBatchUsedImageNames.has(candidate.toLowerCase())) {
-        seq++;
-        candidate = `${stem}-${seq}${ext}`;
-      }
-      this.submitBatchUsedImageNames.add(candidate.toLowerCase());
-      const renamed = new File([file], candidate, { type: file.type, lastModified: file.lastModified });
-      return { index, originalName, targetName: candidate, file: renamed };
+  private materializeBatchFiles(
+    sourceFiles: File[],
+    plannedItems: Array<{ originalName: string; targetName: string }>,
+  ): File[] {
+    return sourceFiles.map((file, idx) => {
+      const targetName = plannedItems[idx]?.targetName ?? file.name;
+      if (targetName === file.name) return file;
+      return new File([file], targetName, { type: file.type, lastModified: file.lastModified });
     });
-    return { files: items.map(i => i.file), items };
   }
 
   private emitAttachmentStatus(payload: {
@@ -1621,203 +1603,89 @@ export class AutomationService {
     if (!detail) return;
     const files = resultAttachmentAuthority.consume(detail);
     if (!files || files.length === 0) return;
-
     const retryKey = this.getImageRetryKey(detail);
-    const savedCtx = this.pendingRetryContexts.get(retryKey);
-
+    const batch = this.imageBatch;
+    const batchId = batch.batchId;
+    const savedCtx: ImageRetryContext | undefined = batch.getRetryContext(retryKey);
     const preferences = await this.getAutomationState();
     if (!preferences?.autoInsert) {
-      this.emitAttachmentStatus({
-        invocationId: detail.invocationId,
-        cardId: detail.cardId,
-        callId: detail.callId,
-        originHref: detail.originHref,
-        turnSessionId: detail.turnSessionId,
-        status: 'failed',
-        error: 'Automation disabled',
-        retryable: false,
-      });
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'Automation disabled', retryable: false });
       return;
     }
-
     if (!storeRefs.getCurrentAdapterState) return;
     const { plugin: activePlugin, isReady } = await storeRefs.getCurrentAdapterState();
     if (!isReady || !activePlugin || typeof activePlugin.attachFiles !== 'function') {
-      this.emitAttachmentStatus({
-        invocationId: detail.invocationId,
-        cardId: detail.cardId,
-        callId: detail.callId,
-        originHref: detail.originHref,
-        turnSessionId: detail.turnSessionId,
-        status: 'failed',
-        error: 'Adapter does not support attachment retry',
-        retryable: true,
-        failedNames: files.map(f => f.name),
-      });
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'Adapter does not support attachment retry', retryable: true, failedNames: files.map(f => f.name) });
       return;
     }
-
-    // Abort retry if user navigated away
     const currentHref = typeof window !== 'undefined' ? window.location.href : '';
     if (detail.originHref && currentHref && !isSameConversationContext(detail.originHref, currentHref, detail.turnSessionId)) {
-      this.emitAttachmentStatus({
-        invocationId: detail.invocationId,
-        cardId: detail.cardId,
-        callId: detail.callId,
-        originHref: detail.originHref,
-        turnSessionId: detail.turnSessionId,
-        status: 'failed',
-        error: 'Conversation changed',
-        retryable: false,
-      });
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'Conversation changed', retryable: false });
       return;
     }
-
-    // Abort retry if user edited the composer draft during the active batch
-    if (
-      savedCtx?.batchActive &&
-      savedCtx.generation === this.submitBatchGeneration &&
-      this.checkAndHandleComposerChange(activePlugin, savedCtx.generation)
-    ) {
-      this.emitAttachmentStatus({
-        invocationId: detail.invocationId,
-        cardId: detail.cardId,
-        callId: detail.callId,
-        originHref: detail.originHref,
-        turnSessionId: detail.turnSessionId,
-        status: 'failed',
-        error: 'Draft edited by user',
-        retryable: false,
-      });
+    if (savedCtx?.batchActive && savedCtx.generation === this.submitBatchGeneration && this.checkAndHandleComposerChange(activePlugin, savedCtx.generation)) {
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'Draft edited by user', retryable: false });
       return;
     }
-
-    this.emitAttachmentStatus({
-      invocationId: detail.invocationId,
-      cardId: detail.cardId,
-      callId: detail.callId,
-      originHref: detail.originHref,
-      turnSessionId: detail.turnSessionId,
-      status: 'retrying',
-      retryable: false,
-    });
-
+    const maxBatchImages = typeof activePlugin.getMaxBatchImages === 'function' ? Math.min(DEFAULT_MAX_BATCH_IMAGES, activePlugin.getMaxBatchImages()) : DEFAULT_MAX_BATCH_IMAGES;
+    const descriptors = files.map((file, idx) => ({ index: idx, originalName: file.name, byteSize: file.size }));
+    const prepared = batch.prepareRetry(retryKey, descriptors, maxBatchImages, MAX_BATCH_IMAGE_BYTES);
+    if (!prepared.ok) {
+      batch.markBlocked();
+      this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: prepared.limitCheck.reason === 'batch_image_count_exceeded' ? `batch_image_count_exceeded (${prepared.limitCheck.totalCount}/${prepared.limitCheck.maxBatchImages})` : 'batch_image_bytes_exceeded', retryable: false });
+      return;
+    }
+    const retryFiles = this.materializeBatchFiles(files, prepared.items);
+    const retryItemIds = prepared.itemIds;
+    this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'retrying', retryable: false });
     const retryGeneration = this.submitBatchResetGeneration;
-    const signal = this.ensureSubmitBatchAbortSignal();
+    const signal = batch.ensureAbortSignal();
     let retryAbortedByContext = false;
     let skippedBecauseAlreadyAttached = false;
     const res = await this.runSerializedImageAttachment(async () => {
       const retryHref = typeof window !== 'undefined' ? window.location.href : '';
       const retryPrefs = await this.getAutomationState();
-      if (
-        signal.aborted ||
-        !retryPrefs?.autoInsert ||
-        retryGeneration !== this.submitBatchResetGeneration ||
-        (detail.originHref && retryHref && !isSameConversationContext(detail.originHref, retryHref, detail.turnSessionId))
-      ) {
+      if (signal.aborted || !batch.isCurrentAndOpen(batchId) || this.imageBatch !== batch || !retryPrefs?.autoInsert || retryGeneration !== this.submitBatchResetGeneration || (detail.originHref && retryHref && !isSameConversationContext(detail.originHref, retryHref, detail.turnSessionId))) {
         retryAbortedByContext = true;
         return { success: false, baselineCount: 0, attachedCount: 0, error: 'aborted' };
       }
-      const freshBaseline =
-        typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : 0;
-      // If the host finished mounting all expected batch attachments after a readiness timeout,
-      // skip calling attachFiles() again to avoid duplicating already-mounted images.
-      if (
-        savedCtx?.batchActive &&
-        savedCtx.generation === this.submitBatchGeneration &&
-        this.submitBatchBaselineCount !== null &&
-        this.submitBatchExpectedAddedCount > 0 &&
-        freshBaseline >= this.submitBatchBaselineCount + this.submitBatchExpectedAddedCount
-      ) {
-        skippedBecauseAlreadyAttached = true;
-        return { success: true, baselineCount: this.submitBatchBaselineCount, attachedCount: 0 };
-      }
-      if (this.submitBatchRetryBaseline === null) {
-        this.submitBatchRetryBaseline = freshBaseline;
-      }
-      return activePlugin.attachFiles(files, { baselineCount: freshBaseline, signal });
-    });
-
-    const afterRetryHref = typeof window !== 'undefined' ? window.location.href : '';
-    const afterRetryPrefs = await this.getAutomationState();
-    if (
-      retryAbortedByContext ||
-      signal.aborted ||
-      !afterRetryPrefs?.autoInsert ||
-      retryGeneration !== this.submitBatchResetGeneration ||
-      (detail.originHref && afterRetryHref && !isSameConversationContext(detail.originHref, afterRetryHref, detail.turnSessionId))
-    ) {
-      return;
-    }
-
-    if (!res.success) {
-      const unattached = files.slice(res.attachedCount);
-      const prevRecord = this.submitBatchImageItems.get(retryKey);
-      const failedItems = unattached.map((f, idx) => {
-        const matched = prevRecord?.items.find(i => i.targetName === f.name || i.originalName === f.name);
-        return {
-          index: matched ? matched.index : res.attachedCount + idx,
-          originalName: matched ? matched.originalName : f.name,
-          targetName: f.name,
-        };
-      });
-      this.emitAttachmentStatus({
-        invocationId: detail.invocationId,
-        cardId: detail.cardId,
-        callId: detail.callId,
-        originHref: detail.originHref,
-        turnSessionId: detail.turnSessionId,
-        status: 'failed',
-        error: res.error || 'Attachment retry failed',
-        retryable: true,
-        failedNames: unattached.map(f => f.name),
-        failedItems,
-      });
-      return;
-    }
-
-    const rec = this.submitBatchImageItems.get(retryKey);
-    if (rec) {
-      for (const it of rec.items) {
-        if (skippedBecauseAlreadyAttached) {
-          if (it.status === 'failed' || it.status === 'pending') it.status = 'attached';
-        } else if (it.status === 'failed') {
-          // Keep pending until waitForAttachmentsReady() confirms upload completion;
-          // a second readiness timeout must still allow retrying unconfirmed items.
-          it.status = 'pending';
+      const freshBaseline = typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : 0;
+      const rawHostNames = typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : [];
+      if (savedCtx?.batchActive && savedCtx.generation === this.submitBatchGeneration && Array.isArray(rawHostNames) && rawHostNames.length > 0) {
+        const recCheck = batch.reconcileWithHost(freshBaseline, rawHostNames, { markUnmatchedFailed: false });
+        if (recCheck.skipRetryAttach) {
+          skippedBecauseAlreadyAttached = true;
+          return { success: true, baselineCount: batch.baselineCount ?? freshBaseline, attachedCount: 0 };
         }
       }
+      return activePlugin.attachFiles(retryFiles, { baselineCount: freshBaseline, signal });
+    });
+    const afterRetryHref = typeof window !== 'undefined' ? window.location.href : '';
+    const afterRetryPrefs = await this.getAutomationState();
+    if (retryAbortedByContext || signal.aborted || !batch.isCurrentAndOpen(batchId) || this.imageBatch !== batch || !afterRetryPrefs?.autoInsert || retryGeneration !== this.submitBatchResetGeneration || (detail.originHref && afterRetryHref && !isSameConversationContext(detail.originHref, afterRetryHref, detail.turnSessionId))) {
+      return;
     }
     if (!skippedBecauseAlreadyAttached) {
-      this.submitBatchRetryAttachedCount += res.attachedCount;
-    }
-    this.submitBatchFailedRetryKeys.delete(retryKey);
-    this.pendingRetryContexts.delete(retryKey);
-    this.emitAttachmentStatus({
-      invocationId: detail.invocationId,
-      cardId: detail.cardId,
-      callId: detail.callId,
-      originHref: detail.originHref,
-      turnSessionId: detail.turnSessionId,
-      status: 'attached',
-      retryable: false,
-    });
-
-    // Only restore auto-submit eligibility when ALL failed items in this batch are resolved
-    // and there are no non-retryable blocked errors.
-    if (
-      !this.submitBatchAttachmentBlocked &&
-      this.submitBatchFailedRetryKeys.size === 0 &&
-      savedCtx?.batchActive &&
-      savedCtx.generation === this.submitBatchGeneration &&
-      preferences?.autoSubmit
-    ) {
-      if (!skippedBecauseAlreadyAttached) {
-        this.submitBatchBaselineCount = this.submitBatchRetryBaseline ?? res.baselineCount;
-        this.submitBatchExpectedAddedCount = Math.max(this.submitBatchRetryAttachedCount, res.attachedCount);
+      const applied = batch.applyAttachResult(retryItemIds, res);
+      if (!res.success) {
+        const failedItems = applied.failedItems.map(it => ({ index: it.index, originalName: it.originalName, targetName: it.targetName }));
+        batch.setRetryContext({ retryKey, invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, batchId: batch.batchId, batchActive: true, generation: this.submitBatchGeneration });
+        this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: res.error || 'Attachment retry failed', retryable: !batch.blocked, failedNames: failedItems.map(i => i.targetName), failedItems });
+        return;
       }
-      this.submitBatchAttachmentFailed = false;
-      this.scheduleCoalescedSubmit(savedCtx.detail, preferences.autoSubmitDelay);
+    }
+    this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'attached', retryable: false });
+    if (batch.attachmentsReleaseAllowed && savedCtx?.batchActive && savedCtx.batchId === batch.batchId && preferences?.autoSubmit) {
+      const resumeDetail =
+        (this.submitBatchDetails.values().next().value as ToolExecutionCompleteDetail | undefined) ??
+        {
+          invocationId: savedCtx.invocationId,
+          cardId: savedCtx.cardId,
+          callId: savedCtx.callId,
+          originHref: savedCtx.originHref,
+          turnSessionId: savedCtx.turnSessionId,
+        };
+      this.scheduleCoalescedSubmit(resumeDetail, preferences.autoSubmitDelay);
     }
   }
 
@@ -1892,154 +1760,64 @@ export class AutomationService {
 
       // Handle MCP native ImageContent attachments first (does NOT suppress text insertion).
       const batchGeneration = this.submitBatchResetGeneration;
+      const attachBatch = this.imageBatch;
+      const attachBatchId = attachBatch.batchId;
       const consumedImages = resultAttachmentAuthority.consume(detail);
       const imageErrors = Array.isArray(detail.imageSanitizationErrors) ? detail.imageSanitizationErrors : [];
       let attachmentContextCancelled = false;
       if ((consumedImages && consumedImages.length > 0) || imageErrors.length > 0) {
         await this.runSerializedImageAttachment(async () => {
-          if (!(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))) {
+          if (!attachBatch.isCurrentAndOpen(attachBatchId) || this.imageBatch !== attachBatch || !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))) {
             attachmentContextCancelled = true;
             return;
           }
-          if (this.submitBatchAttachmentFailed) {
+          if (!attachBatch.attachmentsReleaseAllowed) {
             if (consumedImages && consumedImages.length > 0) {
-              this.emitAttachmentStatus({
-                invocationId: detail.invocationId,
-                cardId: detail.cardId,
-                callId: detail.callId,
-                originHref: detail.originHref,
-                turnSessionId: detail.turnSessionId,
-                status: 'blocked',
-                error: 'prior_batch_attachment_failed',
-                retryable: false,
-              });
+              this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: 'prior_batch_attachment_failed', retryable: false });
               logger.warn('[AutomationService] Skipping subsequent image attachment after prior failure in same batch');
             }
             return;
           }
-
           if (imageErrors.length > 0) {
-            this.submitBatchAttachmentBlocked = true;
-            this.submitBatchAttachmentFailed = true;
-            this.emitAttachmentStatus({
-              invocationId: detail.invocationId,
-              cardId: detail.cardId,
-              callId: detail.callId,
-              originHref: detail.originHref,
-              turnSessionId: detail.turnSessionId,
-              status: 'blocked',
-              error: imageErrors.map(e => e.reason).join(', '),
-              retryable: false,
-            });
+            attachBatch.markBlocked();
+            this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: imageErrors.map(e => e.reason).join(', '), retryable: false });
             logger.warn('[AutomationService] Image sanitization errors blocked auto-submit', { imageErrors });
           }
-
-          // Preserve any valid images in the same result even when sibling blocks had sanitization errors.
           if (consumedImages && consumedImages.length > 0) {
             const imageDedupeKey = this.getImageDeliveryKey(detail, originHref, originSessionId);
             if (!this.claimImageDeliveryKey(imageDedupeKey)) {
               logger.debug('[AutomationService] Duplicate image attachment key skipped', { imageDedupeKey });
               return;
             }
-            const maxBatchImages =
-              typeof activePlugin.getMaxBatchImages === 'function'
-                ? Math.min(DEFAULT_MAX_BATCH_IMAGES, activePlugin.getMaxBatchImages())
-                : DEFAULT_MAX_BATCH_IMAGES;
+            const maxBatchImages = typeof activePlugin.getMaxBatchImages === 'function' ? Math.min(DEFAULT_MAX_BATCH_IMAGES, activePlugin.getMaxBatchImages()) : DEFAULT_MAX_BATCH_IMAGES;
             const incomingBytes = consumedImages.reduce((sum, f) => sum + f.size, 0);
-            if (this.submitBatchExpectedAddedCount + consumedImages.length > maxBatchImages) {
-              this.submitBatchAttachmentBlocked = true;
-              this.submitBatchAttachmentFailed = true;
-              this.emitAttachmentStatus({
-                invocationId: detail.invocationId,
-                cardId: detail.cardId,
-                callId: detail.callId,
-                originHref: detail.originHref,
-                turnSessionId: detail.turnSessionId,
-                status: 'blocked',
-                error: `batch_image_count_exceeded (${this.submitBatchExpectedAddedCount + consumedImages.length}/${maxBatchImages})`,
-                retryable: false,
-              });
-            } else if (this.submitBatchImageBytes + incomingBytes > MAX_BATCH_IMAGE_BYTES) {
-              this.submitBatchAttachmentBlocked = true;
-              this.submitBatchAttachmentFailed = true;
-              this.emitAttachmentStatus({
-                invocationId: detail.invocationId,
-                cardId: detail.cardId,
-                callId: detail.callId,
-                originHref: detail.originHref,
-                turnSessionId: detail.turnSessionId,
-                status: 'blocked',
-                error: 'batch_image_bytes_exceeded',
-                retryable: false,
-              });
+            const limitCheck = attachBatch.checkLimits(consumedImages.length, incomingBytes, maxBatchImages, MAX_BATCH_IMAGE_BYTES);
+            if (!limitCheck.ok) {
+              attachBatch.markBlocked();
+              this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: limitCheck.reason === 'batch_image_count_exceeded' ? `batch_image_count_exceeded (${limitCheck.totalCount}/${limitCheck.maxBatchImages})` : 'batch_image_bytes_exceeded', retryable: false });
             } else if (typeof activePlugin.attachFiles !== 'function') {
-              this.submitBatchAttachmentBlocked = true;
-              this.submitBatchAttachmentFailed = true;
-              this.emitAttachmentStatus({
-                invocationId: detail.invocationId,
-                cardId: detail.cardId,
-                callId: detail.callId,
-                originHref: detail.originHref,
-                turnSessionId: detail.turnSessionId,
-                status: 'blocked',
-                error: 'adapter_image_attachment_unsupported',
-                retryable: false,
-              });
+              attachBatch.markBlocked();
+              this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'blocked', error: 'adapter_image_attachment_unsupported', retryable: false });
             } else {
-              const signal = this.ensureSubmitBatchAbortSignal();
-              const baselineCount =
-                this.submitBatchBaselineCount !== null
-                  ? this.submitBatchBaselineCount
-                  : typeof activePlugin.getAttachmentCount === 'function'
-                    ? activePlugin.getAttachmentCount()
-                    : 0;
-              if (this.submitBatchBaselineImageNames === null) {
-                const baseNames =
-                  typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : [];
-                this.submitBatchBaselineImageNames = Array.isArray(baseNames)
-                  ? baseNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean)
-                  : [];
-              }
-              const { files: uniqueFiles, items: mappedItems } = this.disambiguateBatchImageFiles(consumedImages);
+              const signal = attachBatch.ensureAbortSignal();
+              const baselineCount = attachBatch.baselineCount !== null ? attachBatch.baselineCount : typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : 0;
+              const baseNames = attachBatch.baselineNames === null && typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : undefined;
+              attachBatch.recordBaseline(baselineCount, baseNames);
               const retryKey = this.getImageRetryKey(detail);
-              const trackedItems = mappedItems.map(item => ({ ...item, status: 'pending' as 'pending' | 'attached' | 'failed' }));
-              this.submitBatchImageItems.set(retryKey, { detail, items: trackedItems });
+              const planned = attachBatch.registerFiles(retryKey, consumedImages.map((f, index) => ({ index, originalName: f.name, byteSize: f.size })));
+              attachBatch.setRetryContext({ retryKey, invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, batchId: attachBatch.batchId, batchActive: true, generation: this.submitBatchGeneration });
+              const uniqueFiles = this.materializeBatchFiles(consumedImages, planned.items);
               const attachRes = await activePlugin.attachFiles(uniqueFiles, { baselineCount, signal });
-              if (
-                signal.aborted ||
-                !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))
-              ) {
+              if (signal.aborted || !attachBatch.isCurrentAndOpen(attachBatchId) || this.imageBatch !== attachBatch || !(await this.isInsertAttachmentContextStillValid(detail, originHref, originSessionId, batchGeneration))) {
                 attachmentContextCancelled = true;
                 return;
               }
-              this.submitBatchBaselineCount = attachRes.baselineCount;
-              if (attachRes.success) {
-                this.submitBatchExpectedAddedCount += attachRes.attachedCount;
-                this.submitBatchImageBytes += incomingBytes;
-              } else {
-                for (let idx = attachRes.attachedCount; idx < trackedItems.length; idx++) {
-                  trackedItems[idx].status = 'failed';
-                }
-                this.submitBatchAttachmentFailed = true;
-                this.submitBatchFailedRetryKeys.add(retryKey);
-                const failedMapped = trackedItems.slice(attachRes.attachedCount);
-                this.pendingRetryContexts.set(retryKey, {
-                  detail,
-                  generation: this.submitBatchGeneration,
-                  batchActive: true,
-                });
-                this.emitAttachmentStatus({
-                  invocationId: detail.invocationId,
-                  cardId: detail.cardId,
-                  callId: detail.callId,
-                  originHref: detail.originHref,
-                  turnSessionId: detail.turnSessionId,
-                  status: 'failed',
-                  error: attachRes.error || 'attachment_failed',
-                  retryable: !this.submitBatchAttachmentBlocked,
-                  failedNames: failedMapped.map(i => i.targetName),
-                  failedItems: failedMapped.map(({ index, originalName, targetName }) => ({ index, originalName, targetName })),
-                });
+              attachBatch.setBaselineCount(attachRes.baselineCount);
+              const applied = attachBatch.applyAttachResult(planned.itemIds, attachRes);
+              if (!attachRes.success) {
+                const failedMapped = applied.failedItems.map(({ index, originalName, targetName }) => ({ index, originalName, targetName }));
+                attachBatch.setRetryContext({ retryKey, invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, batchId: attachBatch.batchId, batchActive: true, generation: this.submitBatchGeneration });
+                this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: attachRes.error || 'attachment_failed', retryable: !attachBatch.blocked, failedNames: failedMapped.map(i => i.targetName), failedItems: failedMapped });
               }
             }
           }
@@ -2205,24 +1983,10 @@ export class AutomationService {
     this.submitBatchOriginHref = null;
     this.submitBatchSessionId = null;
     this.submitBatchStartedOnPlayground = false;
-    if (abortInsertAttachments && this.submitBatchAbortController) {
-      this.submitBatchAbortController.abort();
-      this.submitBatchAbortController = null;
-    }
-    this.submitBatchBaselineCount = null;
-    this.submitBatchBaselineImageNames = null;
-    this.submitBatchExpectedAddedCount = 0;
-    this.submitBatchImageBytes = 0;
-    this.submitBatchAttachmentFailed = false;
-    this.submitBatchAttachmentBlocked = false;
-    this.submitBatchUsedImageNames.clear();
-    this.submitBatchFailedRetryKeys.clear();
-    this.submitBatchImageItems.clear();
-    this.submitBatchRetryAttachedCount = 0;
-    this.submitBatchRetryBaseline = null;
-    this.submitBatchReadyRetryCount = 0;
-    for (const ctx of this.pendingRetryContexts.values()) {
-      ctx.batchActive = false;
+    if (abortInsertAttachments) {
+      this.closeAndReplaceImageBatch();
+    } else {
+      this.submitBatchReadyRetryCount = 0;
     }
   }
 
@@ -2235,6 +1999,7 @@ export class AutomationService {
     if (this.submitBatchOriginHref && isFirstTurnIdMigration(this.submitBatchOriginHref, currentHref)) {
       inputChips.migrateChipsHref(this.submitBatchOriginHref, currentHref, ['tool-result']);
       this.submitBatchOriginHref = currentHref;
+      this.imageBatch.migrateScope(currentHref);
     }
   }
 
@@ -2632,7 +2397,7 @@ export class AutomationService {
     if (generation !== this.submitBatchGeneration) return false;
     if (!currentPreferences?.autoSubmit) {
       logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
-      this.resetCoalescedSubmitState(true);
+      this.resetCoalescedSubmitState(true, false);
       return false;
     }
 
@@ -2660,166 +2425,57 @@ export class AutomationService {
 
       logger.debug('[AutomationService] Using adapter for auto submit:', activePlugin.name);
 
-      if (this.submitBatchAttachmentFailed) {
+      if (!this.imageBatch.attachmentsReleaseAllowed) {
         logger.warn('[AutomationService] Auto submit blocked because an attachment failed or was rejected');
         return false;
       }
-      if (this.submitBatchExpectedAddedCount > 0 && typeof activePlugin.waitForAttachmentsReady === 'function') {
-        const signal = this.ensureSubmitBatchAbortSignal();
-        const ready = await activePlugin.waitForAttachmentsReady({
-          baselineCount: this.submitBatchBaselineCount ?? 0,
-          expectedAddedCount: this.submitBatchExpectedAddedCount,
-          signal,
-        });
-        if (!ready || generation !== this.submitBatchGeneration) {
+      if (this.imageBatch.expectedAddedCount > 0 && typeof activePlugin.waitForAttachmentsReady === 'function') {
+        const readyBatch = this.imageBatch;
+        const readyBatchId = readyBatch.batchId;
+        const signal = readyBatch.ensureAbortSignal();
+        const ready = await activePlugin.waitForAttachmentsReady({ baselineCount: readyBatch.baselineCount ?? 0, expectedAddedCount: readyBatch.expectedAddedCount, signal });
+        if (!ready || generation !== this.submitBatchGeneration || !readyBatch.isCurrentAndOpen(readyBatchId)) {
           logger.warn('[AutomationService] Attachment readiness fence failed or aborted; blocking auto-submit');
-          if (!signal.aborted && generation === this.submitBatchGeneration) {
-            const baseline = this.submitBatchBaselineCount ?? 0;
-            const currentHostCount =
-              typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : baseline;
-            const attachmentsMounted = currentHostCount >= baseline + this.submitBatchExpectedAddedCount;
-
-            // P1-2: Split "attachments mounted" from "composer ready to send".
-            // If all expected attachments are already present in the composer (timeout was due to
-            // spinner/Send settle), do NOT mark attachments as permanently failed; retry send-readiness
-            // a bounded number of times instead.
-            if (attachmentsMounted && this.submitBatchExpectedAddedCount > 0) {
-              for (const record of this.submitBatchImageItems.values()) {
-                for (const entry of record.items) {
-                  if (entry.status === 'pending') entry.status = 'attached';
-                }
-              }
+          if (!signal.aborted && generation === this.submitBatchGeneration && readyBatch.isCurrentAndOpen(readyBatchId)) {
+            const baseline = readyBatch.baselineCount ?? 0;
+            const currentHostCount = typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : baseline;
+            const rawHostNames = typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : [];
+            const reconcile = readyBatch.reconcileWithHost(currentHostCount, rawHostNames);
+            if (reconcile.mode === 'named' && reconcile.allConfirmed) {
               if (this.submitBatchReadyRetryCount < 3) {
                 this.submitBatchReadyRetryCount++;
-                logger.debug('[AutomationService] Attachments mounted but composer not yet send-ready; retrying readiness check', {
-                  attempt: this.submitBatchReadyRetryCount,
-                });
                 this.scheduleCoalescedSubmit(detail, Math.max(currentPreferences.autoSubmitDelay || 0, 0.2));
                 return false;
               }
-              logger.warn('[AutomationService] Composer stayed unready after bounded readiness retries; leaving attachments intact for manual send');
               this.resetCoalescedSubmitState(true, false);
               return false;
             }
-
-            this.submitBatchAttachmentFailed = true;
-            this.submitBatchRetryAttachedCount = 0;
-            this.submitBatchRetryBaseline = null;
-            if (this.submitBatchImageItems.size > 0) {
-              // P1-3: Confirm individual items by host-reported preview names when available.
-              // Never guess file identity from aggregate host count by Map insertion order when
-              // multiple items are unconfirmed and host exposes no filenames.
-              const rawHostNames =
-                typeof activePlugin.getAttachedFileNames === 'function'
-                  ? activePlugin.getAttachedFileNames()
-                  : [];
-              const availableHostNames = Array.isArray(rawHostNames)
-                ? rawHostNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean)
-                : [];
-              // Deduct baseline names that already existed before this batch started
-              for (const baseName of this.submitBatchBaselineImageNames ?? []) {
-                const bIdx = availableHostNames.indexOf(baseName);
-                if (bIdx >= 0) availableHostNames.splice(bIdx, 1);
-              }
-              const matchesExactOrToken = (hostLabel: string, fileName: string): boolean => {
-                const f = fileName.trim().toLowerCase();
-                if (!hostLabel || !f) return false;
-                if (hostLabel === f) return true;
-                const escaped = f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                return new RegExp(`(?:^|[^a-z0-9._-])${escaped}(?:$|[^a-z0-9._-])`).test(hostLabel);
-              };
-              const consumeHostName = (targetName: string, originalName: string): boolean => {
-                const t = targetName.trim().toLowerCase();
-                const o = originalName.trim().toLowerCase();
-                const isDisambiguated = Boolean(t && o && t !== o);
-                const idx = availableHostNames.findIndex(hn =>
-                  isDisambiguated
-                    ? matchesExactOrToken(hn, t)
-                    : matchesExactOrToken(hn, t) || matchesExactOrToken(hn, o),
-                );
-                if (idx >= 0) {
-                  availableHostNames.splice(idx, 1);
-                  return true;
-                }
+            if (reconcile.mode === 'anonymous-pending' && reconcile.shouldRetryReadiness) {
+              if (this.submitBatchReadyRetryCount < 3) {
+                this.submitBatchReadyRetryCount++;
+                this.scheduleCoalescedSubmit(detail, Math.max(currentPreferences.autoSubmitDelay || 0, 0.2));
                 return false;
-              };
-
-              let attachedTotal = 0;
-              let pendingTotal = 0;
-              for (const item of this.submitBatchImageItems.values()) {
-                for (const entry of item.items) {
-                  if (entry.status === 'attached') attachedTotal++;
-                  else pendingTotal++;
-                }
               }
-              const canInferSingleUnambiguous =
-                availableHostNames.length === 0 && pendingTotal === 1 && currentHostCount > baseline + attachedTotal;
-
-              for (const [retryKey, item] of this.submitBatchImageItems.entries()) {
-                const unconfirmedItems: Array<{ index: number; originalName: string; targetName: string }> = [];
-                for (const entry of item.items) {
-                  if (entry.status === 'attached') continue;
-                  if (availableHostNames.length > 0 && consumeHostName(entry.targetName, entry.originalName)) {
-                    entry.status = 'attached';
-                  } else if (canInferSingleUnambiguous) {
-                    entry.status = 'attached';
-                  } else {
-                    entry.status = 'failed';
-                    unconfirmedItems.push({
-                      index: entry.index,
-                      originalName: entry.originalName,
-                      targetName: entry.targetName,
-                    });
-                  }
-                }
-                if (unconfirmedItems.length > 0) {
-                  this.submitBatchFailedRetryKeys.add(retryKey);
-                  this.pendingRetryContexts.set(retryKey, {
-                    detail: item.detail,
-                    generation: this.submitBatchGeneration,
-                    batchActive: true,
-                  });
-                  this.emitAttachmentStatus({
-                    invocationId: item.detail.invocationId,
-                    cardId: item.detail.cardId,
-                    callId: item.detail.callId,
-                    originHref: item.detail.originHref,
-                    turnSessionId: item.detail.turnSessionId,
-                    status: 'failed',
-                    error: 'attachment_upload_timeout',
-                    retryable: !this.submitBatchAttachmentBlocked,
-                    failedNames: unconfirmedItems.map(i => i.targetName),
-                    failedItems: unconfirmedItems,
-                  });
-                }
+              this.resetCoalescedSubmitState(true, false);
+              return false;
+            }
+            this.submitBatchReadyRetryCount = 0;
+            if (readyBatch.size > 0) {
+              for (const [retryKey, unconfirmed] of reconcile.unconfirmedByRetryKey.entries()) {
+                const saved = readyBatch.getRetryContext(retryKey);
+                readyBatch.setRetryContext({ retryKey, invocationId: saved?.invocationId ?? detail.invocationId, cardId: saved?.cardId ?? detail.cardId, callId: saved?.callId ?? detail.callId, originHref: saved?.originHref ?? detail.originHref, turnSessionId: saved?.turnSessionId ?? detail.turnSessionId, batchId: readyBatch.batchId, batchActive: true, generation: this.submitBatchGeneration });
+                this.emitAttachmentStatus({ invocationId: saved?.invocationId ?? detail.invocationId, cardId: saved?.cardId ?? detail.cardId, callId: saved?.callId ?? detail.callId, originHref: saved?.originHref ?? detail.originHref, turnSessionId: saved?.turnSessionId ?? detail.turnSessionId, status: 'failed', error: 'attachment_upload_timeout', retryable: !readyBatch.blocked, failedNames: unconfirmed.map(i => i.targetName), failedItems: unconfirmed.map(({ index, originalName, targetName }) => ({ index, originalName, targetName })) });
               }
             } else {
+              readyBatch.markUntrackedFailure();
               const retryKey = this.getImageRetryKey(detail);
-              this.submitBatchFailedRetryKeys.add(retryKey);
-              this.pendingRetryContexts.set(retryKey, {
-                detail,
-                generation: this.submitBatchGeneration,
-                batchActive: true,
-              });
-              this.emitAttachmentStatus({
-                invocationId: detail.invocationId,
-                cardId: detail.cardId,
-                callId: detail.callId,
-                originHref: detail.originHref,
-                turnSessionId: detail.turnSessionId,
-                status: 'failed',
-                error: 'attachment_upload_timeout',
-                retryable: !this.submitBatchAttachmentBlocked,
-              });
+              readyBatch.setRetryContext({ retryKey, invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, batchId: readyBatch.batchId, batchActive: true, generation: this.submitBatchGeneration });
+              this.emitAttachmentStatus({ invocationId: detail.invocationId, cardId: detail.cardId, callId: detail.callId, originHref: detail.originHref, turnSessionId: detail.turnSessionId, status: 'failed', error: 'attachment_upload_timeout', retryable: !readyBatch.blocked });
             }
           }
           return false;
         }
-        for (const record of this.submitBatchImageItems.values()) {
-          for (const entry of record.items) {
-            if (entry.status === 'pending') entry.status = 'attached';
-          }
-        }
+        readyBatch.markAllPendingAttached();
       } else {
         // Add a small delay to ensure any prior insertion has settled in the UI
         await new Promise(resolve => setTimeout(resolve, settleDelayMs));
@@ -2856,7 +2512,7 @@ export class AutomationService {
       if (generation !== this.submitBatchGeneration) return false;
       if (!prefsBeforeClick?.autoSubmit) {
         logger.debug('[AutomationService] Auto submit cancelled after settle delay: setting off');
-        this.resetCoalescedSubmitState(true);
+        this.resetCoalescedSubmitState(true, false);
         return false;
       }
       if (this.checkAndHandleComposerChange(activePlugin, generation)) return false;

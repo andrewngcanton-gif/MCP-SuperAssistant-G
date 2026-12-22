@@ -1,3 +1,5 @@
+import { notifyGeminiSubmission } from '../../pages/content/src/render_prescript/src/provenance/geminiTurnGate';
+import { beginUserSubmission } from '../../pages/content/src/render_prescript/src/provenance/aistudioTurnGate';
 import { GeminiAdapter } from '@src/plugins/adapters/gemini.adapter';
 import { AIStudioAdapter } from '@src/plugins/adapters/aistudio.adapter';
 import { automationService } from '@src/services/automation.service';
@@ -1794,6 +1796,258 @@ async function main(): Promise<void> {
       const secondTimeout = statusEvents.filter(e => e.error === 'attachment_upload_timeout')[1];
       assert(secondTimeout.callId === '952' && secondTimeout.retryable === true, `b.png must stay failed & retryable on 2nd timeout, got ${JSON.stringify(secondTimeout)}`);
       assert(submitCount === 0, 'must not auto-submit when b.png is still missing');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // 25. Round-6 Case A: Manual user submission boundary clears old batch across Gemini & AI Studio
+  for (const hostCfg of [
+    { name: 'gemini', host: 'gemini.google.com', path: '/app/r6-case-a-gem', boundaryHost: 'gemini' as const },
+    { name: 'aistudio', host: 'test-auto.local', path: '/prompts/new_chat', boundaryHost: 'aistudio' as const },
+  ]) {
+    await runTest(`Round-6 Case A (${hostCfg.name}): manual user submission boundary isolates next batch from old failure/retry/rename state`, async () => {
+      window.__setMockHost(hostCfg.host); window.__setMockPath(hostCfg.path); document.body.innerHTML = '';
+      automationService.cleanup();
+      const statusEvents: any[] = [];
+      const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+      document.addEventListener('mcp:attachment-status', onStatus);
+      const seenNames: string[] = [];
+      let shouldSucceed = false;
+      let submitCount = 0;
+      const mockPlugin: any = {
+        name: hostCfg.name === 'gemini' ? 'gemini' : 'aistudio',
+        hostnames: [hostCfg.host],
+        capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+        getAttachmentCount: () => 0,
+        getAttachedFileNames: () => [],
+        getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+        attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+          seenNames.push(...files.map(f => f.name));
+          return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+        },
+        waitForAttachmentsReady: async () => shouldSucceed,
+        insertText: async () => true,
+        submitForm: async () => { submitCount++; return true; },
+      };
+      useAdapterStore.setState(state => ({ ...state, activeAdapterName: mockPlugin.name, lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+      useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 } }));
+      await automationService.initialize();
+      try {
+        const d1: any = { result: 'r1', callId: '1001', cardId: 'card-1001', originHref: window.location.href };
+        resultAttachmentAuthority.bind(d1, [makePngFile('loss.png')]);
+        document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+        await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 1, 3500, 'old batch timeout');
+        const boundaryEvents: any[] = [];
+        const onBoundary = (e: Event) => boundaryEvents.push((e as CustomEvent).detail);
+        document.addEventListener('mcp:user-submission-boundary', onBoundary);
+        try {
+          if (hostCfg.name === 'gemini') {
+            notifyGeminiSubmission(null, 'user');
+          } else {
+            window.__setMockHost('aistudio.google.com');
+            beginUserSubmission('manual user follow-up');
+            window.__setMockHost('test-auto.local');
+          }
+        } finally {
+          document.removeEventListener('mcp:user-submission-boundary', onBoundary);
+        }
+        assert(boundaryEvents.some(e => e.host === hostCfg.boundaryHost && e.kind === 'user'), `expected real turn-gate user boundary event for ${hostCfg.name}, got ${JSON.stringify(boundaryEvents)}`);
+        shouldSucceed = true;
+        const d2: any = { result: 'r2', callId: '1002', cardId: 'card-1002', originHref: window.location.href };
+        resultAttachmentAuthority.bind(d2, [makePngFile('loss.png')]);
+        document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d2 }));
+        await waitFor(() => submitCount === 1, 3500, 'new batch should auto-submit cleanly');
+        assert(seenNames[0] === 'loss.png' && seenNames[1] === 'loss.png', `expected fresh loss.png after manual boundary, got ${JSON.stringify(seenNames)}`);
+      } finally {
+        document.removeEventListener('mcp:attachment-status', onStatus);
+        automationService.cleanup();
+      }
+    });
+  }
+
+  // 26. Round-6 Case B: autoSubmit off keeps in-flight attach alive; manual boundary aborts stale callback
+  await runTest('Round-6 Case B: manual boundary closes batch so stale async attach cannot pollute next batch', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r6-case-b'); document.body.innerHTML = '';
+    automationService.cleanup();
+    let staleAborted = false;
+    let resolveFirst!: () => void;
+    let attachCall = 0;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini', hostnames: ['test-auto.local'], capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => 0, getAttachedFileNames: () => [], getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number; signal?: AbortSignal }) => {
+        attachCall++;
+        if (attachCall === 1) {
+          options?.signal?.addEventListener('abort', () => { staleAborted = true; });
+          await new Promise<void>(r => { resolveFirst = r; });
+          return { success: false, baselineCount: 0, attachedCount: 0, error: 'stale_fail' };
+        }
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => true, insertText: async () => true, submitForm: async () => { submitCount++; return true; },
+    };
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'gemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 } }));
+    await automationService.initialize();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+    try {
+      const d1: any = { result: 'r1', callId: '1011', cardId: 'card-1011', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('slow.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+      await waitFor(() => attachCall === 1, 2000, 'first attach started');
+      useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoSubmit: false } }));
+      await new Promise(r => setTimeout(r, 40));
+      assert(!staleAborted, 'autoSubmit off must NOT abort in-flight image attach');
+      document.dispatchEvent(new CustomEvent('mcp:user-submission-boundary', { detail: { host: 'gemini', kind: 'user', sessionId: 1, href: window.location.href } }));
+      assert(staleAborted, 'manual submission boundary must abort old in-flight attach');
+      resolveFirst();
+      await new Promise(r => setTimeout(r, 50));
+      assert(!statusEvents.some(e => e.error === 'stale_fail'), 'stale callback must not emit failure onto closed batch');
+      useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoSubmit: true } }));
+      const d2: any = { result: 'r2', callId: '1012', cardId: 'card-1012', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d2, [makePngFile('fresh.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d2 }));
+      await waitFor(() => submitCount === 1, 3500, 'fresh batch submits once');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 27. Round-6 Case C: Partial success + repeated retry keeps expectedAddedCount & single submit
+  // ==========================================================================
+  await runTest('Round-6 Case C: partial attach success + repeated retry preserves expectedAddedCount and submits once', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r6-case-c'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+    const observedExpected: number[] = [];
+    let retryCount = 0;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => (retryCount >= 2 ? 2 : 1),
+      getAttachedFileNames: () => [],
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        if (files.length === 2) {
+          return { success: false, baselineCount: options?.baselineCount ?? 0, attachedCount: 1, error: 'second_failed' };
+        }
+        retryCount++;
+        if (retryCount === 1) {
+          return { success: false, baselineCount: 1, attachedCount: 0, error: 'retry1_failed' };
+        }
+        return { success: true, baselineCount: 1, attachedCount: 1 };
+      },
+      waitForAttachmentsReady: async (opts: { expectedAddedCount: number }) => {
+        observedExpected.push(opts.expectedAddedCount);
+        return true;
+      },
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'gemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 } }));
+    await automationService.initialize();
+    try {
+      const d1: any = { result: 'r1', callId: '1021', cardId: 'card-1021', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('p1.png'), makePngFile('p2.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+      await waitFor(() => statusEvents.some(e => e.error === 'second_failed'), 3500, 'initial partial failure');
+
+      const r1: any = { callId: '1021', cardId: 'card-1021', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r1, [makePngFile('p2.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r1 }));
+      await waitFor(() => statusEvents.some(e => e.error === 'retry1_failed'), 3500, 'first retry failure');
+
+      const r2: any = { callId: '1021', cardId: 'card-1021', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r2, [makePngFile('p2.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r2 }));
+      await waitFor(() => submitCount === 1, 3500, 'second retry succeeds and submits once');
+      assert(observedExpected.length === 1 && observedExpected[0] === 2, `expectedAddedCount must be 2 (no inflation on retry), got ${JSON.stringify(observedExpected)}`);
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 28. Round-6 Case D: Named manual image & anonymous host reconciliation boundaries
+  // ==========================================================================
+  await runTest('Round-6 Case D: unrelated manual named image never auto-submits or skips retry; anonymous retry never skips; anonymous pending timeout only retries readiness', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r6-case-d'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+    let hostCount = 1;
+    let hostNames: string[] = ['manual.jpg'];
+    let readyCalls = 0;
+    let attachCalls = 0;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => hostCount,
+      getAttachedFileNames: () => hostNames,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        attachCalls++;
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => {
+        readyCalls++;
+        return false;
+      },
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'gemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 } }));
+    await automationService.initialize();
+    try {
+      // 1) Named host has manual.jpg, target.png missing -> must fail & NOT skip retry
+      const d1: any = { result: 'r1', callId: '1031', cardId: 'card-1031', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('target.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+      await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 1, 3500, 'named mismatch timeout');
+      assert(submitCount === 0, 'unrelated manual.jpg must not trigger auto-submit');
+
+      // 2) Anonymous retry with hostCount >= expected MUST still invoke attachFiles
+      hostNames = [];
+      hostCount = 2;
+      const beforeRetryAttach = attachCalls;
+      const r1: any = { callId: '1031', cardId: 'card-1031', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r1, [makePngFile('target.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r1 }));
+      await waitFor(() => attachCalls === beforeRetryAttach + 1, 3500, 'anonymous retry must call attachFiles instead of skipping by count');
+      assert(submitCount === 0, 'still must not submit while readiness returns false');
+
+      // 3) Fresh anonymous pending batch with hostCount matching expected: readiness timeout retries bounded times (no direct submit)
+      document.dispatchEvent(new CustomEvent('mcp:user-submission-boundary', { detail: { host: 'gemini', kind: 'user', sessionId: 1, href: window.location.href } }));
+      readyCalls = 0;
+      hostNames = [];
+      hostCount = 0;
+      const origAttach = mockPlugin.attachFiles;
+      mockPlugin.attachFiles = async (files: File[], options?: { baselineCount?: number }) => {
+        hostCount += files.length;
+        return origAttach(files, options);
+      };
+      const d2: any = { result: 'r2', callId: '1032', cardId: 'card-1032', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d2, [makePngFile('anon.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d2 }));
+      await waitFor(() => readyCalls >= 3, 8000, 'anonymous pending should perform bounded waitForAttachmentsReady retries');
+      assert(submitCount === 0, 'anonymous pending count must never bypass waitForAttachmentsReady to submit');
     } finally {
       document.removeEventListener('mcp:attachment-status', onStatus);
       automationService.cleanup();

@@ -1,3 +1,4 @@
+import { dispatchUserSubmissionBoundary } from './userSubmissionBoundary';
 // Copyright (c) 2026 andrewngcanton-gif
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -755,6 +756,15 @@ const beginSubmissionCycle = (
   };
   ensureBindObserver();
   publishBindingSignal();
+  if (origin === 'user' || origin === 'regenerate') {
+    dispatchUserSubmissionBoundary({
+      host: 'aistudio',
+      kind: origin,
+      sessionId: sessionGeneration,
+      turnId: cycle.epoch,
+      href: isBrowser() ? location.href : undefined,
+    });
+  }
   logger.debug(`AI Studio submission cycle ${cycle.epoch} started (${origin})`);
 };
 
@@ -905,6 +915,7 @@ export const initializeAistudioTurnGate = (): void => {
 
 /** Called by the AI Studio adapter immediately before it clicks send. */
 export const beginExtensionSubmission = (): void => beginSubmissionCycle('extension');
+export const beginUserSubmission = (explicitDraft?: string): void => beginSubmissionCycle('user', explicitDraft);
 
 /** Outstanding cards and results from this cycle stay cancelled after tools are re-enabled. */
 export const cancelAistudioSubmission = (): void => {
