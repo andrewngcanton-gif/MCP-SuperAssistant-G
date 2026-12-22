@@ -2134,6 +2134,80 @@ async function main(): Promise<void> {
     }
   });
 
+  // ==========================================================================
+  // 31. Round-8: User submission boundary clears pending coalesced submit timer and composer snapshot
+  // ==========================================================================
+  await runTest('Round-8: user submission boundary cancels pending coalesced submit timer and clears stale composer snapshot on same URL/session', async () => {
+    window.__setMockHost('gemini.google.com');
+    window.__setMockPath('/app/r8-boundary-timer');
+    document.body.innerHTML = '';
+    automationService.cleanup();
+    const composerEl = document.createElement('div');
+    document.body.appendChild(composerEl);
+    let composerText = '';
+    const insertedTexts: string[] = [];
+    const seenNames: string[] = [];
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['gemini.google.com'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => 0,
+      getAttachedFileNames: () => [],
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      captureComposerSnapshot: () => ({ input: composerEl, draft: composerText, href: window.location.href }),
+      getComposerChange: (snap: { input: HTMLElement; draft: string; href: string }) =>
+        composerEl === snap.input && composerText === snap.draft && window.location.href === snap.href ? null : 'text changed',
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        seenNames.push(...files.map(f => f.name));
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => true,
+      insertText: async (text: string) => {
+        composerText = composerText ? `${composerText}
+${text}` : text;
+        insertedTexts.push(text);
+        return true;
+      },
+      submitForm: async () => {
+        submitCount++;
+        composerText = '';
+        return true;
+      },
+    };
+    useAdapterStore.setState(state => ({ ...state, activeAdapterName: 'gemini', lastAdapterError: null, getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }) }) as any);
+    useUIStore.setState(state => ({ ...state, preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.3 } }));
+    await automationService.initialize();
+    try {
+      // 1) First tool result inserts text + image and schedules 300ms pendingSubmitTimer with snapshot
+      const d1: any = { result: 'r1-old', callId: '1201', cardId: 'card-1201', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('loss.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+      await waitFor(() => insertedTexts.length === 1, 2000, 'first tool result should insert text');
+      assert(submitCount === 0, 'first batch should still be waiting on autoSubmitDelay timer');
+
+      // 2) Before timer fires, user manually submits (composer clears + real Gemini turn gate boundary)
+      composerText = '';
+      notifyGeminiSubmission(null, 'user');
+
+      // 3) Wait past original 300ms autoSubmitDelay: old timer must NOT fire submitForm
+      await sleep(450);
+      assert(submitCount === 0, `old pendingSubmitTimer must not fire after user submission boundary, got submitCount=${submitCount}`);
+
+      // 4) Second tool result on same URL & session must not inherit old composer snapshot or batch details
+      const d2: any = { result: 'r2-fresh', callId: '1202', cardId: 'card-1202', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d2, [makePngFile('loss.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d2 }));
+      await waitFor(() => submitCount === 1, 3500, 'second tool result should auto-submit once cleanly');
+      await sleep(150);
+      assert(submitCount === 1, `expected strictly 1 submit for fresh batch, got ${submitCount}`);
+      assert(seenNames[0] === 'loss.png' && seenNames[1] === 'loss.png', `expected fresh loss.png in second batch, got ${JSON.stringify(seenNames)}`);
+    } finally {
+      composerEl.remove();
+      automationService.cleanup();
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

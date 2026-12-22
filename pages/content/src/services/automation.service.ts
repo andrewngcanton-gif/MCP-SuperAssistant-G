@@ -1539,8 +1539,10 @@ export class AutomationService {
   }
 
   private handleUserSubmissionBoundary(): void {
-    this.closeAndReplaceImageBatch();
-    this.submitBatchResetGeneration++;
+    this.resetCoalescedSubmitState(true);
+    if (this.deferredSubmit) {
+      this.cancelDeferredSubmit('user submission boundary');
+    }
   }
 
   private getImageRetryKey(detail: ToolExecutionCompleteDetail): string {
