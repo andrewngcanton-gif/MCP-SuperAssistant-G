@@ -659,10 +659,14 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     }
 
     const hadLoadingBeforeBatch = hasAistudioAttachmentLoading(ctx.composerRoot);
+    const baselineNames = getAistudioAttachmentNames(ctx.composerRoot);
+    const attachedInCallNameCounts = new Map<string, number>();
     const hiddenAttached = await tryAttachAistudioHiddenInput(files, ctx.composerRoot, options?.signal);
     for (let i = 0; i < hiddenAttached; i++) {
       const f = files[i];
       attachedCount++;
+      const key = f.name.trim().toLowerCase();
+      attachedInCallNameCounts.set(key, (attachedInCallNameCounts.get(key) ?? 0) + 1);
       this.emitExecutionCompleted(
         'attachFile',
         { fileName: f.name, fileType: f.type, fileSize: f.size },
@@ -676,10 +680,16 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       }
 
       // Final race guard: only treat loading as landed for the first file when no spinner pre-existed;
-      // for subsequent files, require an actual count increase so an earlier file's spinner never skips this file.
+      // for name matching, require a strict increase over pre-call baseline + files already counted in this call.
+      const lowerName = file.name.trim().toLowerCase();
+      const baselineNameCount = countAistudioMatchingNames(baselineNames, file.name);
+      const countedInCall = attachedInCallNameCounts.get(lowerName) ?? 0;
+      const newlyNamed =
+        countAistudioMatchingNames(getAistudioAttachmentNames(ctx.composerRoot), file.name) >
+        baselineNameCount + countedInCall;
       const alreadyLanded =
         countAistudioAttachments(ctx.composerRoot) > baselineCount + attachedCount ||
-        hasAistudioAttachmentNamed(ctx.composerRoot, file.name) ||
+        newlyNamed ||
         (attachedCount === 0 && !hadLoadingBeforeBatch && hasAistudioAttachmentLoading(ctx.composerRoot));
       const ok = alreadyLanded
         ? true
@@ -690,6 +700,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       }
 
       attachedCount++;
+      attachedInCallNameCounts.set(lowerName, (attachedInCallNameCounts.get(lowerName) ?? 0) + 1);
       this.emitExecutionCompleted(
         'attachFile',
         { fileName: file.name, fileType: file.type, fileSize: file.size },
@@ -1922,11 +1933,25 @@ const getAistudioAttachmentNames = (composerRoot: Element | null): string[] => {
     'img[src^="blob:"]',
     'img[src^="data:image/"]',
   ].join(', ');
+  const rawMatches = Array.from(composerRoot.querySelectorAll<HTMLElement>(selectors)).filter(el => {
+    if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+    if (el.closest('#mcp-input-chips-host')) return false;
+    if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) return false;
+    return true;
+  });
+  const matchSet = new Set<Element>(rawMatches);
   const names: string[] = [];
-  for (const el of composerRoot.querySelectorAll<HTMLElement>(selectors)) {
-    if (!el.isConnected || el.hidden || el.closest('[hidden]')) continue;
-    if (el.closest('#mcp-input-chips-host')) continue;
-    if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) continue;
+  for (const el of rawMatches) {
+    let parent: Element | null = el.parentElement;
+    let nested = false;
+    while (parent && parent !== composerRoot) {
+      if (matchSet.has(parent)) {
+        nested = true;
+        break;
+      }
+      parent = parent.parentElement;
+    }
+    if (nested) continue;
     const candidate =
       el.getAttribute('data-file-name') ||
       el.getAttribute('data-filename') ||
@@ -1942,13 +1967,21 @@ const getAistudioAttachmentNames = (composerRoot: Element | null): string[] => {
   return names;
 };
 
-const hasAistudioAttachmentNamed = (composerRoot: Element | null, fileName: string): boolean => {
-  const target = fileName.trim().toLowerCase();
-  if (!target) return false;
-  return getAistudioAttachmentNames(composerRoot).some(n => {
-    const lower = n.toLowerCase();
-    return lower === target || lower.includes(target);
-  });
+const matchesAistudioAttachmentFileName = (hostLabel: string, fileName: string): boolean => {
+  const h = hostLabel.trim().toLowerCase();
+  const f = fileName.trim().toLowerCase();
+  if (!h || !f) return false;
+  if (h === f) return true;
+  const escaped = f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9._-])${escaped}(?:$|[^a-z0-9._-])`).test(h);
+};
+
+const countAistudioMatchingNames = (names: string[], fileName: string): number => {
+  let count = 0;
+  for (const n of names) {
+    if (matchesAistudioAttachmentFileName(n, fileName)) count++;
+  }
+  return count;
 };
 
 const waitForAistudioInputReaction = async (

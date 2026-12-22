@@ -1373,8 +1373,6 @@ export class MistralAdapter extends BaseAdapterPlugin {
         if (element) {
           logger.debug(`Drop zone validated with selector: ${selector}`);
           
-          // Store the working selector in window for dragDropListener.js to use
-          (window as any).mistralDropZoneSelector = selector;
           return true;
         }
       }

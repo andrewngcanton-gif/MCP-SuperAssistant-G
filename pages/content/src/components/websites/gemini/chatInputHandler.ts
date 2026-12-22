@@ -139,13 +139,13 @@ export async function attachFileToChatInput(file: File): Promise<boolean> {
       return false;
     }
     const dropToken = `mcp-dz-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    dropTargetEl.setAttribute('data-mcp-drop-target', dropToken);
     const dropSelector = `[data-mcp-drop-target="${dropToken}"]`;
-    const buffer = await file.arrayBuffer();
     const requestId = `mcp-drop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const expectedOrigin = window.location.origin;
     let accepted = false;
+    dropTargetEl.setAttribute('data-mcp-drop-target', dropToken);
     try {
+      const buffer = await file.arrayBuffer();
       accepted = await new Promise<boolean>(resolve => {
         let settled = false;
         const finish = (ok: boolean) => {
@@ -163,19 +163,23 @@ export async function attachFileToChatInput(file: File): Promise<boolean> {
         };
         const timer = setTimeout(() => finish(false), 5000);
         window.addEventListener('message', onMessage);
-        window.postMessage(
-          {
-            type: 'MCP_DROP_FILE',
-            requestId,
-            fileName: file.name,
-            fileType: file.type,
-            lastModified: file.lastModified,
-            fileBuffer: buffer,
-            dropSelector,
-          },
-          expectedOrigin,
-          [buffer],
-        );
+        try {
+          window.postMessage(
+            {
+              type: 'MCP_DROP_FILE',
+              requestId,
+              fileName: file.name,
+              fileType: file.type,
+              lastModified: file.lastModified,
+              fileBuffer: buffer,
+              dropSelector,
+            },
+            expectedOrigin,
+            [buffer],
+          );
+        } catch {
+          finish(false);
+        }
       });
     } finally {
       dropTargetEl.removeAttribute('data-mcp-drop-target');

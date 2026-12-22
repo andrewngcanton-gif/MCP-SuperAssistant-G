@@ -1646,37 +1646,157 @@ async function main(): Promise<void> {
   });
 
   // ==========================================================================
-  // 23. Round-4 P2-1: Named preview present before drop fallback prevents duplicate MCP_DROP_FILE
+  // 23. Round-5 P1-2: Pre-existing / substring names must NOT skip mount; only post-call newly added name suppresses duplicate drop
   // ==========================================================================
-  await runTest('Round-4 P2-1: named preview already in composer prevents duplicate MCP_DROP_FILE fallback', async () => {
-    window.__setMockHost('gemini.google.com'); window.__setMockPath('/app/r4-name-dedupe'); document.body.innerHTML = '';
+  await runTest('Round-5 P1-2: pre-existing or substring preview names still mount, while post-call newly added preview suppresses duplicate drop', async () => {
+    window.__setMockHost('gemini.google.com'); window.__setMockPath('/app/r5-name-baseline'); document.body.innerHTML = '';
     const form = document.createElement('div');
     form.className = 'input-area-container';
     const editor = document.createElement('div');
     editor.className = 'ql-editor';
     editor.setAttribute('contenteditable', 'true');
-    const existingPreview = document.createElement('div');
-    existingPreview.className = 'file-preview';
-    existingPreview.setAttribute('title', 'already-there.png');
+    // Pre-existing preview with nested blob img (tests DOM dedupe) + substring-colliding extra.png
+    const pre1 = document.createElement('div');
+    pre1.className = 'file-preview';
+    pre1.setAttribute('title', 'already-there.png');
+    const nestedImg = document.createElement('img');
+    nestedImg.src = 'blob:https://gemini.google.com/pre-1';
+    nestedImg.alt = 'already-there.png';
+    pre1.appendChild(nestedImg);
+    const pre2 = document.createElement('div');
+    pre2.className = 'file-preview';
+    pre2.setAttribute('title', 'extra.png');
     form.appendChild(editor);
-    form.appendChild(existingPreview);
+    form.appendChild(pre1);
+    form.appendChild(pre2);
     document.body.appendChild(form);
 
-    let dropMessages = 0;
+    const droppedNames: string[] = [];
     const origPostMessage = window.postMessage.bind(window);
     (window as any).postMessage = (data: any, targetOrigin: string, transfer?: Transferable[]) => {
-      if (data?.type === 'MCP_DROP_FILE') { dropMessages++; return; }
+      if (data?.type === 'MCP_DROP_FILE') {
+        droppedNames.push(data.fileName);
+        setTimeout(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: window,
+              origin: window.location.origin,
+              data: { type: 'MCP_DROP_FILE_ACK', requestId: data.requestId, status: 'accepted' },
+            }),
+          );
+        }, 10);
+        return;
+      }
       return origPostMessage(data, targetOrigin, transfer as any);
     };
 
     try {
       const adapter = attachMockContext(new GeminiAdapter()) as any;
       adapter.injectFileDropListener = async () => true;
-      const res = await adapter.attachFiles([makePngFile('already-there.png')]);
-      assert(res.success, `named preview dedupe should succeed, got ${res.error}`);
-      assert(dropMessages === 0, `must not dispatch MCP_DROP_FILE when named preview already exists, got ${dropMessages}`);
+
+      // DOM dedupe check: pre1 (with nested blob img) + pre2 must yield exactly 2 names, not 3
+      const namesBefore = adapter.getAttachedFileNames();
+      assert(namesBefore.length === 2, `nested img inside .file-preview must be deduped to 2 names, got ${JSON.stringify(namesBefore)}`);
+
+      // (a) Pre-existing already-there.png and substring-colliding extra.png (for a.png) MUST NOT skip drop mounting
+      const res1 = await adapter.attachFiles([makePngFile('already-there.png'), makePngFile('a.png')]);
+      assert(res1.success, `attachFiles with pre-existing/substring names should succeed, got ${res1.error}`);
+      assert(
+        droppedNames.length === 2 && droppedNames[0] === 'already-there.png' && droppedNames[1] === 'a.png',
+        `pre-existing/substring names must NOT skip mounting; expected [already-there.png, a.png], got ${JSON.stringify(droppedNames)}`,
+      );
+
+      // (b) Post-call newly added preview (simulating late hidden-input landing right before fallback) MUST suppress duplicate drop
+      droppedNames.length = 0;
+      const origTryHidden = adapter.tryAttachViaHiddenFileInput.bind(adapter);
+      adapter.tryAttachViaHiddenFileInput = async () => {
+        // Simulate hidden input finishing late and adding a NEW preview for already-there.png
+        const latePreview = document.createElement('div');
+        latePreview.className = 'file-preview';
+        latePreview.setAttribute('title', 'already-there.png');
+        form.appendChild(latePreview);
+        return 0;
+      };
+      try {
+        const res2 = await adapter.attachFiles([makePngFile('already-there.png')]);
+        assert(res2.success, `late post-call preview dedupe should succeed, got ${res2.error}`);
+        assert(droppedNames.length === 0, `post-call newly added preview must suppress duplicate MCP_DROP_FILE, got ${JSON.stringify(droppedNames)}`);
+      } finally {
+        adapter.tryAttachViaHiddenFileInput = origTryHidden;
+      }
     } finally {
       (window as any).postMessage = origPostMessage;
+    }
+  });
+
+  // ==========================================================================
+  // 24. Round-5 P1-1: canInferSingleUnambiguous subtracts attachedTotal so unlanded 2nd item stays retryable
+  // ==========================================================================
+  await runTest('Round-5 P1-1: when 1 item is already attached and hostCount=1 with empty names, remaining pending item stays retryable', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r5-attached-total'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    let hostCount = 0;
+    let exposeNames = true;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => hostCount,
+      getAttachedFileNames: () => (exposeNames && hostCount >= 1 ? ['a.png'] : []),
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        // Only a.png actually lands (hostCount=1); b.png never lands
+        if (files[0]?.name === 'a.png') hostCount = 1;
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => false,
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const da: any = { result: 'ra', callId: '951', cardId: 'card-951', originHref: window.location.href };
+      const db: any = { result: 'rb', callId: '952', cardId: 'card-952', originHref: window.location.href };
+      resultAttachmentAuthority.bind(da, [makePngFile('a.png')]);
+      resultAttachmentAuthority.bind(db, [makePngFile('b.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: da }));
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: db }));
+
+      // 1st timeout: a.png confirmed by name -> status='attached'; b.png -> status='failed' (retryable)
+      await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 1, 3500, '1st timeout for b.png expected');
+      assert(statusEvents.filter(e => e.error === 'attachment_upload_timeout')[0].callId === '952', '1st timeout must target b.png (952)');
+
+      // Now hide host names (anonymous thumbnails) and retry b.png, which still does NOT land (hostCount stays 1 = baseline 0 + attachedTotal 1)
+      exposeNames = false;
+      const rb: any = { callId: '952', cardId: 'card-952', originHref: window.location.href };
+      resultAttachmentAuthority.bind(rb, [makePngFile('b.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: rb }));
+
+      // 2nd timeout: pendingTotal === 1, attachedTotal === 1, hostCount === 1 -> 1 > 0 + 1 is FALSE -> b.png MUST remain failed & retryable
+      await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 2, 3500, '2nd timeout must still mark b.png retryable');
+      const secondTimeout = statusEvents.filter(e => e.error === 'attachment_upload_timeout')[1];
+      assert(secondTimeout.callId === '952' && secondTimeout.retryable === true, `b.png must stay failed & retryable on 2nd timeout, got ${JSON.stringify(secondTimeout)}`);
+      assert(submitCount === 0, 'must not auto-submit when b.png is still missing');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
     }
   });
 

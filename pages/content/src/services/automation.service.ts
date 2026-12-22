@@ -277,6 +277,7 @@ export class AutomationService {
   // Image attachment batch state (shared across parallel call_ids in the same turn)
   private retryAttachmentsListener: ((event: Event) => void) | null = null;
   private submitBatchBaselineCount: number | null = null;
+  private submitBatchBaselineImageNames: string[] | null = null;
   private submitBatchExpectedAddedCount = 0;
   private submitBatchImageBytes = 0;
   private submitBatchAttachmentFailed = false;
@@ -1992,6 +1993,13 @@ export class AutomationService {
                   : typeof activePlugin.getAttachmentCount === 'function'
                     ? activePlugin.getAttachmentCount()
                     : 0;
+              if (this.submitBatchBaselineImageNames === null) {
+                const baseNames =
+                  typeof activePlugin.getAttachedFileNames === 'function' ? activePlugin.getAttachedFileNames() : [];
+                this.submitBatchBaselineImageNames = Array.isArray(baseNames)
+                  ? baseNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean)
+                  : [];
+              }
               const { files: uniqueFiles, items: mappedItems } = this.disambiguateBatchImageFiles(consumedImages);
               const retryKey = this.getImageRetryKey(detail);
               const trackedItems = mappedItems.map(item => ({ ...item, status: 'pending' as 'pending' | 'attached' | 'failed' }));
@@ -2202,6 +2210,7 @@ export class AutomationService {
       this.submitBatchAbortController = null;
     }
     this.submitBatchBaselineCount = null;
+    this.submitBatchBaselineImageNames = null;
     this.submitBatchExpectedAddedCount = 0;
     this.submitBatchImageBytes = 0;
     this.submitBatchAttachmentFailed = false;
@@ -2707,11 +2716,26 @@ export class AutomationService {
               const availableHostNames = Array.isArray(rawHostNames)
                 ? rawHostNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean)
                 : [];
+              // Deduct baseline names that already existed before this batch started
+              for (const baseName of this.submitBatchBaselineImageNames ?? []) {
+                const bIdx = availableHostNames.indexOf(baseName);
+                if (bIdx >= 0) availableHostNames.splice(bIdx, 1);
+              }
+              const matchesExactOrToken = (hostLabel: string, fileName: string): boolean => {
+                const f = fileName.trim().toLowerCase();
+                if (!hostLabel || !f) return false;
+                if (hostLabel === f) return true;
+                const escaped = f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return new RegExp(`(?:^|[^a-z0-9._-])${escaped}(?:$|[^a-z0-9._-])`).test(hostLabel);
+              };
               const consumeHostName = (targetName: string, originalName: string): boolean => {
                 const t = targetName.trim().toLowerCase();
                 const o = originalName.trim().toLowerCase();
-                const idx = availableHostNames.findIndex(
-                  hn => (t && (hn === t || hn.includes(t))) || (o && (hn === o || hn.includes(o))),
+                const isDisambiguated = Boolean(t && o && t !== o);
+                const idx = availableHostNames.findIndex(hn =>
+                  isDisambiguated
+                    ? matchesExactOrToken(hn, t)
+                    : matchesExactOrToken(hn, t) || matchesExactOrToken(hn, o),
                 );
                 if (idx >= 0) {
                   availableHostNames.splice(idx, 1);
@@ -2720,14 +2744,16 @@ export class AutomationService {
                 return false;
               };
 
+              let attachedTotal = 0;
               let pendingTotal = 0;
               for (const item of this.submitBatchImageItems.values()) {
                 for (const entry of item.items) {
-                  if (entry.status !== 'attached') pendingTotal++;
+                  if (entry.status === 'attached') attachedTotal++;
+                  else pendingTotal++;
                 }
               }
               const canInferSingleUnambiguous =
-                availableHostNames.length === 0 && pendingTotal === 1 && currentHostCount > baseline;
+                availableHostNames.length === 0 && pendingTotal === 1 && currentHostCount > baseline + attachedTotal;
 
               for (const [retryKey, item] of this.submitBatchImageItems.entries()) {
                 const unconfirmedItems: Array<{ index: number; originalName: string; targetName: string }> = [];
