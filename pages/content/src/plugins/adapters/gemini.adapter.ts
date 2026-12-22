@@ -787,11 +787,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     fileInput: HTMLInputElement,
     inputAssigned: boolean,
     signal?: AbortSignal,
+    allowLoadingSignal = true,
     windowMs = 1500,
   ): Promise<boolean> {
     const check = () =>
       this.countComposerAttachments(root) > beforeCount ||
-      this.hasComposerAttachmentLoading(root) ||
+      (allowLoadingSignal && this.hasComposerAttachmentLoading(root)) ||
       (inputAssigned && (fileInput.files?.length ?? 0) === 0);
     if (check()) return true;
     const deadline = Date.now() + windowMs;
@@ -837,13 +838,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     try {
       if (files.length === 1 || fileInput.multiple) {
         const beforeCount = this.countComposerAttachments(root);
+        const hadLoadingBefore = this.hasComposerAttachmentLoading(root);
         const dt = new DataTransfer();
         for (const f of files) dt.items.add(f);
         fileInput.files = dt.files;
         const inputAssigned = (fileInput.files?.length ?? 0) > 0;
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal);
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal, !hadLoadingBefore);
         if (!reacted) {
           this.clearHiddenFileInput(fileInput);
           return 0;
@@ -854,13 +856,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       for (const f of files) {
         if (signal?.aborted) break;
         const beforeCount = this.countComposerAttachments(root);
+        const hadLoadingBefore = this.hasComposerAttachmentLoading(root);
         const dt = new DataTransfer();
         dt.items.add(f);
         fileInput.files = dt.files;
         const inputAssigned = (fileInput.files?.length ?? 0) > 0;
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal);
+        const allowLoading = attached === 0 && !hadLoadingBefore;
+        const reacted = await this.waitForHiddenInputReaction(root, beforeCount, fileInput, inputAssigned, signal, allowLoading);
         if (!reacted) {
           this.clearHiddenFileInput(fileInput);
           break;
@@ -1011,6 +1015,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
     }
 
+    const hadLoadingBeforeBatch = this.hasComposerAttachmentLoading(ctx.root);
     const hiddenAttached = await this.tryAttachViaHiddenFileInput(files, ctx.root, options?.signal, options?.inputElement);
     for (let i = 0; i < hiddenAttached; i++) {
       const f = files[i];
@@ -1030,8 +1035,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       let ok = false;
       let lastReason = 'hidden_input_unresponsive';
 
-      // Final race guard: if a late hidden-input handler already added the preview/spinner, do not double-attach.
-      if (this.countComposerAttachments(ctx.root) > baselineCount + attachedCount || this.hasComposerAttachmentLoading(ctx.root)) {
+      // Final race guard: only treat loading as landed for the first file when no spinner pre-existed;
+      // for subsequent files, require an actual count increase so an earlier file's spinner never skips this file.
+      const countIncreased = this.countComposerAttachments(ctx.root) > baselineCount + attachedCount;
+      const freshFirstLoading = attachedCount === 0 && !hadLoadingBeforeBatch && this.hasComposerAttachmentLoading(ctx.root);
+      if (countIncreased || freshFirstLoading) {
         ok = true;
       }
 

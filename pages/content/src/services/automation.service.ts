@@ -1159,17 +1159,21 @@ export class AutomationService {
   }
 
   private cancelActiveEffects(effect?: 'insert' | 'submit'): void {
-    const affected = new Set<ToolExecutionCompleteDetail>(this.trackedContexts);
+    const affected = new Set<ToolExecutionCompleteDetail>(
+      effect === 'submit' ? [] : this.trackedContexts,
+    );
     for (const [detail, activeEffect] of Array.from(this.activeEffects.entries())) {
       if (!effect || activeEffect === effect) affected.add(detail);
     }
     for (const detail of affected) this.markContextCancelled(detail);
-    this.submitBatchResetGeneration++;
-    if (this.submitBatchAbortController && !this.submitBatchAbortController.signal.aborted) {
-      this.submitBatchAbortController.abort();
+    if (!effect || effect === 'insert') {
+      this.submitBatchResetGeneration++;
+      if (this.submitBatchAbortController && !this.submitBatchAbortController.signal.aborted) {
+        this.submitBatchAbortController.abort();
+      }
     }
     if (!effect || effect === 'submit') {
-      this.resetCoalescedSubmitState(true);
+      this.resetCoalescedSubmitState(true, effect !== 'submit');
     }
     if (this.deferredSubmit) this.cancelDeferredSubmit('automation cancelled');
   }
@@ -1773,7 +1777,13 @@ export class AutomationService {
     const rec = this.submitBatchImageItems.get(retryKey);
     if (rec) {
       for (const it of rec.items) {
-        if (it.status === 'failed' || it.status === 'pending') it.status = 'attached';
+        if (skippedBecauseAlreadyAttached) {
+          if (it.status === 'failed' || it.status === 'pending') it.status = 'attached';
+        } else if (it.status === 'failed') {
+          // Keep pending until waitForAttachmentsReady() confirms upload completion;
+          // a second readiness timeout must still allow retrying unconfirmed items.
+          it.status = 'pending';
+        }
       }
     }
     if (!skippedBecauseAlreadyAttached) {
@@ -2076,11 +2086,6 @@ export class AutomationService {
           });
           return false;
         }
-        for (const record of this.submitBatchImageItems.values()) {
-          for (const entry of record.items) {
-            if (entry.status === 'pending') entry.status = 'attached';
-          }
-        }
       }
       
       // Handle text insertion
@@ -2173,10 +2178,12 @@ export class AutomationService {
    *    source (a paused token gap is fine), or it was created/updated during this batch;
    *  - pre-existing, abruptly-ended and completed blocks are historical/abandoned.
    */
-  private resetCoalescedSubmitState(bumpGeneration = true): void {
+  private resetCoalescedSubmitState(bumpGeneration = true, abortInsertAttachments = true): void {
     if (bumpGeneration) {
       this.submitBatchGeneration++;
-      this.submitBatchResetGeneration++;
+      if (abortInsertAttachments) {
+        this.submitBatchResetGeneration++;
+      }
     }
     if (this.pendingSubmitTimer !== null) {
       window.clearTimeout(this.pendingSubmitTimer);
@@ -2189,7 +2196,7 @@ export class AutomationService {
     this.submitBatchOriginHref = null;
     this.submitBatchSessionId = null;
     this.submitBatchStartedOnPlayground = false;
-    if (this.submitBatchAbortController) {
+    if (abortInsertAttachments && this.submitBatchAbortController) {
       this.submitBatchAbortController.abort();
       this.submitBatchAbortController = null;
     }
@@ -2738,6 +2745,11 @@ export class AutomationService {
             }
           }
           return false;
+        }
+        for (const record of this.submitBatchImageItems.values()) {
+          for (const entry of record.items) {
+            if (entry.status === 'pending') entry.status = 'attached';
+          }
         }
       } else {
         // Add a small delay to ensure any prior insertion has settled in the UI

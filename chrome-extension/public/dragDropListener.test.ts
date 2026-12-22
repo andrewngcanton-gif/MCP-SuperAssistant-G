@@ -44,12 +44,31 @@ function createMockHarness(origin = 'https://gemini.google.com') {
     },
   };
 
+  const dropZone2 = {
+    dispatchEvent(evt: any) {
+      dispatchedEvents.push({ type: `zone2:${evt.type}`, files: [...(evt.dataTransfer?.files || [])] });
+      return true;
+    },
+  };
+
   const doc = {
     querySelector(selector: string) {
-      if (selector.includes('prompt-input') || selector.includes('xapfileselectordropzone')) {
+      if (selector.includes('prompt-input') || selector.includes('xapfileselectordropzone') || selector.includes('unique-token')) {
         return dropZone;
       }
       return null;
+    },
+    querySelectorAll(selector: string) {
+      if (selector.startsWith('[invalid')) {
+        throw new SyntaxError('invalid selector');
+      }
+      if (selector.includes('ambiguous-class')) {
+        return [dropZone, dropZone2];
+      }
+      if (selector.includes('unique-token')) {
+        return [dropZone];
+      }
+      return [];
     },
   };
 
@@ -141,26 +160,75 @@ test('dragDropListener rejects cross-origin messages and invalid payloads', () =
   assert.equal(postedMessages[0].data.reason, 'invalid_payload');
 });
 
-test('dragDropListener enforces strict dropSelector scoping without falling back to global selectors', () => {
+test('dragDropListener enforces strict querySelectorAll scoping (unique, missing, ambiguous, invalid)', () => {
   const { win, messageListeners, postedMessages, dispatchedEvents } = createMockHarness();
   const [handler] = Array.from(messageListeners);
-  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const makeBuf = () => new Uint8Array([1, 2, 3, 4]).buffer;
 
+  // 1. Missing target (length === 0) -> rejected, no global fallback
   handler({
     source: win,
     origin: 'https://gemini.google.com',
     data: {
       type: 'MCP_DROP_FILE',
-      requestId: 'req-missing-scoped',
+      requestId: 'req-missing',
       fileName: 'plot.png',
       fileType: 'image/png',
-      fileBuffer: bytes.buffer,
+      fileBuffer: makeBuf(),
       dropSelector: '[data-mcp-drop-target="nonexistent-token"]',
     },
   });
-
   assert.equal(dispatchedEvents.length, 0);
-  assert.equal(postedMessages.length, 1);
   assert.equal(postedMessages[0].data.status, 'rejected');
   assert.equal(postedMessages[0].data.reason, 'drop_zone_not_found');
+
+  // 2. Ambiguous target (length > 1) -> rejected
+  handler({
+    source: win,
+    origin: 'https://gemini.google.com',
+    data: {
+      type: 'MCP_DROP_FILE',
+      requestId: 'req-ambiguous',
+      fileName: 'plot.png',
+      fileType: 'image/png',
+      fileBuffer: makeBuf(),
+      dropSelector: '.ambiguous-class',
+    },
+  });
+  assert.equal(dispatchedEvents.length, 0);
+  assert.equal(postedMessages[1].data.status, 'rejected');
+  assert.equal(postedMessages[1].data.reason, 'drop_zone_ambiguous');
+
+  // 3. Invalid selector -> rejected
+  handler({
+    source: win,
+    origin: 'https://gemini.google.com',
+    data: {
+      type: 'MCP_DROP_FILE',
+      requestId: 'req-invalid',
+      fileName: 'plot.png',
+      fileType: 'image/png',
+      fileBuffer: makeBuf(),
+      dropSelector: '[invalid',
+    },
+  });
+  assert.equal(dispatchedEvents.length, 0);
+  assert.equal(postedMessages[2].data.status, 'rejected');
+  assert.equal(postedMessages[2].data.reason, 'invalid_drop_selector');
+
+  // 4. Unique target (length === 1) -> accepted
+  handler({
+    source: win,
+    origin: 'https://gemini.google.com',
+    data: {
+      type: 'MCP_DROP_FILE',
+      requestId: 'req-unique',
+      fileName: 'plot.png',
+      fileType: 'image/png',
+      fileBuffer: makeBuf(),
+      dropSelector: '[data-mcp-drop-target="unique-token"]',
+    },
+  });
+  assert.deepEqual(dispatchedEvents.map(e => e.type), ['dragenter', 'dragover', 'drop']);
+  assert.equal(postedMessages[3].data.status, 'accepted');
 });

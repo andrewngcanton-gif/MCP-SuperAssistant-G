@@ -652,6 +652,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       }
     }
 
+    const hadLoadingBeforeBatch = hasAistudioAttachmentLoading(ctx.composerRoot);
     const hiddenAttached = await tryAttachAistudioHiddenInput(files, ctx.composerRoot, options?.signal);
     for (let i = 0; i < hiddenAttached; i++) {
       const f = files[i];
@@ -668,10 +669,11 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
         return { success: false, baselineCount, attachedCount, error: 'aborted' };
       }
 
-      // Final race guard: if a late hidden-input handler already added the preview/spinner, do not double-attach.
+      // Final race guard: only treat loading as landed for the first file when no spinner pre-existed;
+      // for subsequent files, require an actual count increase so an earlier file's spinner never skips this file.
       const alreadyLanded =
         countAistudioAttachments(ctx.composerRoot) > baselineCount + attachedCount ||
-        hasAistudioAttachmentLoading(ctx.composerRoot);
+        (attachedCount === 0 && !hadLoadingBeforeBatch && hasAistudioAttachmentLoading(ctx.composerRoot));
       const ok = alreadyLanded
         ? true
         : await attachFileToChatInput(file, { signal: options?.signal, skipHiddenInput: true });
@@ -1904,11 +1906,12 @@ const waitForAistudioInputReaction = async (
   fileInput: HTMLInputElement,
   inputAssigned: boolean,
   signal?: AbortSignal,
+  allowLoadingSignal = true,
   windowMs = 1500,
 ): Promise<boolean> => {
   const check = () =>
     countAistudioAttachments(composerRoot) > beforeCount ||
-    hasAistudioAttachmentLoading(composerRoot) ||
+    (allowLoadingSignal && hasAistudioAttachmentLoading(composerRoot)) ||
     (inputAssigned && (fileInput.files?.length ?? 0) === 0);
   if (check()) return true;
   const deadline = Date.now() + windowMs;
@@ -1942,13 +1945,14 @@ const tryAttachAistudioHiddenInput = async (
   try {
     if (files.length === 1 || fileInput.multiple) {
       const beforeCount = countAistudioAttachments(composerRoot);
+      const hadLoadingBefore = hasAistudioAttachmentLoading(composerRoot);
       const dt = new DataTransfer();
       for (const f of files) dt.items.add(f);
       fileInput.files = dt.files;
       const inputAssigned = (fileInput.files?.length ?? 0) > 0;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal);
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal, !hadLoadingBefore);
       if (!reacted) {
         clearAistudioHiddenInput(fileInput);
         return 0;
@@ -1959,13 +1963,15 @@ const tryAttachAistudioHiddenInput = async (
     for (const f of files) {
       if (signal?.aborted) break;
       const beforeCount = countAistudioAttachments(composerRoot);
+      const hadLoadingBefore = hasAistudioAttachmentLoading(composerRoot);
       const dt = new DataTransfer();
       dt.items.add(f);
       fileInput.files = dt.files;
       const inputAssigned = (fileInput.files?.length ?? 0) > 0;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal);
+      const allowLoading = attached === 0 && !hadLoadingBefore;
+      const reacted = await waitForAistudioInputReaction(composerRoot, beforeCount, fileInput, inputAssigned, signal, allowLoading);
       if (!reacted) {
         clearAistudioHiddenInput(fileInput);
         break;

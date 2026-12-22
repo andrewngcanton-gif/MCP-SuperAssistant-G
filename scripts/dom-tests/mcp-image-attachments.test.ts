@@ -1278,6 +1278,251 @@ async function main(): Promise<void> {
     }
   });
 
+
+  // ==========================================================================
+  // 17. Round-3 Nit #5: Hidden input clear (files.length === 0) acts as immediate ACK without preview node
+  // ==========================================================================
+  await runTest('Round-3 Nit #5: host clearing fileInput.files acts as deterministic ACK without drop fallback', async () => {
+    window.__setMockHost('gemini.google.com'); window.__setMockPath('/app/r3-clear-ack'); document.body.innerHTML = '';
+    const form = document.createElement('div');
+    form.className = 'input-area-container';
+    const editor = document.createElement('div');
+    editor.className = 'ql-editor';
+    editor.setAttribute('contenteditable', 'true');
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.style.display = 'none';
+    form.appendChild(editor);
+    form.appendChild(fileInput);
+    document.body.appendChild(form);
+
+    let dropMessages = 0;
+    fileInput.addEventListener('change', () => {
+      // Host consumes file and resets input without immediately rendering preview DOM
+      fileInput.files = new DataTransfer().files;
+    });
+
+    const origPostMessage = window.postMessage.bind(window);
+    (window as any).postMessage = (data: any, targetOrigin: string, transfer?: Transferable[]) => {
+      if (data?.type === 'MCP_DROP_FILE') { dropMessages++; return; }
+      return origPostMessage(data, targetOrigin, transfer as any);
+    };
+
+    try {
+      const adapter = attachMockContext(new GeminiAdapter()) as any;
+      adapter.injectFileDropListener = async () => true;
+      const t0 = Date.now();
+      const res = await adapter.attachFiles([makePngFile('clear-ack.png')]);
+      const elapsed = Date.now() - t0;
+      assert(res.success, `input-clear ACK should succeed, got ${res.error}`);
+      assert(dropMessages === 0, `input-clear ACK must not trigger drop fallback, got ${dropMessages}`);
+      assert(elapsed < 800, `input-clear ACK should resolve quickly (<800ms), took ${elapsed}ms`);
+    } finally {
+      (window as any).postMessage = origPostMessage;
+    }
+  });
+
+  // ==========================================================================
+  // 18. Round-3 Issue #1: Second readiness timeout after retry stays retryable and recovers on 2nd retry
+  // ==========================================================================
+  await runTest('Round-3 Issue #1: second readiness timeout after retry stays retryable and succeeds on second retry', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r3-second-timeout'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    let readyCalls = 0;
+    let hostCount = 0;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => hostCount,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        // Only land in host on the 3rd overall attach attempt (2nd retry)
+        if (readyCalls >= 2) hostCount += files.length;
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => {
+        readyCalls++;
+        // Fail readiness on attempt 1 AND attempt 2 (after 1st retry), succeed on attempt 3
+        return readyCalls >= 3;
+      },
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const d1: any = { result: 'r1', callId: '601', cardId: 'card-601', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('flaky.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+
+      await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 1, 3500, '1st timeout expected');
+      assert(statusEvents.filter(e => e.error === 'attachment_upload_timeout')[0].retryable === true, '1st timeout must be retryable');
+
+      // 1st retry -> waitForAttachmentsReady times out a SECOND time
+      const r1: any = { callId: '601', cardId: 'card-601', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r1, [makePngFile('flaky.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r1 }));
+
+      await waitFor(() => statusEvents.filter(e => e.error === 'attachment_upload_timeout').length === 2, 3500, '2nd timeout expected');
+      const secondTimeout = statusEvents.filter(e => e.error === 'attachment_upload_timeout')[1];
+      assert(secondTimeout.retryable === true, '2nd readiness timeout must STILL be retryable (not stuck at attached)');
+      assert(submitCount === 0, 'must not submit after 2nd timeout');
+
+      // 2nd retry -> succeeds and submits once
+      const r2: any = { callId: '601', cardId: 'card-601', originHref: window.location.href };
+      resultAttachmentAuthority.bind(r2, [makePngFile('flaky.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:retry-attachments', { detail: r2 }));
+      await waitFor(() => submitCount === 1, 3500, '2nd retry should succeed and submit once');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 19. Round-3 Issue #3: Turning off autoSubmit (keeping autoInsert ON) does not abort in-flight image/text insert
+  // ==========================================================================
+  await runTest('Round-3 Issue #3: turning off autoSubmit during slow attachFiles keeps image attach and text insert alive', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r3-submit-off'); document.body.innerHTML = '';
+    automationService.cleanup();
+    let signalAborted = false;
+    let insertedCount = 0;
+    let submitCount = 0;
+    let resolveAttach!: () => void;
+    const attachStarted = new Promise<void>(r => { (window as any).__r3Started = r; });
+
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => 0,
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (_files: File[], options?: { signal?: AbortSignal }) => {
+        options?.signal?.addEventListener('abort', () => { signalAborted = true; });
+        (window as any).__r3Started();
+        await new Promise<void>(r => { resolveAttach = r; });
+        return { success: !options?.signal?.aborted, baselineCount: 0, attachedCount: 1 };
+      },
+      waitForAttachmentsReady: async () => true,
+      insertText: async () => { insertedCount++; return true; },
+      submitForm: async () => { submitCount++; return true; },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const d1: any = { result: 'keep this text', callId: '701', cardId: 'card-701', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('keep.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+
+      await attachStarted;
+      // Turn off ONLY autoSubmit (autoInsert stays true)
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoSubmit: false },
+      }));
+      await sleep(30);
+      assert(!signalAborted, 'turning off autoSubmit must NOT abort active autoInsert attachFiles signal');
+      resolveAttach();
+      await waitFor(() => insertedCount === 1, 2000, 'result text must still be inserted when only autoSubmit is turned off');
+      await sleep(200);
+      assert(submitCount === 0, 'autoSubmit off must prevent submission');
+    } finally {
+      delete (window as any).__r3Started;
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 20. Round-3 Issue #4: Pre-existing loading spinner does not cause 2nd image to be falsely skipped
+  // ==========================================================================
+  await runTest('Round-3 Issue #4: pre-existing loading spinner does not skip 2nd image in multiple=false or fallback path', async () => {
+    window.__setMockHost('gemini.google.com'); window.__setMockPath('/app/r3-spinner'); document.body.innerHTML = '';
+    const form = document.createElement('div');
+    form.className = 'input-area-container';
+    const editor = document.createElement('div');
+    editor.className = 'ql-editor';
+    editor.setAttribute('contenteditable', 'true');
+    const spinner = document.createElement('div');
+    spinner.className = 'loading-spinner';
+    spinner.setAttribute('role', 'progressbar');
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.multiple = false;
+    fileInput.style.display = 'none';
+    form.appendChild(editor);
+    form.appendChild(spinner);
+    form.appendChild(fileInput);
+    document.body.appendChild(form);
+
+    // Hidden input accepts ONLY the 1st file (adds preview), ignores the 2nd file
+    let changeCalls = 0;
+    fileInput.addEventListener('change', () => {
+      changeCalls++;
+      if (changeCalls === 1) {
+        const preview = document.createElement('div');
+        preview.setAttribute('data-test-id', 'file-preview');
+        form.appendChild(preview);
+      }
+    });
+
+    const droppedNames: string[] = [];
+    const origPostMessage = window.postMessage.bind(window);
+    (window as any).postMessage = (data: any, targetOrigin: string, transfer?: Transferable[]) => {
+      if (data?.type === 'MCP_DROP_FILE') {
+        droppedNames.push(data.fileName);
+        setTimeout(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: window,
+              origin: window.location.origin,
+              data: { type: 'MCP_DROP_FILE_ACK', requestId: data.requestId, status: 'accepted' },
+            }),
+          );
+        }, 10);
+        return;
+      }
+      return origPostMessage(data, targetOrigin, transfer as any);
+    };
+
+    try {
+      const adapter = attachMockContext(new GeminiAdapter()) as any;
+      adapter.injectFileDropListener = async () => true;
+      const res = await adapter.attachFiles([makePngFile('img1.png'), makePngFile('img2.png')]);
+      assert(res.success, `multi-file attach with pre-existing spinner should succeed, got ${res.error}`);
+      assert(droppedNames.length === 1 && droppedNames[0] === 'img2.png', `2nd file must NOT be skipped by pre-existing spinner; expected drop fallback for img2.png, got ${JSON.stringify(droppedNames)}`);
+    } finally {
+      (window as any).postMessage = origPostMessage;
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }
