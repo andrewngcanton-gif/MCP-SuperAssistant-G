@@ -130,23 +130,57 @@ export async function attachFileToChatInput(file: File): Promise<boolean> {
     });
     scriptEl.remove();
 
-    // Read file as DataURL and post primitives to page context
-    const dataUrl: string = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-    window.postMessage(
-      {
-        type: 'MCP_DROP_FILE',
-        fileName: file.name,
-        fileType: file.type,
-        lastModified: file.lastModified,
-        fileData: dataUrl,
-      },
-      '*',
-    );
+    const dropTargetEl =
+      document.querySelector('div[xapfileselectordropzone]') ??
+      document.querySelector('div[data-test-id="prompt-input"][data-lexical-editor="true"]') ??
+      document.querySelector('.text-input-field, .ql-editor');
+    if (!dropTargetEl) {
+      logger.error('No drop zone found for Gemini legacy file attachment');
+      return false;
+    }
+    const dropToken = `mcp-dz-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    dropTargetEl.setAttribute('data-mcp-drop-target', dropToken);
+    const dropSelector = `[data-mcp-drop-target="${dropToken}"]`;
+    const buffer = await file.arrayBuffer();
+    const requestId = `mcp-drop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const expectedOrigin = window.location.origin;
+    let accepted = false;
+    try {
+      accepted = await new Promise<boolean>(resolve => {
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMessage);
+          resolve(ok);
+        };
+        const onMessage = (event: MessageEvent) => {
+          if (event.source !== window || event.origin !== expectedOrigin) return;
+          const data = event.data;
+          if (!data || data.type !== 'MCP_DROP_FILE_ACK' || data.requestId !== requestId) return;
+          finish(data.status === 'accepted');
+        };
+        const timer = setTimeout(() => finish(false), 5000);
+        window.addEventListener('message', onMessage);
+        window.postMessage(
+          {
+            type: 'MCP_DROP_FILE',
+            requestId,
+            fileName: file.name,
+            fileType: file.type,
+            lastModified: file.lastModified,
+            fileBuffer: buffer,
+            dropSelector,
+          },
+          expectedOrigin,
+          [buffer],
+        );
+      });
+    } finally {
+      dropTargetEl.removeAttribute('data-mcp-drop-target');
+    }
+    if (!accepted) return false;
   } catch (error) {
     logger.error('Error injecting file drop listener or sending data:', error);
     return false;

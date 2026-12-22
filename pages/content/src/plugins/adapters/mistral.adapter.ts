@@ -522,9 +522,10 @@ export class MistralAdapter extends BaseAdapterPlugin {
   }
 
   private async attachFileViaDragDrop(file: File): Promise<boolean> {
+    let dropTargetEl: Element | null = null;
     try {
       logger.debug('[system] Attempting file attachment via drag-drop simulation');
-      
+
       // Load drop listener script into page context
       const success = await this.injectFileDropListener();
       if (!success) {
@@ -532,27 +533,73 @@ export class MistralAdapter extends BaseAdapterPlugin {
         return false;
       }
 
-      // Read file as DataURL and post primitives to page context
-      const dataUrl = await this.readFileAsDataURL(file);
+      const dropSelectors = this.selectors.DROP_ZONE.split(',').map(s => s.trim()).filter(Boolean);
+      for (const selector of dropSelectors) {
+        const el = document.querySelector(selector);
+        if (el) {
+          dropTargetEl = el;
+          break;
+        }
+      }
+      if (!dropTargetEl) {
+        logger.warn('[system] No Mistral drop zone found for drag-drop simulation');
+        return false;
+      }
 
-      // Post message to page context for file drop simulation
-      window.postMessage(
-        {
-          type: 'MCP_DROP_FILE',
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size,
-          lastModified: file.lastModified,
-          fileData: dataUrl,
-        },
-        '*'
-      );
+      const dropToken = `mcp-dz-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      dropTargetEl.setAttribute('data-mcp-drop-target', dropToken);
+      const dropSelector = `[data-mcp-drop-target="${dropToken}"]`;
+      const buffer = await file.arrayBuffer();
+      const requestId = `mcp-drop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const expectedOrigin = window.location.origin;
 
-      logger.debug('[system] Drag-drop simulation message sent');
+      const ack = await new Promise<{ accepted: boolean; reason?: string }>(resolve => {
+        let settled = false;
+        const finish = (res: { accepted: boolean; reason?: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMessage);
+          resolve(res);
+        };
+        const onMessage = (event: MessageEvent) => {
+          if (event.source !== window || event.origin !== expectedOrigin) return;
+          const data = event.data;
+          if (!data || data.type !== 'MCP_DROP_FILE_ACK' || data.requestId !== requestId) return;
+          finish(data.status === 'accepted' ? { accepted: true } : { accepted: false, reason: String(data.reason || 'rejected') });
+        };
+        const timer = setTimeout(() => finish({ accepted: false, reason: 'drop_ack_timeout' }), 5000);
+        window.addEventListener('message', onMessage);
+        try {
+          window.postMessage(
+            {
+              type: 'MCP_DROP_FILE',
+              requestId,
+              fileName: file.name,
+              fileType: file.type,
+              lastModified: file.lastModified,
+              fileBuffer: buffer,
+              dropSelector,
+            },
+            expectedOrigin,
+            [buffer],
+          );
+        } catch (err) {
+          finish({ accepted: false, reason: err instanceof Error ? err.message : String(err) });
+        }
+      });
+
+      if (!ack.accepted) {
+        logger.warn('[system] Drag-drop simulation rejected:', ack.reason);
+        return false;
+      }
+      logger.debug('[system] Drag-drop simulation acknowledged');
       return true;
     } catch (error) {
       logger.error('[system] Drag-drop simulation failed:', error);
       return false;
+    } finally {
+      dropTargetEl?.removeAttribute('data-mcp-drop-target');
     }
   }
 

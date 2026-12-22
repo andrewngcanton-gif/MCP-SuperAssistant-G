@@ -755,6 +755,57 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return count;
   }
 
+  private getComposerAttachmentNames(root: Element): string[] {
+    const selectors = [
+      '.file-preview',
+      '.xap-filed-upload-preview',
+      '.attachment-preview',
+      'uploader-file-preview',
+      'file-preview-container',
+      '[data-test-id*="file-preview"]',
+      '[data-testid*="file-preview"]',
+      '[data-test-id*="attachment-preview"]',
+      '[data-testid*="attachment-preview"]',
+      '[data-test-id*="attachment-chip"]',
+      '[data-testid*="attachment-chip"]',
+      'img[src^="blob:"]',
+      'img[src^="data:image/"]',
+    ].join(', ');
+    const names: string[] = [];
+    for (const el of root.querySelectorAll<HTMLElement>(selectors)) {
+      if (!el.isConnected || el.hidden || el.closest('[hidden]')) continue;
+      if (el.closest('#mcp-input-chips-host')) continue;
+      if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) continue;
+      const candidate =
+        el.getAttribute('data-file-name') ||
+        el.getAttribute('data-filename') ||
+        el.getAttribute('title') ||
+        el.getAttribute('alt') ||
+        el.getAttribute('aria-label') ||
+        el.querySelector<HTMLImageElement>('img[alt]')?.getAttribute('alt') ||
+        (el.textContent || '').trim();
+      if (candidate && candidate.length <= 200) {
+        names.push(candidate.trim());
+      }
+    }
+    return names;
+  }
+
+  getAttachedFileNames(): string[] {
+    const ctx = this.resolveComposerContext();
+    if (!ctx) return [];
+    return this.getComposerAttachmentNames(ctx.root);
+  }
+
+  private hasAttachmentNamed(root: Element, fileName: string): boolean {
+    const target = fileName.trim().toLowerCase();
+    if (!target) return false;
+    return this.getComposerAttachmentNames(root).some(n => {
+      const lower = n.toLowerCase();
+      return lower === target || lower.includes(target);
+    });
+  }
+
   private hasComposerAttachmentLoading(root: Element): boolean {
     const loadingSelectors = [
       '[aria-busy="true"]',
@@ -1039,7 +1090,8 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       // for subsequent files, require an actual count increase so an earlier file's spinner never skips this file.
       const countIncreased = this.countComposerAttachments(ctx.root) > baselineCount + attachedCount;
       const freshFirstLoading = attachedCount === 0 && !hadLoadingBeforeBatch && this.hasComposerAttachmentLoading(ctx.root);
-      if (countIncreased || freshFirstLoading) {
+      const alreadyNamed = this.hasAttachmentNamed(ctx.root, file.name);
+      if (countIncreased || freshFirstLoading || alreadyNamed) {
         ok = true;
       }
 

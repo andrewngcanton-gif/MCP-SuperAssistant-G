@@ -622,6 +622,12 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     return countAistudioAttachments(ctx.composerRoot);
   }
 
+  getAttachedFileNames(): string[] {
+    const ctx = this.resolveActiveComposerRoot();
+    if (!ctx) return [];
+    return getAistudioAttachmentNames(ctx.composerRoot);
+  }
+
   async attachFiles(
     files: File[],
     options?: { baselineCount?: number; signal?: AbortSignal },
@@ -673,6 +679,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       // for subsequent files, require an actual count increase so an earlier file's spinner never skips this file.
       const alreadyLanded =
         countAistudioAttachments(ctx.composerRoot) > baselineCount + attachedCount ||
+        hasAistudioAttachmentNamed(ctx.composerRoot, file.name) ||
         (attachedCount === 0 && !hadLoadingBeforeBatch && hasAistudioAttachmentLoading(ctx.composerRoot));
       const ok = alreadyLanded
         ? true
@@ -1900,6 +1907,50 @@ export const insertToolResultToChatInput = (result: any): boolean => {
  * @param file The file to attach
  * @returns Promise that resolves to true if successful
  */
+const getAistudioAttachmentNames = (composerRoot: Element | null): string[] => {
+  if (!composerRoot) return [];
+  const selectors = [
+    '.file-preview',
+    '.attachment-preview',
+    '.media-preview',
+    'ms-file-chip',
+    'ms-prompt-media-item',
+    '[data-test-id*="attachment"]',
+    '[data-testid*="attachment"]',
+    '[data-test-id*="file-preview"]',
+    '[data-testid*="file-preview"]',
+    'img[src^="blob:"]',
+    'img[src^="data:image/"]',
+  ].join(', ');
+  const names: string[] = [];
+  for (const el of composerRoot.querySelectorAll<HTMLElement>(selectors)) {
+    if (!el.isConnected || el.hidden || el.closest('[hidden]')) continue;
+    if (el.closest('#mcp-input-chips-host')) continue;
+    if (el.matches('[data-mcp-extension-image="1"]') || el.closest('[data-mcp-extension-image="1"]')) continue;
+    const candidate =
+      el.getAttribute('data-file-name') ||
+      el.getAttribute('data-filename') ||
+      el.getAttribute('title') ||
+      el.getAttribute('alt') ||
+      el.getAttribute('aria-label') ||
+      el.querySelector<HTMLImageElement>('img[alt]')?.getAttribute('alt') ||
+      (el.textContent || '').trim();
+    if (candidate && candidate.length <= 200) {
+      names.push(candidate.trim());
+    }
+  }
+  return names;
+};
+
+const hasAistudioAttachmentNamed = (composerRoot: Element | null, fileName: string): boolean => {
+  const target = fileName.trim().toLowerCase();
+  if (!target) return false;
+  return getAistudioAttachmentNames(composerRoot).some(n => {
+    const lower = n.toLowerCase();
+    return lower === target || lower.includes(target);
+  });
+};
+
 const waitForAistudioInputReaction = async (
   composerRoot: Element | null,
   beforeCount: number,

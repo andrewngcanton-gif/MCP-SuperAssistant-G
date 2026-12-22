@@ -293,6 +293,7 @@ export class AutomationService {
   >();
   private submitBatchRetryAttachedCount = 0;
   private submitBatchRetryBaseline: number | null = null;
+  private submitBatchReadyRetryCount = 0;
   private imageAttachQueue: Promise<void> = Promise.resolve();
   private imageDeliveryKeys = new Map<string, number>();
   private pendingRetryContexts = new Map<string, { detail: ToolExecutionCompleteDetail; generation: number; batchActive: boolean }>();
@@ -2210,6 +2211,7 @@ export class AutomationService {
     this.submitBatchImageItems.clear();
     this.submitBatchRetryAttachedCount = 0;
     this.submitBatchRetryBaseline = null;
+    this.submitBatchReadyRetryCount = 0;
     for (const ctx of this.pendingRetryContexts.values()) {
       ctx.batchActive = false;
     }
@@ -2663,22 +2665,78 @@ export class AutomationService {
         if (!ready || generation !== this.submitBatchGeneration) {
           logger.warn('[AutomationService] Attachment readiness fence failed or aborted; blocking auto-submit');
           if (!signal.aborted && generation === this.submitBatchGeneration) {
+            const baseline = this.submitBatchBaselineCount ?? 0;
+            const currentHostCount =
+              typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : baseline;
+            const attachmentsMounted = currentHostCount >= baseline + this.submitBatchExpectedAddedCount;
+
+            // P1-2: Split "attachments mounted" from "composer ready to send".
+            // If all expected attachments are already present in the composer (timeout was due to
+            // spinner/Send settle), do NOT mark attachments as permanently failed; retry send-readiness
+            // a bounded number of times instead.
+            if (attachmentsMounted && this.submitBatchExpectedAddedCount > 0) {
+              for (const record of this.submitBatchImageItems.values()) {
+                for (const entry of record.items) {
+                  if (entry.status === 'pending') entry.status = 'attached';
+                }
+              }
+              if (this.submitBatchReadyRetryCount < 3) {
+                this.submitBatchReadyRetryCount++;
+                logger.debug('[AutomationService] Attachments mounted but composer not yet send-ready; retrying readiness check', {
+                  attempt: this.submitBatchReadyRetryCount,
+                });
+                this.scheduleCoalescedSubmit(detail, Math.max(currentPreferences.autoSubmitDelay || 0, 0.2));
+                return false;
+              }
+              logger.warn('[AutomationService] Composer stayed unready after bounded readiness retries; leaving attachments intact for manual send');
+              this.resetCoalescedSubmitState(true, false);
+              return false;
+            }
+
             this.submitBatchAttachmentFailed = true;
             this.submitBatchRetryAttachedCount = 0;
             this.submitBatchRetryBaseline = null;
             if (this.submitBatchImageItems.size > 0) {
-              const baseline = this.submitBatchBaselineCount ?? 0;
-              const currentHostCount =
-                typeof activePlugin.getAttachmentCount === 'function' ? activePlugin.getAttachmentCount() : baseline;
-              let confirmedRemaining = Math.max(0, currentHostCount - baseline);
-              let anyUnconfirmed = false;
+              // P1-3: Confirm individual items by host-reported preview names when available.
+              // Never guess file identity from aggregate host count by Map insertion order when
+              // multiple items are unconfirmed and host exposes no filenames.
+              const rawHostNames =
+                typeof activePlugin.getAttachedFileNames === 'function'
+                  ? activePlugin.getAttachedFileNames()
+                  : [];
+              const availableHostNames = Array.isArray(rawHostNames)
+                ? rawHostNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean)
+                : [];
+              const consumeHostName = (targetName: string, originalName: string): boolean => {
+                const t = targetName.trim().toLowerCase();
+                const o = originalName.trim().toLowerCase();
+                const idx = availableHostNames.findIndex(
+                  hn => (t && (hn === t || hn.includes(t))) || (o && (hn === o || hn.includes(o))),
+                );
+                if (idx >= 0) {
+                  availableHostNames.splice(idx, 1);
+                  return true;
+                }
+                return false;
+              };
+
+              let pendingTotal = 0;
+              for (const item of this.submitBatchImageItems.values()) {
+                for (const entry of item.items) {
+                  if (entry.status !== 'attached') pendingTotal++;
+                }
+              }
+              const canInferSingleUnambiguous =
+                availableHostNames.length === 0 && pendingTotal === 1 && currentHostCount > baseline;
+
               for (const [retryKey, item] of this.submitBatchImageItems.entries()) {
                 const unconfirmedItems: Array<{ index: number; originalName: string; targetName: string }> = [];
                 for (const entry of item.items) {
                   if (entry.status === 'attached') continue;
-                  if (confirmedRemaining > 0) {
+                  if (availableHostNames.length > 0 && consumeHostName(entry.targetName, entry.originalName)) {
                     entry.status = 'attached';
-                    confirmedRemaining--;
+                  } else if (canInferSingleUnambiguous) {
+                    entry.status = 'attached';
                   } else {
                     entry.status = 'failed';
                     unconfirmedItems.push({
@@ -2689,7 +2747,6 @@ export class AutomationService {
                   }
                 }
                 if (unconfirmedItems.length > 0) {
-                  anyUnconfirmed = true;
                   this.submitBatchFailedRetryKeys.add(retryKey);
                   this.pendingRetryContexts.set(retryKey, {
                     detail: item.detail,
@@ -2709,20 +2766,6 @@ export class AutomationService {
                     failedItems: unconfirmedItems,
                   });
                 }
-              }
-              // If host already shows all expected attachments (timeout was due to spinner/Send settle),
-              // do not mark any already-attached file as retryable (would duplicate uploads).
-              if (!anyUnconfirmed) {
-                this.emitAttachmentStatus({
-                  invocationId: detail.invocationId,
-                  cardId: detail.cardId,
-                  callId: detail.callId,
-                  originHref: detail.originHref,
-                  turnSessionId: detail.turnSessionId,
-                  status: 'failed',
-                  error: 'attachment_upload_timeout',
-                  retryable: false,
-                });
               }
             } else {
               const retryKey = this.getImageRetryKey(detail);

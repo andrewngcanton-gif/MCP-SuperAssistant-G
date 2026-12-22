@@ -11,34 +11,21 @@
   }
 
   function findDropZone(customSelector) {
-    if (typeof customSelector === 'string' && customSelector.trim()) {
-      const trimmed = customSelector.trim();
-      try {
-        if (typeof document.querySelectorAll === 'function') {
-          const matches = document.querySelectorAll(trimmed);
-          if (matches.length === 1) return { el: matches[0], reason: null };
-          return { el: null, reason: matches.length > 1 ? 'drop_zone_ambiguous' : 'drop_zone_not_found' };
-        }
-        const matched = document.querySelector(trimmed);
-        return matched ? { el: matched, reason: null } : { el: null, reason: 'drop_zone_not_found' };
-      } catch {
-        return { el: null, reason: 'invalid_drop_selector' };
+    if (typeof customSelector !== 'string' || !customSelector.trim()) {
+      return { el: null, reason: 'drop_selector_required' };
+    }
+    const trimmed = customSelector.trim();
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        const matches = document.querySelectorAll(trimmed);
+        if (matches.length === 1) return { el: matches[0], reason: null };
+        return { el: null, reason: matches.length > 1 ? 'drop_zone_ambiguous' : 'drop_zone_not_found' };
       }
+      const matched = document.querySelector(trimmed);
+      return matched ? { el: matched, reason: null } : { el: null, reason: 'drop_zone_not_found' };
+    } catch {
+      return { el: null, reason: 'invalid_drop_selector' };
     }
-    const selectors = [
-      'div[xapfileselectordropzone]',
-      'div[data-test-id="prompt-input"][data-lexical-editor="true"]',
-      '[data-lexical-editor="true"]',
-      '.text-input-field',
-      '.input-area',
-      '.ql-editor',
-      '.chat-input-container',
-    ];
-    for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      if (el) return { el: el, reason: null };
-    }
-    return { el: null, reason: 'drop_zone_not_found' };
   }
 
   function createDragEvent(type, dataTransfer) {

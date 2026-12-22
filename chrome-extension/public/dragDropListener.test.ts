@@ -104,6 +104,7 @@ test('dragDropListener accepts same-origin Transferable ArrayBuffer and dispatch
       fileType: 'image/png',
       lastModified: 1700000000000,
       fileBuffer: bytes.buffer,
+      dropSelector: '[data-mcp-drop-target="unique-token"]',
     },
   });
 
@@ -231,4 +232,24 @@ test('dragDropListener enforces strict querySelectorAll scoping (unique, missing
   });
   assert.deepEqual(dispatchedEvents.map(e => e.type), ['dragenter', 'dragover', 'drop']);
   assert.equal(postedMessages[3].data.status, 'accepted');
+});
+
+test('dragDropListener rejects missing dropSelector instead of falling back to global first match', () => {
+  const { win, messageListeners, postedMessages, dispatchedEvents } = createMockHarness();
+  const [handler] = Array.from(messageListeners);
+  handler({
+    source: win,
+    origin: 'https://gemini.google.com',
+    data: {
+      type: 'MCP_DROP_FILE',
+      requestId: 'req-no-selector',
+      fileName: 'plot.png',
+      fileType: 'image/png',
+      fileBuffer: new Uint8Array([1, 2, 3]).buffer,
+    },
+  });
+  assert.equal(dispatchedEvents.length, 0);
+  assert.equal(postedMessages.length, 1);
+  assert.equal(postedMessages[0].data.status, 'rejected');
+  assert.equal(postedMessages[0].data.reason, 'drop_selector_required');
 });

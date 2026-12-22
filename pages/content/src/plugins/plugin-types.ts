@@ -136,6 +136,7 @@ export interface AdapterPlugin {
   getComposerChange?(snapshot: ComposerSnapshot): string | null;
   attachFile?(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean>;
   getAttachmentCount?(): number;
+  getAttachedFileNames?(): string[];
   getMaxBatchImages?(): number;
   attachFiles?(
     files: File[],

@@ -993,6 +993,7 @@ async function main(): Promise<void> {
       hostnames: ['test-auto.local'],
       capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
       getAttachmentCount: () => hostCount,
+      getAttachedFileNames: () => (hostCount === 1 ? ['ok.png'] : hostCount >= 2 ? ['ok.png', 'slow.png'] : []),
       getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
       attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
         attachLog.push(files.map(f => f.name));
@@ -1518,6 +1519,162 @@ async function main(): Promise<void> {
       const res = await adapter.attachFiles([makePngFile('img1.png'), makePngFile('img2.png')]);
       assert(res.success, `multi-file attach with pre-existing spinner should succeed, got ${res.error}`);
       assert(droppedNames.length === 1 && droppedNames[0] === 'img2.png', `2nd file must NOT be skipped by pre-existing spinner; expected drop fallback for img2.png, got ${JSON.stringify(droppedNames)}`);
+    } finally {
+      (window as any).postMessage = origPostMessage;
+    }
+  });
+
+
+  // ==========================================================================
+  // 21. Round-4 P1-2: Attachments mounted but composer/Send unready retries readiness without permanent failure
+  // ==========================================================================
+  await runTest('Round-4 P1-2: attachments mounted but Send/spinner unready retries readiness check and submits once', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r4-send-retry'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    let hostCount = 0;
+    let readyCalls = 0;
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => hostCount,
+      getAttachedFileNames: () => (hostCount > 0 ? ['mounted.png'] : []),
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        hostCount += files.length;
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => {
+        readyCalls++;
+        // 1st call times out even though hostCount === 1 (spinner/Send still settling); 2nd call succeeds
+        return readyCalls >= 2;
+      },
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const d1: any = { result: 'mounted ok', callId: '801', cardId: 'card-801', originHref: window.location.href };
+      resultAttachmentAuthority.bind(d1, [makePngFile('mounted.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: d1 }));
+
+      await waitFor(() => submitCount === 1, 4500, 'bounded readiness retry should auto-submit once Send settles');
+      assert(readyCalls === 2, `expected 2 waitForAttachmentsReady calls, got ${readyCalls}`);
+      assert(!statusEvents.some(e => e.status === 'failed' && e.retryable === false), 'must NOT emit permanent non-retryable failure when attachments are already mounted');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 22. Round-4 P1-3: Out-of-order completion confirms exact file by host preview name (no Map-order guessing)
+  // ==========================================================================
+  await runTest('Round-4 P1-3: out-of-order completion confirms b.png by name and keeps a.png retryable without Map-order guessing', async () => {
+    window.__setMockHost('test-auto.local'); window.__setMockPath('/app/r4-out-of-order'); document.body.innerHTML = '';
+    automationService.cleanup();
+    const statusEvents: any[] = [];
+    const onStatus = (e: Event) => statusEvents.push((e as CustomEvent).detail);
+    document.addEventListener('mcp:attachment-status', onStatus);
+
+    let hostNames: string[] = [];
+    let submitCount = 0;
+    const mockPlugin: any = {
+      name: 'gemini',
+      hostnames: ['test-auto.local'],
+      capabilities: ['text-insertion', 'form-submission', 'file-attachment'],
+      getAttachmentCount: () => hostNames.length,
+      getAttachedFileNames: () => [...hostNames],
+      getMaxBatchImages: () => DEFAULT_MAX_BATCH_IMAGES,
+      attachFiles: async (files: File[], options?: { baselineCount?: number }) => {
+        // Out-of-order: b.png lands in host DOM first; a.png has NOT landed yet
+        if (files[0]?.name === 'b.png') hostNames.push('b.png');
+        return { success: true, baselineCount: options?.baselineCount ?? 0, attachedCount: files.length };
+      },
+      waitForAttachmentsReady: async () => false,
+      insertText: async () => true,
+      submitForm: async () => { submitCount++; return true; },
+    };
+
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: 'gemini',
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: mockPlugin, instance: mockPlugin, status: 'active' }),
+    }) as any);
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoInsert: true, autoSubmit: true, autoInsertDelay: 0.01, autoSubmitDelay: 0.05 },
+    }));
+    await automationService.initialize();
+
+    try {
+      const da: any = { result: 'ra', callId: '901', cardId: 'card-901', originHref: window.location.href };
+      const db: any = { result: 'rb', callId: '902', cardId: 'card-902', originHref: window.location.href };
+      resultAttachmentAuthority.bind(da, [makePngFile('a.png')]);
+      resultAttachmentAuthority.bind(db, [makePngFile('b.png')]);
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: da }));
+      document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: db }));
+
+      await waitFor(() => statusEvents.some(e => e.error === 'attachment_upload_timeout'), 3500, 'timeout status expected');
+      const timeouts = statusEvents.filter(e => e.error === 'attachment_upload_timeout');
+      assert(timeouts.length === 1, `only a.png should be marked unconfirmed, got ${timeouts.length}: ${JSON.stringify(timeouts)}`);
+      assert(timeouts[0].callId === '901', `expected card 901 (a.png) to be retryable while 902 (b.png) is confirmed, got callId=${timeouts[0].callId}`);
+      assert(timeouts[0].failedNames?.includes('a.png'), `expected failedNames to include a.png, got ${JSON.stringify(timeouts[0].failedNames)}`);
+      assert(submitCount === 0, 'must not auto-submit missing-image batch');
+    } finally {
+      document.removeEventListener('mcp:attachment-status', onStatus);
+      automationService.cleanup();
+    }
+  });
+
+  // ==========================================================================
+  // 23. Round-4 P2-1: Named preview present before drop fallback prevents duplicate MCP_DROP_FILE
+  // ==========================================================================
+  await runTest('Round-4 P2-1: named preview already in composer prevents duplicate MCP_DROP_FILE fallback', async () => {
+    window.__setMockHost('gemini.google.com'); window.__setMockPath('/app/r4-name-dedupe'); document.body.innerHTML = '';
+    const form = document.createElement('div');
+    form.className = 'input-area-container';
+    const editor = document.createElement('div');
+    editor.className = 'ql-editor';
+    editor.setAttribute('contenteditable', 'true');
+    const existingPreview = document.createElement('div');
+    existingPreview.className = 'file-preview';
+    existingPreview.setAttribute('title', 'already-there.png');
+    form.appendChild(editor);
+    form.appendChild(existingPreview);
+    document.body.appendChild(form);
+
+    let dropMessages = 0;
+    const origPostMessage = window.postMessage.bind(window);
+    (window as any).postMessage = (data: any, targetOrigin: string, transfer?: Transferable[]) => {
+      if (data?.type === 'MCP_DROP_FILE') { dropMessages++; return; }
+      return origPostMessage(data, targetOrigin, transfer as any);
+    };
+
+    try {
+      const adapter = attachMockContext(new GeminiAdapter()) as any;
+      adapter.injectFileDropListener = async () => true;
+      const res = await adapter.attachFiles([makePngFile('already-there.png')]);
+      assert(res.success, `named preview dedupe should succeed, got ${res.error}`);
+      assert(dropMessages === 0, `must not dispatch MCP_DROP_FILE when named preview already exists, got ${dropMessages}`);
     } finally {
       (window as any).postMessage = origPostMessage;
     }
