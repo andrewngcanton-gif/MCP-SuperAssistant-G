@@ -53,6 +53,19 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.5（2026-12-23）
+
+- **MCP `ImageContent` 图片附件自动挂载与合批交付闭环（Gemini + AI Studio）：**
+  - **共享限额、净化与权威交付守卫：** 新增 `packages/shared/lib/imageResultLimits.ts`（`MAX_SINGLE_IMAGE_BYTES = 4 MiB`、`MAX_IMAGES_PER_TOOL_RESULT = 4`、`MAX_SINGLE_RESULT_IMAGE_BYTES = 12 MiB`、`MAX_BATCH_IMAGE_BYTES = 12 MiB`、`DEFAULT_MAX_BATCH_IMAGES = 8`，白名单 MIME `image/png` / `image/jpeg` / `image/webp`）与 `packages/shared/lib/mcpResultSanitizer.ts`，在后台 `McpClient.ts` / `background/index.ts` 与内容脚本 `context-bridge.ts` / `resultAttachments.ts` / `resultAttachmentAuthority.ts` 边界做结构化净化、超限截断与权威归属校验，避免对含图片块结果执行 `JSON.stringify()` 塞入巨长 base64。
+  - **独立批次状态机与用户提交边界隔离：** 抽取 `pages/content/src/services/imageAttachmentBatch.ts`（`ImageAttachmentBatchState`）并与 `pages/content/src/render_prescript/src/provenance/userSubmissionBoundary.ts` 及三端 turn gate（`geminiTurnGate.ts`、`aistudioTurnGate.ts`、`aistudioAppsTurnGate.ts`）联动；在 `automation.service.ts` 中统一处理并行带图结果合批、重名消歧（如 `loss.png` → `loss-2.png`）、按文件名多集合确认与部分失败精准重试、关闭 `autoSubmit` 时的跨会话批次隔离，以及用户手动发送边界立即清空待合并/延迟提交状态与旧批次。
+  - **适配器附件管线与渲染器守卫：** 加固 `gemini.adapter.ts`、`aistudio.adapter.ts`、`aistudio-apps.ts`、`mistral.adapter.ts`、`chatInputHandler.ts` 及主世界桥接 `chrome-extension/public/dragDropListener.js`（作用域内隐藏 `input[type="file"]` 优先 + `DataTransfer` 拖拽/主世界 `MCP_DROP_FILE` ACK 回退 + `AbortSignal` 取消 + 上传 spinner / 发送按钮就绪等待）；在 `components.ts`、`styles.ts` 与 `functionResult.ts` 中新增卡片缩略图网格、超限错误条、Retry 按钮及原生用户图片气泡防误折叠保护；在 `webcodexInstructions.ts` 中新增 `inspect_project_artifact(action:"image")` 图片查看规则提示。
+- **AI Studio 第三方扩展共存隔离、按钮自愈迁移与多账号路由支持（Issue #19）：**
+  - **可见性与 composer 根白名单收口（`aistudio.adapter.ts`）：** 新增 `isElementVisible()`（排除 `[hidden]`/`[inert]`/`[aria-hidden="true"]`、`display: none`、祖先 `opacity: 0` 与自身 `visibility: hidden|collapse`，正确跳过 `display: contents` 自定义元素的 `checkVisibility()` 误杀，仅对交互控件要求 `getClientRects().length > 0` 避免误杀空 `.buttons-row`）与 AI Studio composer 根白名单（`ms-prompt-box, .prompt-box-container, ms-prompt-input-wrapper, .prompt-input-wrapper, ms-code-assistant-chat, ms-applet-generator-form`，不含裸 `footer`）。`findButtonInsertionPoint()`、`findRunButton()`、`findAddMediaButton()` 与 `findChatInputElement()` 均改为按 tier 逐组遍历可见候选并严格约束在白名单根内，彻底移除任意裸 `textarea` 与任意 `closest('form')` 兜底，防止 Gemini Voyager 隐藏 `#gv-pm-panel` 或前置可见第三方弹窗劫持，同时完整保留 `/apps/<id>`（`ms-code-assistant-chat .buttons-row`）工作区路径。
+  - **双层 Observer 合并 reconcile 与 React Root 竞态保护：** 主 `mutationObserver` 在 `document.body` 上仅监听 `childList + subtree`，另由 `ancestorObserver` 仅对 `#mcp-button-wrapper` 自身祖先链逐节点（`subtree: false`）监听 `class`/`style`/`hidden`/`aria-hidden`/`inert` 并通过 `ensureAncestorObserver()` 在祖先链变化时自动重绑；合并去抖的 `reconcileMCPButton()` 支持重复/游离节点清理（兼容 `MCPPopover` 内部嵌套 `#mcp-popover-container`）、`fallback` → `primary` 原节点迁移、父容器临时隐藏保留恢复、旧父容器隐藏后自动迁移至新可见容器；保存 `mcpPopoverRoot` 与自增 `popoverRenderSeq` 防三层动态 `import()` 竞态，并跟踪清理 `sidebarRestoreTimer` 与 `currentStatus !== 'active'` 守卫。
+  - **多账号路径归一化：** `AIStudioAdapter.isSupported()` 改为解析 `pathname` 剥离可选 `/u/\d+` 前缀与尾斜杠后精确匹配 `/`、`/app`、`/apps`、`/prompts`，修复 `/u/0/prompts/...`、`/u/1/prompts/...`、`/u/1/app/...` 等多账号页面 SPA 跳转后失效问题。
+- **自动化回归覆盖：**
+  - 新增 6 个单元测试套件（`mcpResultSanitizer.test.ts`、`resultAttachments.test.ts`、`resultAttachmentAuthority.test.ts`、`imageAttachmentBatch.test.ts`、`dragDropListener.test.ts`、`functionResultAttachmentGuard.test.ts`，`pnpm test:unit` 增至 260 通过 / 0 失败 / 1 跳过）；新增无头 Chrome DOM 套件 `scripts/dom-tests/mcp-image-attachments.test.ts`（31 项，接入默认 `pnpm test:dom`），并在 `scripts/dom-tests/aistudio.test.ts` 新增 9 项 Issue #19 回归用例（全量 11 套 DOM 套件共 285/285 通过）。
+
 ### v0.3.4（2026-12-19）
 
 - **Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容（Issue #11）：**

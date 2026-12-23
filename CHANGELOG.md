@@ -10,6 +10,11 @@
 
 以下列出 **MCP SuperAssistant G** 各版本的面向用户更新说明。
 
+### v0.3.5（2026-12-23）
+
+- **新增 Gemini 与 Google AI Studio 的 MCP 图片结果自动附带与闭环回传。** 当 MCP 工具返回 `image` 内容块（PNG / JPEG / WebP）时，扩展会在后台与内容脚本完成安全校验与配额限制（单图上限 4 MiB、单次结果上限 4 张、单次/合批上限 12 MiB 与最多 8 张图，不把巨长 base64 塞进文本框），在工具卡片中展示缩略图与超限/失败重试按钮，并自动将图片挂载到 Gemini（旧版 Quill 与新版 React/Lexical 胶囊）及 AI Studio（Playground 与 `/app/apps`）的原生输入框附件区，等待上传就绪后随结果文本合批回传；同时支持用户手动提交边界隔离、跨会话清理、同名文件消歧、失败项精准重试以及原生图片气泡防误折叠保护。
+- **修复 AI Studio 在第三方扩展（如 Gemini Voyager）共存时 MCP 按钮被注入隐藏面板导致消失的问题（#19），并补齐多账号路径支持。** 将 AI Studio 按钮插入点与 `findChatInputElement()` 严格收口到可见的 AI Studio composer 根白名单（兼容 `display: contents` 自定义元素、`/apps/<id>` 工作区，并移除任意 `<form>` / 裸 `textarea` 兜底），改为“主 `childList` + 按钮祖先链轻量属性观察者”的双层自愈机制，支持 fallback 自动升级迁移到主 `.buttons-row`、父容器临时隐藏恢复与隐藏后迁移到新可见容器、React Root 清理与异步渲染竞态保护；同步修复 `isSupported()` 漏掉 `/u/<n>/` 多账号前缀（如 `/u/0/prompts/...`、`/u/1/prompts/...`）的问题。
+
 ### v0.3.4（2026-12-19）
 
 - **新增 Gemini 灰度新版单行胶囊 UI（React + Lexical）双架构兼容（#11）。** 在灰度新版 Gemini 页面中，32px **MCP** 按钮内联挂载到输入框左侧 `+` 按钮同行，芯片栏叠放于三列 Grid 上方；Lexical 写入与清空会严格校验草稿完整性并防止跨会话串写或重复粘贴；用户侧工具结果气泡采用 React 安全非破坏性兄弟挂载折叠，兼顾晚到正文与前后混排保序，同时与旧版 Angular/Quill 界面共用同一适配器无缝兼容。

@@ -87,9 +87,12 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | 2026-12-12 · custom 自动化覆盖补齐 | Tools 面板的 Compact 计数/延迟角标/勾选与 Full/Compact、搜索/分组投影保持同源；InstructionManager 的真实文件导入（禁用态、非法 JSON、缺字段、超大元数据、读取失败、同文件重选）与 Blob 导出/再导入；Windows 根目录计划任务的查询/注册/启动/卸载、运行中/排队冲突先于写入中止、dry-run 只提示、特殊字符路径不展开；本地混合 34 工具（16 filesystem + `commands.run_process` + 17 WebCodex）经生产提示词、`tool_lookup`/`get_tool_schema` 与 JSONL 解析执行核心工具和延迟工具各 1 次。 | [AvailableTools DOM]、[自定义指令管理 DOM]、[Windows 计划任务 CLI 单测]、[混合工具 MCP 集成] |
 | 2026-12-12 · 浏览器闭环与 Windows CI | 真实独立 MCP 服务进程 + AI Studio 生产 renderer/turn gate/automation/adapter 的浏览器闭环：真实 `tools/list` 驱动生产提示词，卡片执行 core 与 deferred，markers 在真实发送 transcript 与展开结果中各 1 次；禁用卡片被 AI Studio 启用门控跳过；历史重绘不重放；服务端审计 core/deferred 各 1、禁用 0。Windows 两种安装模式的 Running/Queued 非 dry-run 均在写配置前中止；生成的查询脚本由真实 PowerShell + mock cmdlet 执行并验证根目录过滤；新增 `windows-launcher-verify` CI 作业。 | [混合浏览器闭环]、[Windows 计划任务 CLI 单测]、[AvailableTools DOM] |
 | v0.3.4（Issue #11）· Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容 | 旧版 Angular/Quill 与新版 React/Lexical 共用单适配器与同一组行为测试；新版 32px MCP 按钮挂入左侧 `+` 行内、芯片栏置于三列 Grid 上方；Lexical 合成粘贴防重/防跨会话泄漏/内部空白改稿保护/验证清空，并仅对胶囊 chip flush 传入自适应落地等待时限与脱敏失败诊断；轮次门禁、用户气泡防误触发、简写自愈接入统一 `geminiDom.ts`；新版用户气泡采用 React 安全非破坏性兄弟挂载折叠并支持空壳晚到、前后混排与块间正文保序。 | [Gemini 胶囊兼容 DOM]（59 项双 DOM 用例，已接入默认 `pnpm test:dom`） |
+| v0.3.5 · MCP 图片附件自动挂载与合批交付闭环（Gemini + AI Studio） | 后台与内容脚本完成 PNG/JPEG/WebP 净化及限额校验（单图 4 MiB、单次 4 张、单批 12 MiB / 8 张）；工具卡片展示缩略图、超限提示与失败项精准 Retry；支持 Gemini（Quill + 胶囊 Lexical）与 AI Studio（Playground + `/app/apps`）隐藏文件框优先 + 主世界 `MCP_DROP_FILE` ACK 回退、就绪等待、重名消歧、原生图片气泡防误折叠、关闭 `autoSubmit` 跨会话隔离及用户手动提交边界重置合并/延迟提交状态。 | [MCP 图片附件 DOM]（31 项，已接入默认 `pnpm test:dom`）、[图片净化单测]、[图片附件提取单测]、[图片权限单测]、[图片批次状态单测]、[图片气泡守卫单测]、[拖拽桥接单测] |
+| v0.3.5（Issue #19）· AI Studio 按钮注入第三方扩展隔离、双层自愈与多账号路径 | 插入点与 `findChatInputElement()` 严格限定在可见 AI Studio composer 根白名单（兼容 `display: contents` 自定义元素与 `/apps/<id>` `ms-code-assistant-chat .buttons-row`，移除任意 `<form>` / 裸 `textarea` 兜底）；主 `childList` + 祖先链属性双层 observer 合并 reconcile 支持 fallback→primary 迁移、临时隐藏保留恢复、旧容器隐藏后迁至新可见容器、React Root `unmount` + `popoverRenderSeq` 竞态防护及 `sidebarRestoreTimer` 清理；`isSupported()` 支持 `/u/<n>/` 多账号前缀归一化。 | [Playground DOM] 中的 9 项 `Issue #19:` 用例（`aistudio.test.ts` 共 32 项） |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
+[MCP 图片附件 DOM]: ../scripts/dom-tests/mcp-image-attachments.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
 [Apps DOM]: ../scripts/dom-tests/aistudio-apps.test.ts
 [ChatGPT DOM]: ../scripts/dom-tests/chatgpt.test.ts
@@ -122,10 +125,29 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 [Windows 计划任务 CLI 单测]: ../scripts/webcodex/start-mcp-webcodex.windows.test.mjs
 [混合工具 MCP 集成]: ../scripts/hybrid-tools/hybrid-tools.test.ts
 [混合浏览器闭环]: ../scripts/dom-tests/hybrid-closed-loop.test.ts
+[图片净化单测]: ../packages/shared/tests/mcpResultSanitizer.test.ts
+[图片附件提取单测]: ../pages/content/src/services/resultAttachments.test.ts
+[图片权限单测]: ../pages/content/src/services/resultAttachmentAuthority.test.ts
+[图片批次状态单测]: ../pages/content/src/services/imageAttachmentBatch.test.ts
+[图片气泡守卫单测]: ../pages/content/src/render_prescript/src/renderer/functionResultAttachmentGuard.test.ts
+[拖拽桥接单测]: ../chrome-extension/public/dragDropListener.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.5（2026-12-23）
+
+- 隔离 worktree：`D:\winProjects\.webcodex-worktrees\mcp-image-attachments`（分支 `feat/mcp-image-attachments`，基线 `origin/custom` `5e4ddfd` / `v0.3.4`，含 MCP 图片附件自动挂载全链路与 Issue #19 AI Studio 按钮注入隔离修复）。
+- 本机构建与自动化回归验证（Windows 11，版本 `0.3.5` / `v0.3.5`）：
+  - 构建与类型检查：`pnpm build` **13/13** 通过（`dist/manifest.json` 版本 `0.3.5`、`version_name` 为 `v0.3.5`，`dist/THIRD_PARTY_NOTICES.txt` 覆盖 22 个运行时依赖包）；`pnpm type-check` **11/11** 通过。
+  - 单元测试：`pnpm test:unit` **260 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例），覆盖新增的 `mcpResultSanitizer.test.ts`、`resultAttachments.test.ts`、`resultAttachmentAuthority.test.ts`、`imageAttachmentBatch.test.ts`、`dragDropListener.test.ts` 与 `functionResultAttachmentGuard.test.ts`。
+  - 无头 Chrome DOM 集成测试：`pnpm test:dom` 11 个套件共 **285 / 285 全部通过**（`aistudio.test.ts` 32/32 含 9 项 Issue #19 用例、`aistudio-apps.test.ts` 18/18、`gemini.test.ts` 104/104、`gemini-navigation.test.ts` 2/2、`gemini-capsule-compat.test.ts` 59/59、`chatgpt.test.ts` 11/11、`mcp-error-propagation.test.ts` 11/11、`available-tools.test.tsx` 10/10、`instruction-manager.test.tsx` 6/6、`hybrid-closed-loop.test.ts` 1/1、`mcp-image-attachments.test.ts` 31/31）。
+- 实机 Chrome 网页验证（Windows 11 Chrome + 本地 WebCodex，加载 `dist/`）：
+  - **AI Studio（含 Gemini Voyager 共存）**：`/prompts/new_chat` 与 `/u/0/prompts/new_chat` 下 MCP 按钮正确注入真实工具栏且侧栏正常显示；Console 纯 DOM 压测验证隐藏 `#gv-pm-panel` + 可见第三方弹窗不劫持、父容器临时隐藏恢复与纯属性隐藏自动迁移均通过；MCP 图片附件闭环验证通过。
+  - **Gemini Web（含 Gemini Voyager 共存）**：MCP 图片结果自动挂载到输入框并成功完成模型多轮闭环；确认浅色代码块底色变灰系 Gemini Voyager 样式所致，扩展卡片自动跟随表面主题保持正常对比度。
+- 尚未实测范围：
+  - 推送后的云端 CI（`macos-verify`、`ubuntu-verify` 与 `windows-launcher-verify` 将随 `v0.3.5` 标签自动执行）、Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.3.3（2026-12-16）
 

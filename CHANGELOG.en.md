@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.5 (2026-12-23)
+
+- **Added automatic MCP image attachment handling and closed-loop delivery on Gemini and Google AI Studio.** When an MCP tool returns `image` content blocks (PNG / JPEG / WebP), the extension sanitizes and enforces safety limits (4 MiB per image, 4 images per tool result, 12 MiB and up to 8 images per batch—never dumping raw base64 into the prompt box), renders inline thumbnail previews and targeted **Retry** controls on tool cards, attaches the images to the native composer across Gemini (legacy Quill and rolled-out React/Lexical capsule) and AI Studio (Playground and `/app/apps`), and waits for upload readiness before submitting with confirmation text; also includes manual user-submission boundary isolation, cross-chat batch cleanup, duplicate-filename disambiguation, and native image-bubble folding protection.
+- **Fixed AI Studio MCP button disappearing when co-installed with third-party extensions such as Gemini Voyager (#19) and added multi-account `/u/<n>/` route support.** Scoped AI Studio button insertion and `findChatInputElement()` strictly to visible whitelisted AI Studio composer roots (handling `display: contents` custom elements and `/apps/<id>` workspaces while removing unconstrained `<form>` / bare `textarea` fallbacks), introduced dual-layer reconciliation (body `childList` + per-ancestor attribute observer) with fallback-to-primary relocation, transient-hide recovery, hidden-parent migration, React root unmount, and async render sequence guards, and updated `isSupported()` to normalize `/u/<n>/` multi-account paths (such as `/u/0/prompts/...` and `/u/1/prompts/...`).
+
 ### v0.3.4 (2026-12-19)
 
 - **Added dual-architecture compatibility for Gemini's rolled-out React/Lexical capsule UI alongside the legacy Angular/Quill UI (#11).** On rolled-out Gemini pages, the 32px **MCP** button now mounts inline next to the left `+` control, pending chips stack cleanly above the 3-column composer grid, Lexical paste/clear operations verify exact draft preservation without cross-chat leakage or duplicate retries, and user result bubbles fold non-destructively in a React-safe way while preserving late content and mixed prompt order.
