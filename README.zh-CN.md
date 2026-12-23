@@ -141,7 +141,7 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 新功能与改进
 
-- **支持 Gemini 与 AI Studio 的 MCP 图片结果自动附带。** 当 MCP 工具返回 PNG / JPEG / WebP 图片内容块时，自动完成安全校验与配额限制（单图 4 MiB、单次最多 4 张 / 单批最多 8 张），在卡片内展示缩略图与失败重试按钮，并直接挂载到原生输入框附件区（覆盖 Gemini 旧版 Quill、新版胶囊 Lexical 与 AI Studio Playground / `/app/apps`），等待上传完成后合批回传，不塞入巨长 base64 也不破坏原生图片气泡。
+- **支持 Gemini 与 AI Studio 的 MCP 图片结果自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，自动完成校验并在卡片预览缩略图、挂入原生输入框附件区（支持失败重试），不塞入 base64 也不破坏原生图片气泡。
 - **WebCodex 深度适配、RTK 省流开关与多平台启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex**，按需压缩搜索、测试、构建等冗长命令输出以减少上下文占用（见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 共享启动脚本、Linux 独立 `systemd --user` 脚本与分系统接入指南。
 - **支持 Google AI Studio Build / Apps。** 新增 `/app/apps` 与 `/apps/<id>` 工作区支持，可在左侧对话栏完成多轮自动工具闭环与结果折叠，不影响右侧代码编辑器。
 - **自定义指令跨站点持久化与导入 / 导出。** 自定义指令改由后台服务统一串行持久化到扩展本地存储（`chrome.storage.local`），首次启动自动迁移各站点旧配置并在 Gemini、AI Studio 等多标签页间实时同步，清理站点数据或原地重载扩展均不丢失；侧边栏 **Instructions** 卡片底部同时提供 JSON 导出与 `.json`/`.txt`/`.md` 导入。
@@ -169,8 +169,8 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ### v0.3.5（2026-12-23）
 
-- **新增 Gemini 与 Google AI Studio 的 MCP 图片结果自动附带与闭环回传。** 当 MCP 工具返回 `image` 内容块（PNG / JPEG / WebP）时，扩展会在后台与内容脚本完成安全校验与配额限制（单图上限 4 MiB、单次结果上限 4 张、单次/合批上限 12 MiB 与最多 8 张图，不把巨长 base64 塞进文本框），在工具卡片中展示缩略图与超限/失败重试按钮，并自动将图片挂载到 Gemini（旧版 Quill 与新版 React/Lexical 胶囊）及 AI Studio（Playground 与 `/app/apps`）的原生输入框附件区，等待上传就绪后随结果文本合批回传；同时支持用户手动提交边界隔离、跨会话清理、同名文件消歧、失败项精准重试以及原生图片气泡防误折叠保护。
-- **修复 AI Studio 在第三方扩展（如 Gemini Voyager）共存时 MCP 按钮被注入隐藏面板导致消失的问题（#19），并补齐多账号路径支持。** 将 AI Studio 按钮插入点与 `findChatInputElement()` 严格收口到可见的 AI Studio composer 根白名单（兼容 `display: contents` 自定义元素、`/apps/<id>` 工作区，并移除任意 `<form>` / 裸 `textarea` 兜底），改为“主 `childList` + 按钮祖先链轻量属性观察者”的双层自愈机制，支持 fallback 自动升级迁移到主 `.buttons-row`、父容器临时隐藏恢复与隐藏后迁移到新可见容器、React Root 清理与异步渲染竞态保护；同步修复 `isSupported()` 漏掉 `/u/<n>/` 多账号前缀（如 `/u/0/prompts/...`、`/u/1/prompts/...`）的问题。
+- **新增 Gemini 与 AI Studio 的 MCP 图片附件自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，扩展会在卡片内预览缩略图并自动挂入原生输入框附件区（支持限额校验、失败重试与跨会话隔离），不再把 base64 塞进文本框。
+- **修复 AI Studio 与第三方扩展（如 Gemini Voyager）共存时 MCP 按钮消失的问题（#19）。** 按钮注入改按可见 AI Studio 输入区精准定位并支持隐藏后自动自愈迁移，同时补齐 `/u/<n>/` 多账号路径支持。
 
 ### v0.3.4（2026-12-19）
 
