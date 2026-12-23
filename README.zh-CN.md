@@ -141,7 +141,7 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 新功能与改进
 
-- **支持 Gemini 与 AI Studio 的 MCP 图片结果自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，自动完成校验并在卡片预览缩略图、挂入原生输入框附件区（支持失败重试），不塞入 base64 也不破坏原生图片气泡。
+- **支持 Gemini 与 AI Studio 的 MCP 图片结果自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，自动校验并在卡片预览缩略图、挂入原生输入框附件区（支持失败重试，不塞入 base64 也不破坏原生图片气泡）；单图 ≤ 4 MiB、单次 ≤ 4 张、单次/单批 ≤ 12 MiB 且单批 ≤ 8 张（仅限 Gemini / AI Studio 自动附带，不影响手动上传）。
 - **WebCodex 深度适配、RTK 省流开关与多平台启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex**，按需压缩搜索、测试、构建等冗长命令输出以减少上下文占用（见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 共享启动脚本、Linux 独立 `systemd --user` 脚本与分系统接入指南。
 - **支持 Google AI Studio Build / Apps。** 新增 `/app/apps` 与 `/apps/<id>` 工作区支持，可在左侧对话栏完成多轮自动工具闭环与结果折叠，不影响右侧代码编辑器。
 - **自定义指令跨站点持久化与导入 / 导出。** 自定义指令改由后台服务统一串行持久化到扩展本地存储（`chrome.storage.local`），首次启动自动迁移各站点旧配置并在 Gemini、AI Studio 等多标签页间实时同步，清理站点数据或原地重载扩展均不丢失；侧边栏 **Instructions** 卡片底部同时提供 JSON 导出与 `.json`/`.txt`/`.md` 导入。
@@ -169,7 +169,7 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ### v0.3.5（2026-12-23）
 
-- **新增 Gemini 与 AI Studio 的 MCP 图片附件自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，扩展会在卡片内预览缩略图并自动挂入原生输入框附件区（支持限额校验、失败重试与跨会话隔离），不再把 base64 塞进文本框。
+- **新增 Gemini 与 AI Studio 的 MCP 图片附件自动附带。** MCP 工具返回图片时，扩展会在卡片内预览缩略图并自动挂入原生输入框附件区（支持失败重试与跨会话隔离，不再把 base64 塞进文本框）。**限制**：仅支持 Gemini / AI Studio 自动附带；仅限 PNG / JPEG / WebP（校验真实文件头）；单图 ≤ 4 MiB、单次结果 ≤ 4 张、单次/单批总计 ≤ 12 MiB 且单批 ≤ 8 张（不影响手动上传）。
 - **修复 AI Studio 与第三方扩展（如 Gemini Voyager）共存时 MCP 按钮消失的问题（#19）。** 按钮注入改按可见 AI Studio 输入区精准定位并支持隐藏后自动自愈迁移，同时补齐 `/u/<n>/` 多账号路径支持。
 
 ### v0.3.4（2026-12-19）
