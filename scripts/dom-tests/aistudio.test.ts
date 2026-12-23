@@ -22,7 +22,7 @@ import {
   storeExecutedFunction,
 } from '@src/render_prescript/src/mcpexecute/storage';
 import { inputChips, isChipSubmitEnter } from '@src/services/input-chips';
-import { AIStudioAdapter } from '@src/plugins/adapters/aistudio.adapter';
+import { AIStudioAdapter, findChatInputElement, isElementVisible } from '@src/plugins/adapters/aistudio.adapter';
 import { automationService } from '@src/services/automation.service';
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
@@ -206,15 +206,16 @@ function setupStoresAndAdapter(): AIStudioAdapter {
     ],
     enabledTools: new Set(['list_projects', 'work_on_project']),
   }));
+  const activeRegistration = {
+    plugin: adapter,
+    instance: adapter,
+    status: 'active',
+  };
   useAdapterStore.setState(state => ({
     ...state,
     activeAdapterName: adapter.name,
     lastAdapterError: null,
-    getActiveAdapter: () => ({
-      plugin: adapter,
-      instance: adapter,
-      status: 'active',
-    }),
+    getActiveAdapter: () => activeRegistration,
   }) as any);
   return adapter;
 }
@@ -1159,7 +1160,7 @@ async function main() {
     return pre;
   };
 
-  const waitFor = async (predicate: () => boolean, timeoutMs: number): Promise<void> => {
+  const waitFor = async (predicate: () => boolean, timeoutMs: number, _label?: string): Promise<void> => {
     const deadline = Date.now() + timeoutMs;
     while (!predicate() && Date.now() < deadline) await sleep(40);
   };
@@ -1917,6 +1918,429 @@ async function main() {
     await sleep(500);
     assert(calls.length === 1, 'function_call drift must make 0 tool calls on AI Studio');
     assert(document.querySelector('[data-mcp-shorthand-hint]') === null, 'AI Studio must never show Gemini shorthand recovery hint');
+  });
+
+  // Issue #19 Test 1: Cold-start hidden third-party panel must not be selected; real AI Studio composer gets MCP button
+  await runTest('Issue #19: Cold-start hidden third-party panel is ignored and real AI Studio composer receives MCP button', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const gvPanel = document.createElement('div');
+    gvPanel.id = 'gv-pm-panel';
+    gvPanel.className = 'gv-hidden';
+    gvPanel.style.display = 'none';
+    const gvForm = document.createElement('form');
+    gvForm.className = 'gv-pm-add-form gv-hidden';
+    const gvTa = document.createElement('textarea');
+    gvTa.className = 'gv-pm-input-text';
+    gvForm.appendChild(gvTa);
+    gvPanel.appendChild(gvForm);
+    document.body.appendChild(gvPanel);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      assert((adapter as any).findButtonInsertionPoint() === null, 'Hidden third-party panel must yield null insertion point');
+      await adapter.activate();
+      await sleep(160);
+      assert(document.querySelectorAll('#mcp-button-wrapper').length === 0, 'Must not inject into hidden third-party panel');
+
+      // Mount real AI Studio composer
+      const boxContainer = document.createElement('div');
+      boxContainer.className = 'prompt-box-container';
+      const buttonsRow = document.createElement('div');
+      buttonsRow.className = 'buttons-row';
+      const buttonWrapper = document.createElement('div');
+      buttonWrapper.className = 'button-wrapper';
+      const msRun = document.createElement('ms-run-button');
+      const runBtn = document.createElement('button');
+      runBtn.type = 'submit';
+      runBtn.textContent = 'Run';
+      msRun.appendChild(runBtn);
+      buttonWrapper.appendChild(msRun);
+      buttonsRow.appendChild(buttonWrapper);
+      boxContainer.appendChild(buttonsRow);
+      document.body.appendChild(boxContainer);
+
+      await waitFor(() => document.querySelectorAll('#mcp-button-wrapper').length === 1, 2000, 'MCP button should be injected after composer mounts');
+      const wrappers = document.querySelectorAll<HTMLElement>('#mcp-button-wrapper');
+      assert(wrappers.length === 1, `Expected exactly 1 wrapper, got ${wrappers.length}`);
+      assert(wrappers[0].parentElement === buttonWrapper, 'Wrapper must be injected into AI Studio .button-wrapper');
+      assert(isElementVisible(wrappers[0]), 'Injected wrapper must be visible');
+      assert(wrappers[0].dataset.mcpInsertionTier === 'primary', `Expected primary tier, got ${wrappers[0].dataset.mcpInsertionTier}`);
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 Test 2: Visible third-party modal earlier in DOM must not hijack insertion point or findChatInputElement
+  await runTest('Issue #19: Visible third-party modal earlier in DOM cannot hijack button insertion or chat input', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const extModal = document.createElement('div');
+    extModal.className = 'ext-modal';
+    const extForm = document.createElement('form');
+    const extTa = document.createElement('textarea');
+    extTa.className = 'textarea';
+    extTa.setAttribute('placeholder', 'Ask third-party extension');
+    extForm.appendChild(extTa);
+    extModal.appendChild(extForm);
+    document.body.appendChild(extModal);
+
+    const hiddenExtModal = document.createElement('div');
+    hiddenExtModal.className = 'ext-modal-hidden';
+    hiddenExtModal.style.display = 'none';
+    const hiddenExtTa = document.createElement('textarea');
+    hiddenExtTa.className = 'textarea';
+    hiddenExtTa.setAttribute('aria-label', 'Enter a prompt');
+    hiddenExtModal.appendChild(hiddenExtTa);
+    document.body.appendChild(hiddenExtModal);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      assert(isElementVisible(extTa, { requireLayoutBox: true }), 'Third-party modal textarea should be visible in test setup');
+      assert((adapter as any).findButtonInsertionPoint() === null, 'Visible third-party modal must not be selected as insertion point');
+      assert(findChatInputElement() === null, 'findChatInputElement must not pick visible or hidden third-party textarea');
+
+      await adapter.activate();
+      await sleep(160);
+      assert(document.querySelectorAll('#mcp-button-wrapper').length === 0, 'No wrapper should be injected into third-party modal');
+
+      // Mount real AI Studio composer after the third-party modal
+      const promptBox = document.createElement('ms-prompt-box');
+      const boxContainer = document.createElement('div');
+      boxContainer.className = 'prompt-box-container';
+      const realTa = document.createElement('textarea');
+      realTa.className = 'textarea';
+      realTa.setAttribute('aria-label', 'Enter a prompt');
+      const buttonsRow = document.createElement('div');
+      buttonsRow.className = 'buttons-row';
+      const buttonWrapper = document.createElement('div');
+      buttonWrapper.className = 'button-wrapper';
+      buttonsRow.appendChild(buttonWrapper);
+      boxContainer.append(realTa, buttonsRow);
+      promptBox.appendChild(boxContainer);
+      document.body.appendChild(promptBox);
+
+      await waitFor(() => document.querySelectorAll('#mcp-button-wrapper').length === 1, 2000, 'Wrapper should inject into AI Studio .button-wrapper');
+      const wrapper = document.getElementById('mcp-button-wrapper')!;
+      assert(wrapper.parentElement === buttonWrapper, 'Wrapper must be inside AI Studio .button-wrapper');
+      assert(findChatInputElement() === realTa, 'findChatInputElement must return AI Studio textarea');
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 regression: a third-party textarea may reuse an AI Studio label, but must not win
+  // before the actual composer is mounted.
+  await runTest('Issue #19: Exact AI Studio textarea labels remain scoped to the composer', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const extensionModal = document.createElement('div');
+    const extensionTextarea = document.createElement('textarea');
+    extensionTextarea.className = 'textarea';
+    extensionTextarea.setAttribute('aria-label', 'Enter a prompt');
+    extensionModal.appendChild(extensionTextarea);
+    document.body.appendChild(extensionModal);
+
+    assert(findChatInputElement() === null, 'A matching third-party textarea must not be selected');
+
+    const promptBox = document.createElement('ms-prompt-box');
+    const boxContainer = document.createElement('div');
+    boxContainer.className = 'prompt-box-container';
+    const realTextarea = document.createElement('textarea');
+    realTextarea.className = 'textarea';
+    realTextarea.setAttribute('aria-label', 'Enter a prompt');
+    boxContainer.appendChild(realTextarea);
+    promptBox.appendChild(boxContainer);
+    document.body.appendChild(promptBox);
+
+    assert(findChatInputElement() === realTextarea, 'The matching textarea inside AI Studio composer must be selected');
+  });
+
+  // Issue #19 Test 3: Hidden decoy .buttons-row elements (display:none, visibility:hidden, opacity:0, aria-hidden) are skipped
+  await runTest('Issue #19: Hidden decoy .buttons-row containers are skipped in favor of visible AI Studio .buttons-row', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const promptBox = document.createElement('ms-prompt-box');
+    const boxContainer = document.createElement('div');
+    boxContainer.className = 'prompt-box-container';
+
+    const makeDecoyRow = (hideFn: (el: HTMLElement) => void) => {
+      const row = document.createElement('div');
+      row.className = 'buttons-row decoy-row';
+      const bw = document.createElement('div');
+      bw.className = 'button-wrapper';
+      row.appendChild(bw);
+      hideFn(row);
+      return row;
+    };
+
+    boxContainer.appendChild(makeDecoyRow(el => { el.style.display = 'none'; }));
+    boxContainer.appendChild(makeDecoyRow(el => { el.style.visibility = 'hidden'; }));
+    boxContainer.appendChild(makeDecoyRow(el => { el.style.opacity = '0'; }));
+    boxContainer.appendChild(makeDecoyRow(el => { el.setAttribute('aria-hidden', 'true'); }));
+
+    const visibleRow = document.createElement('div');
+    visibleRow.className = 'buttons-row real-visible-row';
+    const visibleWrapper = document.createElement('div');
+    visibleWrapper.className = 'button-wrapper';
+    visibleRow.appendChild(visibleWrapper);
+    boxContainer.appendChild(visibleRow);
+    promptBox.appendChild(boxContainer);
+    document.body.appendChild(promptBox);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      const pt = (adapter as any).findButtonInsertionPoint();
+      assert(pt !== null, 'Should find visible .buttons-row');
+      assert(pt.container === visibleWrapper, 'Should hit visible AI Studio .button-wrapper, skipping all 4 hidden decoys');
+      assert(pt.tier === 'primary', `Expected primary tier, got ${pt.tier}`);
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 Test 4: Fallback -> Primary automatic migration preserving the same DOM node
+  await runTest('Issue #19: Fallback to primary automatic migration moves existing wrapper without duplication', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const boxContainer = document.createElement('div');
+    boxContainer.className = 'prompt-box-container';
+    const ta = document.createElement('textarea');
+    ta.className = 'textarea';
+    ta.setAttribute('aria-label', 'Enter a prompt');
+    boxContainer.appendChild(ta);
+    document.body.appendChild(boxContainer);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      await adapter.activate();
+      await waitFor(() => document.querySelectorAll('#mcp-button-wrapper').length === 1, 1500, 'Fallback wrapper should be injected');
+      const initialWrapper = document.getElementById('mcp-button-wrapper') as HTMLElement;
+      assert(initialWrapper.parentElement === boxContainer, 'Initial fallback wrapper should live in .prompt-box-container');
+      assert(initialWrapper.dataset.mcpInsertionTier === 'fallback', `Expected fallback tier, got ${initialWrapper.dataset.mcpInsertionTier}`);
+
+      // Now mount primary .buttons-row > .button-wrapper
+      const buttonsRow = document.createElement('div');
+      buttonsRow.className = 'buttons-row';
+      const buttonWrapper = document.createElement('div');
+      buttonWrapper.className = 'button-wrapper';
+      buttonsRow.appendChild(buttonWrapper);
+      boxContainer.appendChild(buttonsRow);
+
+      await waitFor(() => {
+        const w = document.getElementById('mcp-button-wrapper') as HTMLElement | null;
+        return Boolean(w && w.parentElement === buttonWrapper && w.dataset.mcpInsertionTier === 'primary');
+      }, 2000, 'Wrapper should migrate from fallback to primary .button-wrapper');
+
+      const wrappers = document.querySelectorAll<HTMLElement>('#mcp-button-wrapper');
+      assert(wrappers.length === 1, `Expected exactly 1 wrapper after migration, got ${wrappers.length}`);
+      assert(wrappers[0] === initialWrapper, 'Migrated wrapper should reuse the exact same DOM node');
+      assert(wrappers[0].dataset.mcpInsertionTier === 'primary', 'Tier should update to primary');
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 Test 5: Parent hidden self-healing (Scenario A: transient hide/restore; Scenario B: migrate to new visible container)
+  await runTest('Issue #19: Parent hidden self-healing handles transient hide recovery and migration to new visible container', async () => {
+    window.__setMockPath('/prompts/new_chat');
+    document.body.innerHTML = '';
+
+    const oldBox = document.createElement('div');
+    oldBox.className = 'prompt-box-container old-box';
+    const oldRow = document.createElement('div');
+    oldRow.className = 'buttons-row';
+    const oldBtnWrapper = document.createElement('div');
+    oldBtnWrapper.className = 'button-wrapper';
+    oldRow.appendChild(oldBtnWrapper);
+    oldBox.appendChild(oldRow);
+    document.body.appendChild(oldBox);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      await adapter.activate();
+      await waitFor(() => document.querySelectorAll('#mcp-button-wrapper').length === 1, 1500, 'Initial wrapper should inject');
+      const initialWrapper = document.getElementById('mcp-button-wrapper') as HTMLElement;
+      assert(initialWrapper.parentElement === oldBtnWrapper, 'Initial wrapper in oldBtnWrapper');
+
+      // Scenario A: transiently hide parent with no other visible container -> preserve wrapper, recover when unhidden
+      oldBox.style.display = 'none';
+      await sleep(220);
+      assert(document.querySelectorAll('#mcp-button-wrapper').length === 1, 'Wrapper must be preserved during transient hide');
+      assert(document.getElementById('mcp-button-wrapper') === initialWrapper, 'Same wrapper node preserved');
+      assert(!isElementVisible(initialWrapper), 'Wrapper should currently be hidden');
+
+      oldBox.style.removeProperty('display');
+      await sleep(220);
+      assert(isElementVisible(initialWrapper), 'Wrapper must immediately become visible again when parent restores');
+      assert(document.querySelectorAll('#mcp-button-wrapper').length === 1, 'No duplicate wrappers after restore');
+
+      // Scenario B: mount new visible composer first, let childList settle, then hide old parent via pure attribute change
+      const newBox = document.createElement('div');
+      newBox.className = 'prompt-box-container new-box';
+      const newRow = document.createElement('div');
+      newRow.className = 'buttons-row';
+      const newBtnWrapper = document.createElement('div');
+      newBtnWrapper.className = 'button-wrapper';
+      newRow.appendChild(newBtnWrapper);
+      newBox.appendChild(newRow);
+      document.body.appendChild(newBox);
+
+      await sleep(220);
+      assert(document.getElementById('mcp-button-wrapper') === initialWrapper, 'Wrapper stays intact after mounting newBox');
+      assert(initialWrapper.parentElement === oldBtnWrapper, 'Wrapper should remain in oldBtnWrapper while oldBox is still visible');
+
+      // Pure style attribute mutation (zero childList mutations) must trigger ancestorObserver and migrate wrapper
+      oldBox.style.display = 'none';
+
+      await waitFor(() => {
+        const w = document.getElementById('mcp-button-wrapper');
+        return Boolean(w && w.parentElement === newBtnWrapper && isElementVisible(w));
+      }, 2000, 'Wrapper should auto-migrate to new visible .button-wrapper');
+
+      const wrappers = document.querySelectorAll<HTMLElement>('#mcp-button-wrapper');
+      assert(wrappers.length === 1, `Expected 1 wrapper after migration, got ${wrappers.length}`);
+      assert(wrappers[0] === initialWrapper, 'Migrated wrapper should be the same DOM node');
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 Test 6: /apps/<id> workspace end-to-end insertion path with hidden + visible third-party textareas earlier in DOM
+  await runTest('Issue #19: /apps/<id> workspace inserts MCP button into ms-code-assistant-chat .buttons-row despite third-party textareas', async () => {
+    window.__setMockPath('/apps/test-workspace-id');
+    document.body.innerHTML = '';
+
+    // Hidden third-party textarea
+    const hiddenPanel = document.createElement('div');
+    hiddenPanel.style.display = 'none';
+    const hiddenForm = document.createElement('form');
+    const hiddenTa = document.createElement('textarea');
+    hiddenForm.appendChild(hiddenTa);
+    hiddenPanel.appendChild(hiddenForm);
+    document.body.appendChild(hiddenPanel);
+
+    // Visible third-party modal textarea
+    const visibleModal = document.createElement('div');
+    visibleModal.className = 'ext-modal';
+    const modalForm = document.createElement('form');
+    const modalTa = document.createElement('textarea');
+    modalForm.appendChild(modalTa);
+    visibleModal.appendChild(modalForm);
+    document.body.appendChild(visibleModal);
+
+    // Real /apps/<id> workspace composer
+    const chatHost = document.createElement('ms-code-assistant-chat');
+    const inputContainer = document.createElement('div');
+    inputContainer.className = 'input-container';
+    const appTa = document.createElement('textarea');
+    appTa.setAttribute('placeholder', 'Make changes, add new features, ask for anything');
+    inputContainer.appendChild(appTa);
+    const buttonsRow = document.createElement('div');
+    buttonsRow.className = 'buttons-row';
+    const sendBtn = document.createElement('button');
+    sendBtn.className = 'send-button';
+    sendBtn.textContent = 'Send';
+    buttonsRow.appendChild(sendBtn);
+    chatHost.append(inputContainer, buttonsRow);
+    document.body.appendChild(chatHost);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      const pt = (adapter as any).findButtonInsertionPoint();
+      assert(pt !== null, 'findButtonInsertionPoint must succeed on /apps/<id>');
+      assert(pt.container === buttonsRow, 'Insertion container must be ms-code-assistant-chat .buttons-row');
+      assert(pt.tier === 'primary', `Expected primary tier, got ${pt.tier}`);
+
+      await adapter.activate();
+      await waitFor(() => document.querySelectorAll('#mcp-button-wrapper').length === 1, 1500, 'MCP button should be injected on /apps/<id>');
+      const wrappers = document.querySelectorAll<HTMLElement>('#mcp-button-wrapper');
+      assert(wrappers.length === 1, `Expected 1 wrapper, got ${wrappers.length}`);
+      assert(wrappers[0].parentElement === buttonsRow, 'Wrapper must be inside ms-code-assistant-chat .buttons-row');
+      assert(isElementVisible(wrappers[0]), 'Wrapper must be visible on /apps/<id>');
+    } finally {
+      await adapter.cleanup();
+    }
+  });
+
+  // Issue #19 Test 7: Multi-account /u/<n> path matching in isSupported()
+  await runTest('Issue #19: Multi-account isSupported() supports /u/<n> prefixes and rejects /u/<n>/apikey', async () => {
+    const adapter = setupStoresAndAdapter();
+    const supportedPaths = [
+      '/prompts/new_chat',
+      '/u/1/prompts/new_chat',
+      '/u/1/app/prompts/new_chat',
+      '/u/1/',
+      '/u/1',
+      '/u/1/apps?foo=1',
+    ];
+    for (const p of supportedPaths) {
+      window.__setMockPath(p);
+      assert(adapter.isSupported() === true, `Expected isSupported() === true for ${p}`);
+    }
+
+    const unsupportedPaths = ['/u/1/apikey', '/apikey', '/u/1/settings'];
+    for (const p of unsupportedPaths) {
+      window.__setMockPath(p);
+      assert(adapter.isSupported() === false, `Expected isSupported() === false for ${p}`);
+    }
+  });
+
+  // Issue #19 Test 8: display:contents Angular custom elements & immediate cleanup after activate/onPageChanged leaves no residue
+  await runTest('Issue #19: display:contents custom elements stay visible for insertion and immediate cleanup leaves no residue', async () => {
+    window.__setMockPath('/apps/display-contents-ws');
+    document.body.innerHTML = '';
+
+    const chatHost = document.createElement('ms-code-assistant-chat');
+    chatHost.style.display = 'contents';
+    const buttonsRow = document.createElement('div');
+    buttonsRow.className = 'buttons-row';
+    const msRun = document.createElement('ms-run-button');
+    msRun.style.display = 'contents';
+    const runBtn = document.createElement('button');
+    runBtn.type = 'submit';
+    runBtn.setAttribute('aria-label', 'Run');
+    runBtn.textContent = 'Run';
+    msRun.appendChild(runBtn);
+    buttonsRow.appendChild(msRun);
+    chatHost.appendChild(buttonsRow);
+    document.body.appendChild(chatHost);
+
+    const adapter = setupStoresAndAdapter();
+    try {
+      assert(isElementVisible(chatHost), 'display:contents ms-code-assistant-chat must be considered visible');
+      assert(isElementVisible(msRun), 'display:contents ms-run-button must be considered visible');
+
+      const pt = (adapter as any).findButtonInsertionPoint();
+      assert(pt !== null, 'findButtonInsertionPoint must succeed when composer root has display:contents');
+      assert(pt.container === buttonsRow, 'Insertion point should target .buttons-row inside display:contents root');
+      assert(pt.tier === 'primary', `Expected primary tier, got ${pt.tier}`);
+
+      // Hidden ancestor of display:contents element must still report invisible
+      const hiddenWrap = document.createElement('div');
+      hiddenWrap.style.display = 'none';
+      const hiddenContents = document.createElement('ms-prompt-box');
+      hiddenContents.style.display = 'contents';
+      hiddenWrap.appendChild(hiddenContents);
+      document.body.appendChild(hiddenWrap);
+      assert(!isElementVisible(hiddenContents), 'display:contents inside display:none ancestor must be invisible');
+
+      // Activate, schedule onPageChanged timers, and immediately cleanup -> must leave zero nodes and never resurrect
+      await adapter.activate();
+      adapter.onPageChanged?.('https://aistudio.google.com/apps/display-contents-ws', 'https://aistudio.google.com/prompts/new_chat');
+      await adapter.cleanup();
+      assert(document.querySelectorAll('#mcp-button-wrapper, #mcp-popover-container').length === 0, 'Immediate cleanup must remove all MCP nodes');
+
+      await sleep(220);
+      assert(document.querySelectorAll('#mcp-button-wrapper, #mcp-popover-container').length === 0, 'Cleaned-up adapter must not resurrect MCP nodes');
+    } finally {
+      await adapter.cleanup();
+    }
   });
 
   Date.now = realDateNow;

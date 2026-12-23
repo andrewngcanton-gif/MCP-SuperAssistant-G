@@ -46,6 +46,101 @@ import {
 
 const logger = createLogger('AIStudioAdapter');
 
+const AI_STUDIO_COMPOSER_ROOT_SELECTOR =
+  'ms-prompt-box, .prompt-box-container, ms-prompt-input-wrapper, .prompt-input-wrapper, ms-code-assistant-chat, ms-applet-generator-form';
+
+const EXCLUDED_CANDIDATE_ANCESTOR_SELECTOR =
+  '#mcp-button-wrapper, #mcp-popover-container, .monaco-editor';
+
+type InsertionTier = 'primary' | 'fallback';
+
+interface ButtonInsertionPoint {
+  container: Element;
+  insertAfter: Element | null;
+  tier: InsertionTier;
+}
+
+export const isExcludedCandidate = (el: Element): boolean => {
+  return Boolean(el.closest(EXCLUDED_CANDIDATE_ANCESTOR_SELECTOR));
+};
+
+export const isElementVisible = (
+  el: Element | null,
+  options?: { requireLayoutBox?: boolean; excludeOwnAndMonaco?: boolean },
+): boolean => {
+  if (!el || !el.isConnected) return false;
+  if (options?.excludeOwnAndMonaco && isExcludedCandidate(el)) return false;
+  if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+
+  const selfStyle = window.getComputedStyle(el);
+  if (selfStyle.display === 'none' || parseFloat(selfStyle.opacity) === 0) {
+    return false;
+  }
+  if (selfStyle.visibility === 'hidden' || selfStyle.visibility === 'collapse') {
+    return false;
+  }
+
+  // Per CSSOM-View, checkVisibility() returns false for `display: contents` because it generates
+  // no box of its own even when its descendants are visible. Skip checkVisibility() on the element
+  // itself for `display: contents` and rely on ancestor display/opacity + own visibility checks.
+  if (selfStyle.display !== 'contents') {
+    const elWithCheck = el as Element & {
+      checkVisibility?: (opts?: { visibilityProperty?: boolean; opacityProperty?: boolean }) => boolean;
+    };
+    if (typeof elWithCheck.checkVisibility === 'function') {
+      try {
+        if (!elWithCheck.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+          return false;
+        }
+      } catch {
+        try {
+          if (!elWithCheck.checkVisibility()) {
+            return false;
+          }
+        } catch {
+          // Fall through to computed style checks
+        }
+      }
+    }
+  }
+
+  let cur: Element | null = el.parentElement;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || parseFloat(style.opacity) === 0) {
+      return false;
+    }
+    cur = cur.parentElement;
+  }
+
+  if (options?.requireLayoutBox && el.getClientRects().length === 0) {
+    return false;
+  }
+
+  return true;
+};
+
+const isVisibleCandidate = (
+  el: Element | null,
+  options?: { requireLayoutBox?: boolean },
+): boolean => {
+  if (!el) return false;
+  return isElementVisible(el, { ...options, excludeOwnAndMonaco: true });
+};
+
+const isVisibleControlCandidate = (el: Element | null): boolean => {
+  if (!el) return false;
+  if (isVisibleCandidate(el, { requireLayoutBox: true })) return true;
+  // Custom elements such as ms-run-button / ms-add-media-button may wrap a visible <button>
+  if (el.tagName.includes('-') && isVisibleCandidate(el)) {
+    const innerBtn = el.querySelector('button');
+    if (innerBtn && isVisibleCandidate(innerBtn, { requireLayoutBox: true })) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export class AIStudioAdapter extends BaseAdapterPlugin {
   readonly name = 'AIStudioAdapter';
   readonly version = '2.0.0'; // Incremented for new architecture
@@ -74,8 +169,13 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
 
   // State management integration
   private mcpPopoverContainer: HTMLElement | null = null;
+  private mcpPopoverRoot: { unmount: () => void } | null = null;
+  private popoverRenderSeq = 0;
   private mutationObserver: MutationObserver | null = null;
-  private popoverCheckInterval: NodeJS.Timeout | null = null;
+  private ancestorObserver: MutationObserver | null = null;
+  private observedAncestors: Element[] = [];
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private sidebarRestoreTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Setup state tracking
   private storeEventListenersSetup: boolean = false;
@@ -180,12 +280,6 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     if (this.urlCheckInterval) {
       clearInterval(this.urlCheckInterval);
       this.urlCheckInterval = null;
-    }
-
-    // Clear popover check interval
-    if (this.popoverCheckInterval) {
-      clearInterval(this.popoverCheckInterval);
-      this.popoverCheckInterval = null;
     }
 
     // Remove injected adapter styles
@@ -829,15 +923,18 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       return false;
     }
 
-    // Check if we're on a supported AI Studio page
-    const supportedPatterns = [
-      /^https:\/\/aistudio\.google\.com\/app\/.*/,  // App pages
-      /^https:\/\/aistudio\.google\.com\/(?:u\/\d+\/)?apps(?:\/.*)?$/,  // Build / Apps workspace pages
-      /^https:\/\/aistudio\.google\.com\/$/,        // Home page
-      /^https:\/\/aistudio\.google\.com\/prompts\/.*/  // Prompts pages
-    ];
-
-    const isSupported = supportedPatterns.some(pattern => pattern.test(currentUrl));
+    // Check if we're on a supported AI Studio page (supports optional /u/<n> multi-account prefix)
+    let pathname: string;
+    try {
+      pathname = new URL(currentUrl).pathname;
+    } catch {
+      this.context.logger.debug(`Invalid URL for AI Studio adapter: ${currentUrl}`);
+      return false;
+    }
+    const strippedAccountPath = pathname.replace(/^\/u\/\d+(?=\/|$)/, '');
+    const normalizedPath = strippedAccountPath.replace(/\/+$/, '') || '/';
+    const isSupported =
+      normalizedPath === '/' || /^\/(?:app|apps|prompts)(?:\/|$)/.test(normalizedPath);
 
     if (isSupported) {
       this.context.logger.debug(`AI Studio adapter supports current page: ${currentUrl}`);
@@ -919,122 +1016,198 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
 
     this.context.logger.debug(`Setting up DOM observers for AI Studio adapter instance #${this.instanceId}`);
 
-    // Set up mutation observer to detect page changes and re-inject UI if needed
-    this.mutationObserver = new MutationObserver((mutations) => {
-      let shouldReinject = false;
+    // Main observer: watch structural DOM changes only (never global attribute observation on document.body)
+    this.mutationObserver = new MutationObserver(() => {
+      this.scheduleReconcile();
+    });
 
-      mutations.forEach((mutation) => {
-        if (mutation.type === 'childList') {
-          // Check if our MCP popover was removed
-          if (!document.getElementById('mcp-popover-container')) {
-            shouldReinject = true;
-          }
-        }
+    if (document.body) {
+      this.mutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
       });
-
-      if (shouldReinject) {
-        // Only attempt re-injection if we can find an insertion point
-        const insertionPoint = this.findButtonInsertionPoint();
-        if (insertionPoint) {
-          this.context.logger.debug('MCP popover removed, attempting to re-inject');
-          this.setupUIIntegration();
-        }
-      }
-    });
-
-    // Start observing
-    this.mutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true
-    });
+    }
 
     this.domObserversSetup = true;
   }
 
+  private getAncestorChain(wrapper: HTMLElement): Element[] {
+    const chain: Element[] = [];
+    let cur: Element | null = wrapper;
+    while (cur) {
+      chain.push(cur);
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }
+    return chain;
+  }
+
+  private ensureAncestorObserver(wrapper: HTMLElement): void {
+    const chain = this.getAncestorChain(wrapper);
+    const unchanged =
+      this.ancestorObserver !== null &&
+      this.observedAncestors.length === chain.length &&
+      this.observedAncestors.every((el, idx) => el === chain[idx]);
+    if (!unchanged) {
+      this.bindAncestorObserver(wrapper);
+    }
+  }
+
+  private bindAncestorObserver(wrapper: HTMLElement | null): void {
+    if (this.ancestorObserver) {
+      this.ancestorObserver.disconnect();
+      this.ancestorObserver = null;
+    }
+    this.observedAncestors = [];
+
+    if (!wrapper || !wrapper.isConnected) return;
+
+    this.ancestorObserver = new MutationObserver(() => {
+      this.scheduleReconcile();
+    });
+
+    const chain = this.getAncestorChain(wrapper);
+    for (const cur of chain) {
+      this.ancestorObserver.observe(cur, {
+        attributes: true,
+        subtree: false,
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert'],
+      });
+    }
+    this.observedAncestors = chain;
+  }
+
+  private scheduleReconcile(delayMs: number = 100): void {
+    if (this.currentStatus !== 'active') return;
+    if (this.reconcileTimer !== null) return;
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      if (this.currentStatus !== 'active') return;
+      this.reconcileMCPButton();
+    }, delayMs);
+  }
+
+  private placeMCPButtonWrapper(wrapper: HTMLElement, insertionPoint: ButtonInsertionPoint): void {
+    const { container, insertAfter, tier } = insertionPoint;
+    if (container.matches('.actions-container')) {
+      wrapper.style.display = 'inline-flex';
+      wrapper.style.alignItems = 'center';
+    } else {
+      wrapper.style.removeProperty('display');
+      wrapper.style.removeProperty('align-items');
+    }
+    wrapper.dataset.mcpInsertionTier = tier;
+
+    if (insertAfter && insertAfter.parentNode === container && insertAfter !== wrapper) {
+      if (wrapper.parentNode !== container || wrapper.previousElementSibling !== insertAfter) {
+        container.insertBefore(wrapper, insertAfter.nextSibling);
+      }
+    } else if (wrapper.parentNode !== container) {
+      container.appendChild(wrapper);
+    }
+  }
+
+  private teardownMCPButton(): void {
+    this.popoverRenderSeq++;
+    if (this.mcpPopoverRoot) {
+      try {
+        this.mcpPopoverRoot.unmount();
+      } catch (error) {
+        this.context?.logger.warn('Failed to unmount MCP popover root:', error);
+      }
+      this.mcpPopoverRoot = null;
+    }
+    if (this.ancestorObserver) {
+      this.ancestorObserver.disconnect();
+      this.ancestorObserver = null;
+    }
+    this.observedAncestors = [];
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.sidebarRestoreTimer !== null) {
+      clearTimeout(this.sidebarRestoreTimer);
+      this.sidebarRestoreTimer = null;
+    }
+    document.querySelectorAll('#mcp-button-wrapper, #mcp-popover-container').forEach(el => el.remove());
+    this.mcpPopoverContainer = null;
+  }
+
+  private reconcileMCPButton(): void {
+    // 1. Normalize duplicate or orphaned MCP UI nodes
+    // Note: MCPPopover renders an inner <div id="mcp-popover-container"> inside the direct-child mount container.
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('#mcp-button-wrapper'));
+    const popovers = Array.from(document.querySelectorAll<HTMLElement>('#mcp-popover-container'));
+    const primaryWrapper = wrappers.length === 1 ? wrappers[0] : null;
+    const hasOrphanPopover = popovers.some(p => !primaryWrapper || !primaryWrapper.contains(p));
+    const directMountContainers = primaryWrapper
+      ? Array.from(primaryWrapper.querySelectorAll<HTMLElement>(':scope > #mcp-popover-container'))
+      : [];
+    const hasDuplicatesOrOrphans =
+      wrappers.length > 1 ||
+      hasOrphanPopover ||
+      directMountContainers.length > 1;
+
+    if (hasDuplicatesOrOrphans) {
+      this.teardownMCPButton();
+    }
+
+    // 2. If wrapper is missing, disconnected, or missing its direct-child popover mount container -> clean & inject
+    const wrapper = document.getElementById('mcp-button-wrapper') as HTMLElement | null;
+    const popover = wrapper?.querySelector<HTMLElement>(':scope > #mcp-popover-container') ?? null;
+    if (!wrapper || !wrapper.isConnected || !popover) {
+      if (wrapper || popover || this.mcpPopoverRoot || this.mcpPopoverContainer) {
+        this.teardownMCPButton();
+      }
+      const insertionPoint = this.findButtonInsertionPoint();
+      if (insertionPoint) {
+        this.injectMCPPopover(insertionPoint);
+      }
+      return;
+    }
+
+    // 3. Wrapper is intact and visible (check wrapper + ancestor chain, not display:contents popover)
+    if (isElementVisible(wrapper)) {
+      const currentTier = wrapper.dataset.mcpInsertionTier;
+      if (currentTier === 'primary') {
+        this.ensureAncestorObserver(wrapper);
+        return;
+      }
+
+      // Fallback tier: upgrade to primary if a visible primary insertion point is now available
+      const primaryInsertion = this.findButtonInsertionPoint({ primaryOnly: true });
+      if (primaryInsertion) {
+        this.placeMCPButtonWrapper(wrapper, primaryInsertion);
+        this.bindAncestorObserver(wrapper);
+        return;
+      }
+
+      this.ensureAncestorObserver(wrapper);
+      return;
+    }
+
+    // 4. Wrapper is intact but currently hidden (ancestor chain hidden): migrate if another visible target exists
+    const newInsertion = this.findButtonInsertionPoint();
+    if (newInsertion) {
+      this.placeMCPButtonWrapper(wrapper, newInsertion);
+      this.bindAncestorObserver(wrapper);
+      return;
+    }
+
+    // No visible container currently exists (e.g. transient Angular transition): keep wrapper & ancestorObserver
+    this.ensureAncestorObserver(wrapper);
+  }
+
   private setupUIIntegration(): void {
-    // Allow multiple calls for UI integration (for re-injection after page changes)
-    // but log it for debugging
     if (this.uiIntegrationSetup) {
-      this.context.logger.debug(`UI integration already set up for instance #${this.instanceId}, re-injecting for page changes`);
+      this.context.logger.debug(`UI integration already set up for instance #${this.instanceId}, reconciling for page changes`);
     } else {
       this.context.logger.debug(`Setting up UI integration for AI Studio adapter instance #${this.instanceId}`);
       this.uiIntegrationSetup = true;
     }
 
-    // Wait for page to be ready, then inject MCP popover
-    this.waitForPageReady().then(() => {
-      this.injectMCPPopoverWithRetry();
-    }).catch((error) => {
-      this.context.logger.warn('Failed to wait for page ready:', error);
-      // Don't retry if we can't find insertion point
-    });
-
-    // Set up periodic check to ensure popover stays injected
-    // this.setupPeriodicPopoverCheck();
-  }
-
-  private async waitForPageReady(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      let attempts = 0;
-      const maxAttempts = 5; // Maximum 10 seconds (20 * 500ms)
-
-      const checkReady = () => {
-        attempts++;
-        const insertionPoint = this.findButtonInsertionPoint();
-        if (insertionPoint) {
-          this.context.logger.debug('Page ready for MCP popover injection');
-          resolve();
-        } else if (attempts >= maxAttempts) {
-          this.context.logger.warn('Page ready check timed out - no insertion point found');
-          reject(new Error('No insertion point found after maximum attempts'));
-        } else {
-          setTimeout(checkReady, 500);
-        }
-      };
-      setTimeout(checkReady, 100);
-    });
-  }
-
-  private injectMCPPopoverWithRetry(maxRetries: number = 5): void {
-    const attemptInjection = (attempt: number) => {
-      this.context.logger.debug(`Attempting MCP popover injection (attempt ${attempt}/${maxRetries})`);
-
-      // Check if popover already exists
-      if (document.getElementById('mcp-button-wrapper') || document.getElementById('mcp-popover-container')) {
-        this.context.logger.debug('MCP popover already exists');
-        return;
-      }
-
-      // Find insertion point
-      const insertionPoint = this.findButtonInsertionPoint();
-      if (insertionPoint) {
-        this.injectMCPPopover(insertionPoint);
-      } else if (attempt < maxRetries) {
-        // Retry after delay
-        this.context.logger.debug(`Insertion point not found, retrying in 1 second (attempt ${attempt}/${maxRetries})`);
-        setTimeout(() => attemptInjection(attempt + 1), 1000);
-      } else {
-        this.context.logger.warn('Failed to inject MCP popover after maximum retries');
-      }
-    };
-
-    attemptInjection(1);
-  }
-
-  private setupPeriodicPopoverCheck(): void {
-    // Check every 5 seconds if the popover is still there
-    if (!this.popoverCheckInterval) {
-      this.popoverCheckInterval = setInterval(() => {
-        if (!document.getElementById('mcp-popover-container')) {
-          // Only attempt re-injection if we can find an insertion point
-          const insertionPoint = this.findButtonInsertionPoint();
-          if (insertionPoint) {
-            this.context.logger.debug('MCP popover missing, attempting to re-inject');
-            this.injectMCPPopoverWithRetry(3); // Fewer retries for periodic checks
-          }
-        }
-      }, 5000);
-    }
+    this.reconcileMCPButton();
   }
 
   private cleanupDOMObservers(): void {
@@ -1044,24 +1217,24 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
     }
+    if (this.ancestorObserver) {
+      this.ancestorObserver.disconnect();
+      this.ancestorObserver = null;
+    }
+    this.observedAncestors = [];
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.sidebarRestoreTimer !== null) {
+      clearTimeout(this.sidebarRestoreTimer);
+      this.sidebarRestoreTimer = null;
+    }
   }
 
   private cleanupUIIntegration(): void {
     this.context.logger.debug('Cleaning up UI integration for AI Studio adapter');
-
-    // Remove MCP button wrapper and popover if they exist
-    const buttonWrapper = document.getElementById('mcp-button-wrapper');
-    if (buttonWrapper) {
-      buttonWrapper.remove();
-    }
-
-    // Also remove the popover container directly if it somehow exists standalone
-    const popoverContainer = document.getElementById('mcp-popover-container');
-    if (popoverContainer) {
-      popoverContainer.remove();
-    }
-
-    this.mcpPopoverContainer = null;
+    this.teardownMCPButton();
   }
 
   private handleToolExecutionCompleted(data: any): void {
@@ -1083,57 +1256,110 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
   }
 
   /**
-   * Find the Run button using multiple strategies for resilience against UI changes.
-   * Returns the Run button element if found, null otherwise.
+   * Resolve visible whitelisted AI Studio composer roots.
+   * Prioritizes roots containing the visible chat input or Run control,
+   * while still falling back to all visible whitelisted roots on the page.
    */
-  private findRunButton(): Element | null {
-    // Strategy 1: Find by custom element tag name (most reliable for Angular components)
-    const msRunButton = document.querySelector('ms-run-button');
+  private getVisibleComposerRoots(): Element[] {
+    const ordered: Element[] = [];
+    const seen = new Set<Element>();
+    const addRoot = (el: Element | null) => {
+      if (!el || seen.has(el) || !isVisibleCandidate(el)) return;
+      seen.add(el);
+      ordered.push(el);
+    };
+
+    const allVisibleRoots = Array.from(document.querySelectorAll(AI_STUDIO_COMPOSER_ROOT_SELECTOR)).filter(el =>
+      isVisibleCandidate(el),
+    );
+
+    const chatInput = findChatInputElement();
+    if (chatInput) {
+      let ancestor: Element | null = chatInput.closest(AI_STUDIO_COMPOSER_ROOT_SELECTOR);
+      while (ancestor) {
+        addRoot(ancestor);
+        ancestor = ancestor.parentElement?.closest(AI_STUDIO_COMPOSER_ROOT_SELECTOR) ?? null;
+      }
+    }
+
+    if (allVisibleRoots.length > 0) {
+      const runMatch = this.findRunButton(allVisibleRoots);
+      if (runMatch) {
+        addRoot(runMatch.root);
+      }
+    }
+
+    for (const root of allVisibleRoots) {
+      addRoot(root);
+    }
+
+    return ordered;
+  }
+
+  /**
+   * Find the Run button within visible whitelisted composer roots.
+   * Iterates strategy tiers in priority order without collapsing them into a single selector.
+   */
+  private findRunButton(roots: Element[]): { button: Element; root: Element } | null {
+    if (roots.length === 0) return null;
+
+    const findInRoots = (selector: string, predicate?: (el: Element) => boolean): { button: Element; root: Element } | null => {
+      for (const root of roots) {
+        for (const el of root.querySelectorAll(selector)) {
+          if (!isVisibleControlCandidate(el)) continue;
+          if (predicate && !predicate(el)) continue;
+          return { button: el, root };
+        }
+      }
+      return null;
+    };
+
+    // Strategy 1: Custom element tag name
+    const msRunButton = findInRoots('ms-run-button');
     if (msRunButton) {
       this.context.logger.debug('Found Run button via ms-run-button element');
       return msRunButton;
     }
 
-    // Strategy 2: Find by aria-label attribute (accessibility-based, very stable)
-    const ariaLabelButton = document.querySelector('button[aria-label="Run"]');
+    // Strategy 2: aria-label="Run"
+    const ariaLabelButton = findInRoots('button[aria-label="Run"]');
     if (ariaLabelButton) {
       this.context.logger.debug('Found Run button via aria-label');
       return ariaLabelButton;
     }
 
-    // Strategy 3: Find by type="submit" with aria-label (Jan 2026 structure)
-    const submitButtonWithAria = document.querySelector('button[type="submit"][aria-label="Run"]');
+    // Strategy 3: type="submit" with aria-label="Run"
+    const submitButtonWithAria = findInRoots('button[type="submit"][aria-label="Run"]');
     if (submitButtonWithAria) {
       this.context.logger.debug('Found Run button via type="submit" with aria-label="Run"');
       return submitButtonWithAria;
     }
 
-    // Strategy 4: Find by type="submit" (Run buttons are typically submit buttons)
-    const submitButton = document.querySelector('button[type="submit"]');
+    // Strategy 4: type="submit" containing Run text
+    const submitButton = findInRoots('button[type="submit"]', el => {
+      const text = el.textContent?.trim().toLowerCase();
+      return Boolean(text && text.includes('run'));
+    });
     if (submitButton) {
-      const text = submitButton.textContent?.trim().toLowerCase();
-      if (text?.includes('run')) {
-        this.context.logger.debug('Found Run button via type="submit" with Run text');
-        return submitButton;
-      }
+      this.context.logger.debug('Found Run button via type="submit" with Run text');
+      return submitButton;
     }
 
-    // Strategy 5: Find by jslog attribute pattern (Google's internal logging)
-    const jslogButton = document.querySelector('button[jslog*="225921"]');
+    // Strategy 5: jslog attribute pattern
+    const jslogButton = findInRoots('button[jslog*="225921"]');
     if (jslogButton) {
       this.context.logger.debug('Found Run button via jslog attribute');
       return jslogButton;
     }
 
-    // Strategy 6: Find by text content - look for buttons containing "Run"
-    const allButtons = Array.from(document.querySelectorAll('button'));
-    for (const button of allButtons) {
-      const text = button.textContent?.trim();
-      // Match buttons that have "Run" as primary text (not just containing it)
-      if (text && /^Run\b/i.test(text)) {
-        this.context.logger.debug('Found Run button via text content match');
-        return button;
-      }
+    // Strategy 6: button text starting with "Run"
+    const textButton = findInRoots('button', el => {
+      const text = el.textContent?.trim();
+      return Boolean(text && /^Run\b/i.test(text));
+    });
+    if (textButton) {
+      this.context.logger.debug('Found Run button via text content match');
+      return textButton;
     }
 
     this.context.logger.debug('Could not find Run button with any strategy');
@@ -1141,51 +1367,65 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
   }
 
   /**
-   * Find the Add Media button using multiple strategies.
-   * Returns the Add Media button element if found, null otherwise.
+   * Find a visible Add Media button within the given scope.
    */
-  private findAddMediaButton(): Element | null {
-    // Strategy 1: Find by custom element tag name
-    const msAddMediaButton = document.querySelector('ms-add-media-button');
+  private findAddMediaButton(scope: ParentNode): Element | null {
+    const findBySelector = (selector: string): Element | null => {
+      for (const el of scope.querySelectorAll(selector)) {
+        if (isVisibleControlCandidate(el)) return el;
+      }
+      return null;
+    };
+
+    // Strategy 1: Custom element tag name
+    const msAddMediaButton = findBySelector('ms-add-media-button');
     if (msAddMediaButton) {
       this.context.logger.debug('Found Add Media button via ms-add-media-button element');
       return msAddMediaButton;
     }
 
-    // Strategy 2: Find by data-test-id attribute (Jan 2026 structure)
-    const dataTestButton = document.querySelector('[data-test-id="add-media-button"]');
+    // Strategy 2: data-test-id attribute
+    const dataTestButton = findBySelector('[data-test-id="add-media-button"]');
     if (dataTestButton) {
       this.context.logger.debug('Found Add Media button via data-test-id');
       return dataTestButton;
     }
 
-    // Strategy 3: Find by aria-label (Jan 2026: "Insert images, videos, audio, or files")
-    const ariaLabelButton = document.querySelector(
-      'button[aria-label="Insert images, videos, audio, or files"], button[aria-label*="Insert images"], button[aria-label*="add media"]'
-    );
-    if (ariaLabelButton) {
-      this.context.logger.debug('Found Add Media button via aria-label');
-      return ariaLabelButton;
+    // Strategy 3: aria-label tiers
+    const ariaSelectors = [
+      'button[aria-label="Insert images, videos, audio, or files"]',
+      'button[aria-label*="Insert images"]',
+      'button[aria-label*="add media"]',
+    ];
+    for (const selector of ariaSelectors) {
+      const btn = findBySelector(selector);
+      if (btn) {
+        this.context.logger.debug('Found Add Media button via aria-label');
+        return btn;
+      }
     }
 
-    // Strategy 4: Find by iconname="add_circle" (Jan 2026 structure)
-    const addCircleButton = document.querySelector('button[iconname="add_circle"]');
-    if (addCircleButton) {
+    // Strategy 4: iconname="add_circle"
+    for (const addCircleButton of scope.querySelectorAll('button[iconname="add_circle"]')) {
+      if (!isVisibleControlCandidate(addCircleButton)) continue;
+      const host = addCircleButton.closest('ms-add-media-button');
+      const candidate = host && isVisibleCandidate(host) ? host : addCircleButton;
       this.context.logger.debug('Found Add Media button via iconname="add_circle"');
-      return addCircleButton.closest('ms-add-media-button') || addCircleButton;
+      return candidate;
     }
 
-    // Strategy 5: Find by icon name (note_add icon for legacy)
-    const noteAddIcon = document.querySelector('[iconname="note_add"], .material-symbols-outlined');
-    if (noteAddIcon) {
-      const iconText = noteAddIcon.textContent?.trim();
-      if (iconText === 'note_add' || iconText === 'add_circle') {
-        // Get the parent button
-        const button = noteAddIcon.closest('button');
-        if (button) {
-          this.context.logger.debug('Found Add Media button via icon');
-          return button.closest('ms-add-media-button') || button;
-        }
+    // Strategy 5: legacy icon name
+    const iconSelectors = ['[iconname="note_add"]', '.material-symbols-outlined'];
+    for (const selector of iconSelectors) {
+      for (const icon of scope.querySelectorAll(selector)) {
+        const iconText = icon.textContent?.trim();
+        if (iconText !== 'note_add' && iconText !== 'add_circle') continue;
+        const button = icon.closest('button');
+        if (!button || !isVisibleControlCandidate(button)) continue;
+        const host = button.closest('ms-add-media-button');
+        const candidate = host && isVisibleCandidate(host) ? host : button;
+        this.context.logger.debug('Found Add Media button via icon');
+        return candidate;
       }
     }
 
@@ -1194,30 +1434,28 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
   }
 
   /**
-   * Find a suitable container for the MCP button near the input area.
-   * Uses the Run button's location as an anchor point.
+   * Find a suitable visible container for the MCP button bounded within composerRoot.
    */
-  private findButtonContainer(runButton: Element): Element | null {
-    // Try to find container by walking up from Run button
-    // Look for common container patterns
-
-    // Pattern 1: Direct parent with class containing "button" or "wrapper"
+  private findButtonContainer(runButton: Element, composerRoot: Element): Element | null {
     let parent = runButton.parentElement;
-    while (parent && parent !== document.body) {
-      const className = parent.className.toLowerCase();
-      if (className.includes('button-wrapper') ||
-        className.includes('buttons-row') ||
-        className.includes('button-row') ||
-        className.includes('actions')) {
+    while (parent && parent !== document.body && composerRoot.contains(parent)) {
+      const className = (typeof parent.className === 'string' ? parent.className : '').toLowerCase();
+      if (
+        (className.includes('button-wrapper') ||
+          className.includes('buttons-row') ||
+          className.includes('button-row') ||
+          className.includes('actions')) &&
+        isVisibleCandidate(parent)
+      ) {
         this.context.logger.debug(`Found container via parent traversal: ${parent.className}`);
         return parent;
       }
+      if (parent === composerRoot) break;
       parent = parent.parentElement;
     }
 
-    // Pattern 2: Sibling of Run button's parent that contains buttons
     const runButtonParent = runButton.parentElement;
-    if (runButtonParent) {
+    if (runButtonParent && composerRoot.contains(runButtonParent) && isVisibleCandidate(runButtonParent)) {
       this.context.logger.debug(`Using Run button's parent as container: ${runButtonParent.className}`);
       return runButtonParent;
     }
@@ -1225,134 +1463,181 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     return null;
   }
 
-  private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null } | null {
+  private findButtonInsertionPoint(options?: { primaryOnly?: boolean }): ButtonInsertionPoint | null {
     this.context.logger.debug('Finding button insertion point for MCP popover');
 
+    // PRIMARY 1: Apps landing route
     if (isAistudioAppsRoute()) {
       const appsInsertion = findAistudioAppsButtonInsertionPoint();
-      if (appsInsertion) {
+      if (appsInsertion && isVisibleCandidate(appsInsertion.container)) {
         this.context.logger.debug('Found AI Studio Apps landing .actions-container insertion point');
-        return appsInsertion;
+        return { ...appsInsertion, tier: 'primary' };
       }
     }
 
-    // Jan 2026 STRATEGY: Look for .buttons-row > .button-wrapper structure first
-    const buttonsRow = document.querySelector('.buttons-row');
-    if (buttonsRow) {
-      this.context.logger.debug('Found .buttons-row container (Jan 2026 structure)');
-
-      // Find the .button-wrapper that contains ms-add-media-button and ms-run-button
-      const buttonWrapper = buttonsRow.querySelector('.button-wrapper');
-      if (buttonWrapper) {
-        // Find ms-add-media-button to insert after it
-        const addMediaButton = buttonWrapper.querySelector('ms-add-media-button');
-        if (addMediaButton) {
-          this.context.logger.debug('Inserting MCP button after ms-add-media-button');
-          return { container: buttonWrapper, insertAfter: addMediaButton };
-        }
-
-        // Find ms-run-button and insert before it
-        const runButton = buttonWrapper.querySelector('ms-run-button');
-        if (runButton && runButton.previousElementSibling) {
-          this.context.logger.debug('Inserting MCP button before ms-run-button');
-          return { container: buttonWrapper, insertAfter: runButton.previousElementSibling };
-        }
-
-        return { container: buttonWrapper, insertAfter: null };
-      }
-
-      return { container: buttonsRow, insertAfter: null };
+    const composerRoots = this.getVisibleComposerRoots();
+    if (composerRoots.length === 0) {
+      this.context.logger.debug('No visible whitelisted AI Studio composer root found');
+      return null;
     }
 
-    // Jan 2026: Look inside .prompt-box-container
-    const promptBoxContainer = document.querySelector('.prompt-box-container');
-    if (promptBoxContainer) {
-      const buttonsRowInside = promptBoxContainer.querySelector('.buttons-row');
-      if (buttonsRowInside) {
-        this.context.logger.debug('Found .buttons-row inside .prompt-box-container');
-        const buttonWrapper = buttonsRowInside.querySelector('.button-wrapper');
-        if (buttonWrapper) {
-          const addMediaButton = buttonWrapper.querySelector('ms-add-media-button');
+    const getNonMcpPreviousSibling = (el: Element): Element | null => {
+      let prev = el.previousElementSibling;
+      while (prev && prev.id === 'mcp-button-wrapper') {
+        prev = prev.previousElementSibling;
+      }
+      return prev;
+    };
+
+    // PRIMARY 2: Visible .buttons-row inside a visible whitelisted composer root
+    for (const root of composerRoots) {
+      for (const buttonsRow of root.querySelectorAll('.buttons-row')) {
+        if (!isVisibleCandidate(buttonsRow)) continue;
+        this.context.logger.debug('Found visible .buttons-row inside composer root');
+
+        const visibleWrappers = Array.from(buttonsRow.querySelectorAll('.button-wrapper')).filter(w =>
+          isVisibleCandidate(w),
+        );
+        if (visibleWrappers.length > 0) {
+          const preferredWrapper =
+            visibleWrappers.find(w => {
+              for (const el of w.querySelectorAll('ms-add-media-button')) {
+                if (isVisibleControlCandidate(el)) return true;
+              }
+              for (const el of w.querySelectorAll('ms-run-button')) {
+                if (isVisibleControlCandidate(el)) return true;
+              }
+              return false;
+            }) ?? visibleWrappers[0];
+
+          const addMediaButton = Array.from(preferredWrapper.querySelectorAll('ms-add-media-button')).find(el =>
+            isVisibleControlCandidate(el),
+          );
           if (addMediaButton) {
-            return { container: buttonWrapper, insertAfter: addMediaButton };
+            this.context.logger.debug('Inserting MCP button after ms-add-media-button');
+            return { container: preferredWrapper, insertAfter: addMediaButton, tier: 'primary' };
           }
-          return { container: buttonWrapper, insertAfter: null };
+
+          const runButton = Array.from(preferredWrapper.querySelectorAll('ms-run-button')).find(el =>
+            isVisibleControlCandidate(el),
+          );
+          if (runButton) {
+            const prevSibling = getNonMcpPreviousSibling(runButton);
+            if (prevSibling) {
+              this.context.logger.debug('Inserting MCP button before ms-run-button');
+              return { container: preferredWrapper, insertAfter: prevSibling, tier: 'primary' };
+            }
+          }
+
+          return { container: preferredWrapper, insertAfter: null, tier: 'primary' };
         }
-        return { container: buttonsRowInside, insertAfter: null };
+
+        return { container: buttonsRow, insertAfter: null, tier: 'primary' };
       }
     }
 
-    // PRIMARY STRATEGY: Locate the Run button first, then find appropriate container
-    const runButton = this.findRunButton();
-    if (runButton) {
+    // PRIMARY 3: Visible Run control inside visible whitelisted composer roots
+    const runMatch = this.findRunButton(composerRoots);
+    if (runMatch) {
       this.context.logger.debug('Using Run button as anchor for insertion point');
-
-      // Find the container that holds the Run button
-      const container = this.findButtonContainer(runButton);
+      const container = this.findButtonContainer(runMatch.button, runMatch.root);
       if (container) {
-        // Try to find Add Media button to insert after it
-        const addMediaButton = this.findAddMediaButton();
+        const addMediaButton = this.findAddMediaButton(container);
         if (addMediaButton && container.contains(addMediaButton)) {
           this.context.logger.debug('Inserting MCP button after Add Media button');
-          return { container, insertAfter: addMediaButton };
+          return { container, insertAfter: addMediaButton, tier: 'primary' };
         }
 
-        // If Run button is a custom element (ms-run-button), insert before it within same container
-        if (runButton.tagName.toLowerCase() === 'ms-run-button') {
-          // Find the previous sibling to insert after
-          const prevSibling = runButton.previousElementSibling;
+        if (runMatch.button.tagName.toLowerCase() === 'ms-run-button') {
+          const prevSibling = getNonMcpPreviousSibling(runMatch.button);
           if (prevSibling) {
             this.context.logger.debug('Inserting MCP button before Run button (after previous sibling)');
-            return { container, insertAfter: prevSibling };
+            return { container, insertAfter: prevSibling, tier: 'primary' };
           }
         }
 
-        // Default: Insert at beginning of container (before Run button)
         this.context.logger.debug('Inserting MCP button at beginning of container');
-        return { container, insertAfter: null };
+        return { container, insertAfter: null, tier: 'primary' };
       }
     }
 
-    // FALLBACK 1: Legacy prompt-input-wrapper-container
-    const promptInputWrapperContainer = document.querySelector('.prompt-input-wrapper-container');
-    if (promptInputWrapperContainer) {
-      this.context.logger.debug('Found prompt input wrapper container (fallback 1 - legacy UI)');
-      const buttonWrappers = promptInputWrapperContainer.querySelectorAll('.button-wrapper');
-      if (buttonWrappers.length > 0) {
-        const buttonContainer = buttonWrappers[0].parentElement;
-        if (buttonContainer) {
-          const lastButtonWrapper = buttonWrappers[buttonWrappers.length - 1];
-          return { container: buttonContainer, insertAfter: lastButtonWrapper };
+    if (options?.primaryOnly) {
+      return null;
+    }
+
+    // FALLBACK 1: Legacy .prompt-input-wrapper-container within visible composer roots
+    for (const root of composerRoots) {
+      const candidates = root.matches('.prompt-input-wrapper-container')
+        ? [root]
+        : Array.from(root.querySelectorAll('.prompt-input-wrapper-container'));
+      for (const candidate of candidates) {
+        if (!isVisibleCandidate(candidate)) continue;
+        const buttonWrappers = Array.from(candidate.querySelectorAll('.button-wrapper')).filter(w =>
+          isVisibleCandidate(w),
+        );
+        if (buttonWrappers.length > 0) {
+          const buttonContainer = buttonWrappers[0].parentElement;
+          if (buttonContainer && root.contains(buttonContainer) && isVisibleCandidate(buttonContainer)) {
+            const lastButtonWrapper = buttonWrappers[buttonWrappers.length - 1];
+            this.context.logger.debug('Found prompt input wrapper container (fallback 1 - legacy UI)');
+            return { container: buttonContainer, insertAfter: lastButtonWrapper, tier: 'fallback' };
+          }
         }
       }
     }
 
-    // FALLBACK 2: prompt-input-wrapper
-    const promptInputWrapper = document.querySelector('.prompt-input-wrapper');
-    if (promptInputWrapper) {
-      this.context.logger.debug('Found prompt input wrapper (fallback 2)');
-      const buttonWrappers = promptInputWrapper.querySelectorAll('.button-wrapper');
-      if (buttonWrappers.length > 0) {
-        const lastButtonWrapper = buttonWrappers[buttonWrappers.length - 1];
-        return { container: promptInputWrapper, insertAfter: lastButtonWrapper };
+    // FALLBACK 2: .prompt-input-wrapper within (or matching) visible composer roots
+    for (const root of composerRoots) {
+      const candidates = root.matches('.prompt-input-wrapper')
+        ? [root]
+        : Array.from(root.querySelectorAll('.prompt-input-wrapper'));
+      for (const candidate of candidates) {
+        if (!isVisibleCandidate(candidate)) continue;
+        const buttonWrappers = Array.from(candidate.querySelectorAll('.button-wrapper')).filter(w =>
+          isVisibleCandidate(w),
+        );
+        if (buttonWrappers.length > 0) {
+          const lastButtonWrapper = buttonWrappers[buttonWrappers.length - 1];
+          this.context.logger.debug('Found prompt input wrapper (fallback 2)');
+          return { container: candidate, insertAfter: lastButtonWrapper, tier: 'fallback' };
+        }
+        this.context.logger.debug('Found prompt input wrapper (fallback 2)');
+        return { container: candidate, insertAfter: null, tier: 'fallback' };
       }
-      return { container: promptInputWrapper, insertAfter: null };
     }
 
-    // FALLBACK 3: actions-container
-    const actionsContainer = document.querySelector('footer .actions-container, .actions-container');
-    if (actionsContainer) {
-      this.context.logger.debug('Found actions container (fallback 3)');
-      return { container: actionsContainer, insertAfter: null };
+    // FALLBACK 3: .actions-container within visible composer roots
+    for (const root of composerRoots) {
+      for (const actionsContainer of root.querySelectorAll('.actions-container')) {
+        if (!isVisibleCandidate(actionsContainer)) continue;
+        this.context.logger.debug('Found actions container inside composer root (fallback 3)');
+        return { container: actionsContainer, insertAfter: null, tier: 'fallback' };
+      }
     }
 
-    // FALLBACK 4: Near any textarea (chat input)
-    const chatTextarea = document.querySelector('textarea[aria-label="Enter a prompt"], textarea.textarea, textarea[aria-label], textarea.chat-input, textarea');
-    if (chatTextarea) {
-      const inputContainer = chatTextarea.closest('.prompt-box-container') || chatTextarea.closest('form') || chatTextarea.closest('div[class*="input"]');
-      if (inputContainer) {
-        this.context.logger.debug('Found container near textarea (fallback 4)');
-        return { container: inputContainer, insertAfter: null };
+    // FALLBACK 4: Visible textarea strictly inside a visible whitelisted composer root
+    const fallbackTextareaSelectors = [
+      'textarea.textarea[placeholder^="Start typing a prompt"]',
+      'textarea.textarea[aria-label="Enter a prompt"]',
+      'textarea.textarea',
+      'textarea[aria-label]',
+      'textarea.chat-input',
+      'textarea',
+    ];
+    for (const selector of fallbackTextareaSelectors) {
+      for (const root of composerRoots) {
+        for (const ta of root.querySelectorAll(selector)) {
+          if (!isVisibleCandidate(ta, { requireLayoutBox: true })) continue;
+          const closestRoot = ta.closest(AI_STUDIO_COMPOSER_ROOT_SELECTOR);
+          const container =
+            closestRoot && root.contains(closestRoot) && isVisibleCandidate(closestRoot)
+              ? closestRoot
+              : root;
+          if (isVisibleCandidate(container)) {
+            this.context.logger.debug('Found visible composer container near textarea (fallback 4)');
+            return { container, insertAfter: null, tier: 'fallback' };
+          }
+        }
       }
     }
 
@@ -1360,7 +1645,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     return null;
   }
 
-  private injectMCPPopover(insertionPoint: { container: Element; insertAfter: Element | null }): void {
+  private injectMCPPopover(insertionPoint: ButtonInsertionPoint): void {
     this.context.logger.debug('Injecting MCP popover into AI Studio interface');
 
     try {
@@ -1383,22 +1668,12 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
       // Add the React container to the button wrapper
       buttonWrapper.appendChild(reactContainer);
 
-      // Insert at appropriate location
-      const { container, insertAfter } = insertionPoint;
-      if (container.matches('.actions-container')) {
-        buttonWrapper.style.display = 'inline-flex';
-        buttonWrapper.style.alignItems = 'center';
-      }
-      if (insertAfter && insertAfter.parentNode === container) {
-        container.insertBefore(buttonWrapper, insertAfter.nextSibling);
-        this.context.logger.debug('Inserted MCP button wrapper after specified element');
-      } else {
-        container.appendChild(buttonWrapper);
-        this.context.logger.debug('Appended MCP button wrapper to container element');
-      }
+      // Insert at appropriate location and sync inline styles + tier dataset
+      this.placeMCPButtonWrapper(buttonWrapper, insertionPoint);
 
-      // Store reference
+      // Store reference and bind ancestor visibility observer
       this.mcpPopoverContainer = reactContainer;
+      this.bindAncestorObserver(buttonWrapper);
 
       // Render the React MCP Popover using the new architecture
       this.renderMCPPopover(reactContainer);
@@ -1411,6 +1686,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
 
   private renderMCPPopover(container: HTMLElement): void {
     this.context.logger.debug('Rendering MCP popover with new architecture integration');
+    const seq = ++this.popoverRenderSeq;
 
     try {
       // Import React and ReactDOM dynamically to avoid bundling issues
@@ -1418,6 +1694,23 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
         import('react-dom/client').then(ReactDOM => {
           // Import MCPPopover component
           import('../../components/mcpPopover/mcpPopover').then(({ MCPPopover }) => {
+            if (
+              seq !== this.popoverRenderSeq ||
+              container !== this.mcpPopoverContainer ||
+              !container.isConnected
+            ) {
+              return;
+            }
+
+            if (this.mcpPopoverRoot) {
+              try {
+                this.mcpPopoverRoot.unmount();
+              } catch {
+                // Ignore unmount errors on stale root
+              }
+              this.mcpPopoverRoot = null;
+            }
+
             // Create state manager with new architecture integration
             const stateManager = this.createToggleStateManager();
 
@@ -1431,6 +1724,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
 
             // Create root and render
             const root = ReactDOM.createRoot(container);
+            this.mcpPopoverRoot = root;
             root.render(
               React.createElement(MCPPopover, {
                 toggleStateManager: stateManager,
@@ -1584,14 +1878,16 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
    */
   public injectMCPPopoverManually(): void {
     this.context.logger.debug('Manual MCP popover injection requested');
-    this.injectMCPPopoverWithRetry();
+    this.reconcileMCPButton();
   }
 
   /**
    * Check if MCP popover is currently injected
    */
   public isMCPPopoverInjected(): boolean {
-    return !!document.getElementById('mcp-button-wrapper') || !!document.getElementById('mcp-popover-container');
+    const wrapper = document.getElementById('mcp-button-wrapper');
+    const popover = document.getElementById('mcp-popover-container');
+    return Boolean(wrapper && wrapper.isConnected && popover && wrapper.contains(popover));
   }
 
   private emitExecutionCompleted(toolName: string, parameters: any, result: any): void {
@@ -1649,13 +1945,7 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     this.context.logger.debug('Ensuring MCP popover connection after navigation');
 
     try {
-      // Check if MCP popover is still injected
-      if (!this.isMCPPopoverInjected()) {
-        this.context.logger.debug('MCP popover missing after navigation, re-injecting');
-        this.injectMCPPopoverWithRetry(3);
-      } else {
-        this.context.logger.debug('MCP popover is still present after navigation');
-      }
+      this.reconcileMCPButton();
     } catch (error) {
       this.context.logger.error('Error ensuring MCP popover connection:', error);
     }
@@ -1671,16 +1961,19 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
     // Re-inject adapter styles after page navigation
     this.injectAIStudioButtonStyles();
 
-    // Re-check support and re-inject UI if needed
+    // Re-check support and reconcile UI if needed
+    if (this.sidebarRestoreTimer !== null) {
+      clearTimeout(this.sidebarRestoreTimer);
+      this.sidebarRestoreTimer = null;
+    }
     const stillSupported = this.isSupported();
     if (stillSupported) {
-      // Re-setup UI integration after page change
-      setTimeout(() => {
-        this.setupUIIntegration();
-      }, 1000); // Give page time to load
+      this.scheduleReconcile(100);
 
       // Check if sidebar exists and restore it if needed
-      setTimeout(() => {
+      this.sidebarRestoreTimer = setTimeout(() => {
+        this.sidebarRestoreTimer = null;
+        if (this.currentStatus !== 'active') return;
         this.checkAndRestoreSidebar();
       }, 1500); // Additional delay to ensure page is fully loaded
     } else {
@@ -1725,92 +2018,77 @@ export class AIStudioAdapter extends BaseAdapterPlugin {
 
 
 export const findChatInputElement = (): HTMLTextAreaElement | null => {
-  // Jan 2026 structure: Primary selector - "Start typing a prompt…" placeholder with "Enter a prompt" aria-label
-  // (placeholder text now has a trailing suffix, so match by prefix)
-  let chatInput = document.querySelector('textarea.textarea[placeholder^="Start typing a prompt"]');
+  const findVisibleTextarea = (
+    selector: string,
+    requireComposerRoot: boolean = false,
+  ): HTMLTextAreaElement | null => {
+    for (const el of document.querySelectorAll<HTMLTextAreaElement>(selector)) {
+      if (!isVisibleCandidate(el, { requireLayoutBox: true })) continue;
+      if (requireComposerRoot && !el.closest(AI_STUDIO_COMPOSER_ROOT_SELECTOR)) continue;
+      return el;
+    }
+    return null;
+  };
 
-  if (chatInput) {
-    logger.debug('Found AiStudio main input with "Start typing a prompt" placeholder');
-    return chatInput as HTMLTextAreaElement;
+  const specificSelectors: Array<{ selector: string; label: string }> = [
+    {
+      selector: 'textarea.textarea[placeholder^="Start typing a prompt"]',
+      label: '"Start typing a prompt" placeholder',
+    },
+    {
+      selector: 'textarea.textarea[aria-label="Enter a prompt"]',
+      label: '"Enter a prompt" aria-label',
+    },
+    {
+      selector: '.prompt-box-container textarea.textarea',
+      label: '.prompt-box-container textarea.textarea',
+    },
+    {
+      selector: 'textarea.textarea[placeholder="Type something"]',
+      label: '"Type something" placeholder',
+    },
+    {
+      selector: 'textarea.textarea[aria-label="Type something or pick one from prompt gallery"]',
+      label: '"Type something or pick one from prompt gallery" aria-label',
+    },
+    {
+      selector: 'textarea[placeholder="Ask follow-up"]',
+      label: '"Ask follow-up" placeholder',
+    },
+    {
+      selector: "textarea.textarea[aria-label='Type something or tab to choose an example prompt']",
+      label: '"Type something or tab to choose an example prompt" aria-label',
+    },
+    {
+      selector: "textarea.textarea[aria-label='Start typing a prompt']",
+      label: '"Start typing a prompt" aria-label',
+    },
+  ];
+
+  for (const { selector, label } of specificSelectors) {
+    // Even stable AI Studio labels can be copied by an extension modal. Keep every
+    // candidate inside a known composer root before returning it.
+    const match = findVisibleTextarea(selector, true);
+    if (match) {
+      logger.debug(`Found AiStudio input with ${label}`);
+      return match;
+    }
   }
 
-  // Jan 2026: Try by aria-label "Enter a prompt"
-  chatInput = document.querySelector('textarea.textarea[aria-label="Enter a prompt"]');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio input with "Enter a prompt" aria-label');
-    return chatInput as HTMLTextAreaElement;
+  // Generic fallbacks must stay scoped within a whitelisted AI Studio composer root
+  const genericAsk = findVisibleTextarea('textarea[placeholder*="Ask"]', true);
+  if (genericAsk) {
+    logger.debug(`Found AiStudio input with generic "Ask" in placeholder: ${genericAsk.placeholder}`);
+    return genericAsk;
   }
 
-  // Jan 2026: Look inside .prompt-box-container
-  chatInput = document.querySelector('.prompt-box-container textarea.textarea');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio input inside .prompt-box-container');
-    return chatInput as HTMLTextAreaElement;
+  const genericTextarea = findVisibleTextarea('textarea.textarea', true);
+  if (genericTextarea) {
+    logger.debug('Found AiStudio input with generic textarea.textarea selector inside composer root');
+    return genericTextarea;
   }
 
-  // Legacy: Try to find the main "Type something" input
-  chatInput = document.querySelector('textarea.textarea[placeholder="Type something"]');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio main input with "Type something" placeholder');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // Legacy: Try to find the main "Ask anything..." input
-  chatInput = document.querySelector('textarea.textarea[aria-label="Type something or pick one from prompt gallery"]');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio main input with "Type something or pick one from prompt gallery" aria-label');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // Fall back to the follow-up input if main input not found
-  chatInput = document.querySelector('textarea[placeholder="Ask follow-up"]');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio follow-up input with "Ask follow-up" placeholder');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // Try to find the input with "Type something or tab to choose an example prompt" aria-label
-  chatInput = document.querySelector(
-    "textarea.textarea[aria-label='Type something or tab to choose an example prompt']",
-  );
-
-  if (chatInput) {
-    logger.debug('Found AiStudio input with "Type something or tab to choose an example prompt" aria-label');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // Legacy: Try to find the input with "Start typing a prompt" aria-label (older format)
-  chatInput = document.querySelector("textarea.textarea[aria-label='Start typing a prompt']");
-
-  if (chatInput) {
-    logger.debug('Found AiStudio input with "Start typing a prompt" aria-label');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // If neither specific placeholder is found, try a more general approach
-  chatInput = document.querySelector('textarea[placeholder*="Ask"]');
-
-  if (chatInput) {
-    logger.debug(
-      `Found AiStudio input with generic "Ask" in placeholder: ${(chatInput as HTMLTextAreaElement).placeholder}`,
-    );
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  // Final fallback: any textarea with .textarea class
-  chatInput = document.querySelector('textarea.textarea');
-
-  if (chatInput) {
-    logger.debug('Found AiStudio input with generic textarea.textarea selector');
-    return chatInput as HTMLTextAreaElement;
-  }
-
-  logger.debug('Could not find any AiStudio chat input textarea');
+  logger.debug('Could not find any visible AiStudio chat input textarea');
   return null;
 };
 
