@@ -47,11 +47,11 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | 基础冒烟与原生合并发送 | 用一条只读工具请求验证卡片自动执行、结果自动插入并发送一次；再用 **Insert** 放入 MCP Instructions、输入草稿并用原生发送按钮或 `Enter` 发送。 | 工具执行并回传一次；手动发送时指令随草稿合并发出。 |
 | 生成中延迟发送与空白规范化 | 让工具结果在模型仍显示 **Stop**（停止生成）时完成；分别等待其结束、在等待期间编辑草稿或切换会话，以及让 Quill 编辑器重排空行/空白（并验证中文发送按钮 `发送提示` / `提交`）。 | Stop 期间不提前展开丢弃结果，待 Stop 消失后自动发出一次；编辑或切会话立即取消；Quill 空白规范化不误中止。 |
 | 流式中断卡片清理 | 让单调用卡片或多调用后续分段（`-s1`）在未闭合前中断流式输出；随后让同一调用继续输出并闭合，另跑一次真正截断作对照。 | 流停滞后卡片移除 `.spinner` 停止转圈，切换为中断提示态；恢复闭合后该卡告警与中断样式消失且不再重现，未闭合的兄弟分段保留告警，真正截断时告警保持。清理不改变执行/回传次数（按设置 1 次或 0 次）。 |
-| Compact 分层指令与按需元工具 | 在 Compact 模式下点击 **Insert** 发送首轮指令，再触发 `tool_lookup` 与 `get_tool_schema`；临时禁用某个工具后再次查询。 | 首轮 17 个 WebCodex 工具总长 < 3,070 字符、仅直出 5 个核心工具且无旧版 `json` 冲突块；`get_tool_schema` 返回单行无 `_wc` JSON；已禁用工具不会被元工具返回。 |
+| Compact 分层指令与按需元工具 | 在 Compact 模式下点击 **Insert** 发送首轮指令，再触发 `tool_lookup` 与 `get_tool_schema`；临时禁用某个工具后再次查询。 | 首轮 17 个 WebCodex 工具总长 < 3,150 字符、仅直出 5 个核心工具且无旧版 `json` 冲突块；`get_tool_schema` 返回单行无 `_wc` JSON；已禁用工具不会被元工具返回。 |
 | Issue #13 普通 MCP 索引与延迟可见性 | 在 Compact 模式下使用 16 个 filesystem 工具加 `commands.run_process`；再与 17 个 WebCodex 工具混用。另用超过 25 个普通工具验证预算分配。 | 16 个 filesystem 工具与 `commands.run_process` 共 17 个全部直出；混用时 WebCodex 保持 5 个核心工具且 filesystem 仍全部直出；超预算时普通服务器间分配稳定，并保留写入、搜索等不同操作。Tools 面板的直出/延迟计数与提示词一致，延迟工具仍启用并带角标。 |
 | 悬浮菜单与 `Remind` 轻量重插 | 悬停 MCP 按钮检查菜单项，在已有对话中点击 **Remind** 并输入草稿发送；点击 **Hide Sidebar** / **Show Sidebar** 切换侧栏。 | 菜单包含 5 项（`Insert` / `Remind` / `Attach` / `Hide Sidebar` / `Configure`，无 `Tabs`）；**Remind** 插入 < 760 字符（开启 RTK 时 < 850）的 `MCP Reminder` 芯片且可随草稿合并发出；侧栏显隐切换正常。 |
 | 历史对话刷新与失败调用防重放 | 刷新已包含历史或之前失败工具卡的 Gemini 对话；随后发起新提问（含 `/app` 首轮跳转到 `/app/<id>`）并测试流式重新生成。 | 刷新或切回旧对话时历史/失败卡片均不自动执行（仍可手动 **Run**），失败调用写入执行记录，只有当前轮次和实时流式生成的新卡片自动执行。 |
-| `run_shell` 换行与正则转义保持 | 用 `pnpm test:unit` 验证 `jsonFunctionParser.test.ts` 与 Compact 指令长度预算，并在实机观察带 `<<'EOF'` / `\r?\n` 脚本调用。 | 兜底反转义不吃掉 `\r?\n`、`\\s` 等转义，WebCodex 引导切换至单引号 heredoc/字面量替换且 Compact 首轮总长仍 `< 3,070`。 |
+| `run_shell` 换行与正则转义保持 | 用 `pnpm test:unit` 验证 `jsonFunctionParser.test.ts` 与 Compact 指令长度预算，并在实机观察带 `<<'EOF'` / `\r?\n` 脚本调用。 | 兜底反转义不吃掉 `\r?\n`、`\\s` 等转义，WebCodex 引导切换至单引号 heredoc/字面量替换且 Compact 首轮总长仍 `< 3,150`。 |
 | 同条消息多调用 JSONL 并发收尾（短/长参数） | 在 Gemini 与 AI Studio 新会话同一 `jsonl` 内并发发起 2 个调用（如 `search_project_texts` + 多文件长参数 `read_files`），让其中一个较晚完成。观察第 2 张卡闭合与结果合批回传，再展开用户消息中的 **工具结果**。 | 第 1 张卡先完成后第 2 张卡不卡转圈，完整展示参数并生成 **运行** 按钮。两张卡各自动执行一次，慢调用完成后只发送一条结果消息（不触发 60 秒阻塞）。展开后，两份输出按回传顺序各出现一次，并能对应各自的调用。 |
 | 结构化 MCP 400 与单次工具超时 | 对含 `timeout_secs` 等字段的工具触发参数校验 400，再让一个只读工具超时，随后调用一次快速工具。 | 400 结果保留原文和 `Expected input_schema`。超时结果包含工具名、等待时长和重试前检查状态的提示。服务端仅收到一次慢调用，后续快速工具正常返回。 |
 | 精简签名对象数组必填键与脚本入口选择 | 在 Compact 模式下点 **Insert** 后直调 `search_project_texts`，并让 Gemini 通过脚本工具执行只读统计。 | 首轮签名透出 `queries: {pattern}[]` 减少猜参 400；较长或含嵌套引号的脚本优先用已启用的 `run_script`，或 `run_shell` 显式 `shell:"bash"` + `<<'EOF'`（默认 PowerShell 用多行 here-string 管道给 `python -`）；不使用长/带引号的 `python -c`，无 `\vert{}` 或 `\_` 转义损坏。 |
@@ -89,6 +89,8 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | v0.3.4（Issue #11）· Gemini 新版单行胶囊 UI（React + Lexical）双架构兼容 | 旧版 Angular/Quill 与新版 React/Lexical 共用单适配器与同一组行为测试；新版 32px MCP 按钮挂入左侧 `+` 行内、芯片栏置于三列 Grid 上方；Lexical 合成粘贴防重/防跨会话泄漏/内部空白改稿保护/验证清空，并仅对胶囊 chip flush 传入自适应落地等待时限与脱敏失败诊断；轮次门禁、用户气泡防误触发、简写自愈接入统一 `geminiDom.ts`；新版用户气泡采用 React 安全非破坏性兄弟挂载折叠并支持空壳晚到、前后混排与块间正文保序。 | [Gemini 胶囊兼容 DOM]（59 项双 DOM 用例，已接入默认 `pnpm test:dom`） |
 | v0.3.5 · MCP 图片附件自动挂载与合批交付闭环（Gemini + AI Studio） | 后台与内容脚本完成 PNG/JPEG/WebP 净化及限额校验（单图 4 MiB、单次 4 张、单批 12 MiB / 8 张）；工具卡片展示缩略图、超限提示与失败项精准 Retry；支持 Gemini（Quill + 胶囊 Lexical）与 AI Studio（Playground + `/app/apps`）隐藏文件框优先 + 主世界 `MCP_DROP_FILE` ACK 回退、就绪等待、重名消歧、原生图片气泡防误折叠、关闭 `autoSubmit` 跨会话隔离及用户手动提交边界重置合并/延迟提交状态。 | [MCP 图片附件 DOM]（31 项，已接入默认 `pnpm test:dom`）、[图片净化单测]、[图片附件提取单测]、[图片权限单测]、[图片批次状态单测]、[图片气泡守卫单测]、[拖拽桥接单测] |
 | v0.3.5（Issue #19）· AI Studio 按钮注入第三方扩展隔离、双层自愈与多账号路径 | 插入点与 `findChatInputElement()` 严格限定在可见 AI Studio composer 根白名单（兼容 `display: contents` 自定义元素与 `/apps/<id>` `ms-code-assistant-chat .buttons-row`，移除任意 `<form>` / 裸 `textarea` 兜底）；主 `childList` + 祖先链属性双层 observer 合并 reconcile 支持 fallback→primary 迁移、临时隐藏保留恢复、旧容器隐藏后迁至新可见容器、React Root `unmount` + `popoverRenderSeq` 竞态防护及 `sidebarRestoreTimer` 清理；`isSupported()` 支持 `/u/<n>/` 多账号前缀归一化。 | [Playground DOM] 中的 9 项 `Issue #19:` 用例（`aistudio.test.ts` 共 32 项） |
+| v0.3.6（Issue #9）· 自定义指令多预设保存与切换 | 后台串行语义操作（`set-enabled` / `select-preset` / `create-preset` / `update-preset` / `delete-preset` / `import-presets`，移除旧同步 `edit` 写入桥）、全版本排序（含 `revision: 0 < 1` 拒收）、分层容量守卫（仅增容操作校验，512 KiB 纯文本 / 单套 JSON 可导出上限 / 4 MiB 整包，v1 历史长正文无损升级）、`useUIStore` 只读投影与 `localStorage` 零泄漏；侧栏支持最多 50 套预设内联增删改切、删除激活项回退 `remaining[0]` 且保留总开关、编辑草稿跨标签防丢及另存恢复、单套（v1 兼容）与全量（v2 合并/覆盖）导入导出。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测]、[自定义指令管理 DOM]（7 项）、`packages/shared/tests/i18n.test.ts` |
+| v0.3.6 · WebCodex 图片附件配额提示规则 | `buildWebCodexFileEditGuidance()` 仅在 `call_runtime_tool` 启用时动态注入 `<=4 imgs/result`、`<=8 imgs & 12MiB/turn; split across turns` 与 `>4MiB` 先经 `run_shell` 裁剪/缩放规则，覆盖 `run_shell` × `read_files` 4 种组合（动态工具名、无硬编码前缀、非 WebCodex 不受影响）；Gemini Compact 预算精确上调 +74 字符（`< 3,150`，v0.5.0 60s `< 3,260`，默认宿主维持 `< 3,070`）。 | [提示词单测] 中的 `buildWebCodexFileEditGuidance emits dynamic image inspection and quota rule`、`3150 char budget` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
@@ -135,6 +137,19 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.6（2026-12-24）
+
+- 隔离 worktree：`D:\winProjects\.webcodex-worktrees\mcp-superassistant-g-custom-instructions-presets`（分支 `feat/custom-instructions-presets`，基线 `origin/custom` `ffb3d36` / `v0.3.5`，合入 Issue #9 自定义指令多预设管理与 WebCodex 图片附件配额提示规则）。
+- 本机构建与自动化回归验证（Windows 11，版本 `0.3.6` / `v0.3.6`）：
+  - 构建与类型检查：`pnpm build` **13/13** 通过（`dist/manifest.json` 版本 `0.3.6`、`version_name` 为 `v0.3.6`，`dist/THIRD_PARTY_NOTICES.txt` 覆盖 22 个运行时依赖包并包含 `tree/v0.3.6` 链接）；`pnpm type-check` **11/11** 通过。
+  - 单元测试：`pnpm test:unit` **246 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例），完整覆盖 `customInstructionsStorage.test.ts`、`customInstructionsStorePersistence.test.ts`、`customInstructionsCrossContext.test.ts`、`instructionGeneratorCompact.test.ts`、`i18n.test.ts` 与 `generate-third-party-notices.test.ts`。
+  - 无头 Chrome DOM 集成测试：`pnpm test:dom` 11 个套件共 **286 / 286 全部通过**（`aistudio.test.ts` 32/32、`aistudio-apps.test.ts` 18/18、`gemini.test.ts` 104/104、`gemini-navigation.test.ts` 2/2、`gemini-capsule-compat.test.ts` 59/59、`chatgpt.test.ts` 11/11、`mcp-error-propagation.test.ts` 11/11、`available-tools.test.tsx` 10/10、`instruction-manager.test.tsx` 7/7、`hybrid-closed-loop.test.ts` 1/1、`mcp-image-attachments.test.ts` 31/31）。
+- 实机 Chrome 网页验证（Windows 11 Chrome + 本地 WebCodex，加载本次构建 `dist/`）：
+  - **多套自定义指令预设（Gemini + AI Studio 双标签页）**：完成新建预设自动进入编辑态、一键切换生效、关闭总开关不注入、中文界面默认名防重名、跨标签同步、编辑期未保存草稿不污染「直接插入」与跨标签删除后「另存为新预设」救回、单套/全量导入导出（含内联合并/覆盖确认）以及扩展原地重载持久化验收，全部通过。
+  - **WebCodex 图片附件配额提示规则（Gemini + AI Studio）**：通过规则问答（Prompt 2A，10 张含 6 MiB 大图场景模型准确规划 `<=4 imgs/result`、`<=8 imgs & 12MiB/turn` 跨轮拆分与 `>4 MiB` 先经 `run_shell` 缩放）及端到端真工具实战（Prompt 2B，临时目录生成 6 张小 PNG + 1 张 `5.20 MiB` 大 PNG，模型先将大图缩放至 `503.89 KB` 再分 `4 + 3` 两轮调用 `inspect_project_artifact(action:"image")` 准确识别全部 7 张图数字并清理临时文件），外加实际任务回归测试均通过。
+- 尚未实测范围：
+  - 推送后的云端 CI（`macos-verify`、`ubuntu-verify`、`windows-launcher-verify` 与 `publish-release` 将随 `v0.3.6` 标签自动执行）、Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.3.5（2026-12-23）
 

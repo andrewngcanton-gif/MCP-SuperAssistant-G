@@ -148,7 +148,7 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 - **Automatic MCP image attachments on Gemini & AI Studio.** Previews PNG / JPEG / WebP image results on tool cards and attaches them straight into the native composer with targeted retry—no base64 dumps and no broken image bubbles (Gemini & AI Studio only; verified image headers; ≤ 4 MiB/image, ≤ 4/result, ≤ 12 MiB & ≤ 8 images/batch; manual uploads unaffected).
 - **Deep WebCodex integration, RTK output compression & multi-OS launchers.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle trims verbose CLI output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and shared Windows/macOS plus standalone Linux `systemd --user` launcher scripts with dedicated setup guides.
 - **Support for Google AI Studio Build / Apps.** Added `/app/apps` and `/apps/<id>` workspace support with multi-turn automatic tool loops and collapsible result bubbles in the left chat pane without touching the code editor.
-- **Cross-site Custom Instructions persistence & Import/Export.** Custom Instructions are serialized through the background service worker into extension local storage (`chrome.storage.local`), automatically migrating legacy per-site entries once on startup, syncing live across tabs (such as Gemini and AI Studio), and surviving site-data clears or in-place extension reloads; the sidebar **Instructions** card also adds JSON export and `.json`/`.txt`/`.md` import.
+- **Multi-preset Custom Instructions with cross-site sync & Import/Export.** Save, rename, delete, and switch up to 50 custom instruction presets in the sidebar—serialized through the background service worker into extension local storage (`chrome.storage.local`), migrating legacy per-site entries once, syncing live across tabs (such as Gemini and AI Studio), and supporting v1-compatible single-preset export plus full-bundle merge/replace import.
 - **Automatic self-healing for unknown tools & Gemini format drift.** When a model wraps a built-in search (like `google:search`) or an invented tool name in MCP JSONL on AI Studio or Gemini, the extension immediately replies locally with valid enabled tools (up to 2 automatic rounds per task, zero proxy calls) instead of stalling at **Run**, and clicking **Run** manually works consistently across all three surfaces. On Gemini, drifted bare JSON / `tool_call` blocks (`args`, `arguments`, `params`, or `parameters`) and HTTP 400 (`-32602`) validation errors also recover cleanly without ever executing raw JSON directly.
 - **Simplified Chinese & English UI.** Automatically follows your browser language by default and can be switched anytime in Sidebar **Settings** or Options with instant cross-tab sync (tool instructions sent to AI stay in English).
 - **Lightweight `Remind` action in the hover menu.** When long chats cause formatting drift, insert a compact reminder chip that merges with your draft instead of re-sending full instructions (and removed the rarely used Tabs button).
@@ -171,15 +171,15 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## Changelog
 
+### v0.3.6 (2026-12-24)
+
+- **Added multi-preset Custom Instructions with one-click switching (#9).** Create, rename, delete, and switch up to 50 saved presets directly in the sidebar with live cross-tab sync, lossless upgrade from existing configs, v1-compatible single-preset export, and full-bundle merge or replace import.
+- **Added WebCodex image attachment quota guidance to initial prompts.** Guides the model to keep image inspection within ≤ 4 images per result and ≤ 8 images / 12 MiB per turn (splitting across turns), and to crop/resize > 4 MiB images via `run_shell` first.
+
 ### v0.3.5 (2026-12-23)
 
 - **Added automatic MCP image attachments on Gemini and AI Studio.** When an MCP tool returns images, the extension previews thumbnails on the card and attaches them directly to the native composer (with targeted retry and cross-chat isolation, without pasting base64 text). **Limits:** Gemini & AI Studio only; PNG / JPEG / WebP only (verified by file header); ≤ 4 MiB per image, ≤ 4 images per tool result, ≤ 12 MiB per result/batch, and ≤ 8 images per batch (manual uploads are unaffected).
 - **Fixed the AI Studio MCP button disappearing alongside third-party extensions such as Gemini Voyager (#19).** Button injection now targets visible AI Studio composers with automatic self-healing relocation, and multi-account `/u/<n>/` URLs are now supported.
-
-### v0.3.4 (2026-12-19)
-
-- **Added dual-architecture compatibility for Gemini's rolled-out React/Lexical capsule UI alongside the legacy Angular/Quill UI (#11).** On rolled-out Gemini pages, the 32px **MCP** button now mounts inline next to the left `+` control, pending chips stack cleanly above the 3-column composer grid, Lexical paste/clear operations verify exact draft preservation without cross-chat leakage or duplicate retries, and user result bubbles fold non-destructively in a React-safe way while preserving late content and mixed prompt order.
-- **Added capsule-scoped adaptive reconcile timing and sanitized diagnostics for large multi-chip flushes (#11).** Large multi-chip payloads in Gemini capsule Task mode now receive an adaptive Lexical reconciliation window (450–1800 ms, 15 ms polling) without changing the shared 240 ms default, eliminating false flush failures while keeping failure diagnostics strictly structural with zero user/tool text.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

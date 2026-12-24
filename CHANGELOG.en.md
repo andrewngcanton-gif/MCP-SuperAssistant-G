@@ -10,6 +10,11 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.6 (2026-12-24)
+
+- **Added multi-preset Custom Instructions with one-click switching (#9).** Create, rename, delete, and switch up to 50 saved presets directly in the sidebar with live cross-tab sync, lossless upgrade from existing configs, v1-compatible single-preset export, and full-bundle merge or replace import.
+- **Added WebCodex image attachment quota guidance to initial prompts.** Guides the model to keep image inspection within ≤ 4 images per result and ≤ 8 images / 12 MiB per turn (splitting across turns), and to crop/resize > 4 MiB images via `run_shell` first.
+
 ### v0.3.5 (2026-12-23)
 
 - **Added automatic MCP image attachments on Gemini and AI Studio.** When an MCP tool returns images, the extension previews thumbnails on the card and attaches them directly to the native composer (with targeted retry and cross-chat isolation, without pasting base64 text). **Limits:** Gemini & AI Studio only; PNG / JPEG / WebP only (verified by file header); ≤ 4 MiB per image, ≤ 4 images per tool result, ≤ 12 MiB per result/batch, and ≤ 8 images per batch (manual uploads are unaffected).

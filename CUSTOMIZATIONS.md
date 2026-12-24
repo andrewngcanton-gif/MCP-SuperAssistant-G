@@ -53,6 +53,15 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.6（2026-12-24）
+
+- **自定义指令多预设保存与跨标签强一致切换（Issue #9）：**
+  - **共享 v2 契约与后台串行语义操作（`packages/shared/lib/custom-instructions.ts`、`chrome-extension/src/background/custom-instructions.ts`）：** 将 `chrome.storage.local['mcp_custom_instructions']` 演进为 `schemaVersion: 2`（`presets[]`、`activePresetId`、`customInstructionsEnabled`、单调递增 `revision`，不存冗余顶层正文），v1 记录惰性无损包装为 `revision: 0`（不因新上限丢弃历史长正文），首次写操作升级落盘为 v2；移除无目标 ID 的旧同步 `edit` 写入桥，所有写操作统一走带 `presetId` 的语义化队列（`set-enabled` / `select-preset` / `create-preset` / `update-preset` / `delete-preset` / `import-presets`），删除激活项固定回退到 `remaining[0]` 且保留总开关，禁止删除最后 1 套；仅增容写操作受分层容量约束（纯文本 512 KiB 预检、单套沿用 `CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES` 兼容 ~1 MiB 长正文并按 `enabled: false` 最坏情况校验、整包 4 MiB 存储 / `4 MiB + 64 KiB` Bundle 导出），只读/缩容操作（开关、切换、删除）永不被 `too_large` 锁死。
+  - **全版本排序、只读投影与 `localStorage` 隔离（`customInstructionsStorage.ts`、`ui.store.ts`、`stores/index.ts`、`useStores.ts`）：** 客户端全版本排序无条件拦截 `record.revision < lastAppliedRevision`（含 `revision: 0 < 1`）；预设列表存放在 `useUIStore` 非持久化顶层字段，单次 `setState` 原子投影到只读 `preferences.customInstructions*`（收窄 `updatePreferences` 类型并移除旧写旁路），让下游 `instructionPipeline.ts`、`instructionGenerator*.ts`、`gemini-shorthand-recovery.service.ts` 与 `MCPPopover` 保持零改动且绝不向宿主页 `localStorage` 泄漏预设数据。
+  - **320px 侧栏内联预设管理与防丢草稿（`InstructionManager.tsx`、`en.ts` / `zh-CN.ts`）：** 新增预设选择器与内联新建（回车即进编辑态）、重命名、二次确认删除（按 `actionTargetPresetId` 锁定目标且 `!isMutatingPreset` 防自身删除误闪错误），中文界面下对未改名默认预设 `Default`→`默认` 防止重复创建并保持底层中性命名；编辑期间锁定切换/管理/导入并按 `editingPresetId` 定点保存，未保存草稿不污染 `instructionsState`，遭遇跨标签删除（`preset_not_found`）或 `too_large` 失败均保留草稿并提供「另存为新预设」恢复；支持 v1 兼容单套导出、`schemaVersion: 2` 全量导出与导入时的内联「合并导入（保留当前激活项与总开关）/ 覆盖全部 / 取消」（带后台 `requireInitialEmpty` 竞态守卫）。
+- **WebCodex 图片附件配额提示规则（`webcodexInstructions.ts`、`instructionGeneratorCompact.test.ts`、`docs/testing.md`）：**
+  - 在 `buildWebCodexFileEditGuidance()` 仅当 `call_runtime_tool` 启用时动态注入单次 `<=4 imgs/result`、单轮 `<=8 imgs & 12MiB/turn`（需跨轮拆分）及 `>4MiB` 先经 `run_shell` 裁剪/缩放规则，覆盖 `run_shell` 与 `read_files` 启用/禁用的全部 4 种工具面组合（均使用动态工具名、无硬编码前缀，非 WebCodex 服务不受影响）；Gemini Compact 预算基准随之精确上调 +74 字符（`< 3,070` → `< 3,150`，v0.5.0 60s 场景 `< 3,200` → `< 3,260`，默认宿主维持 `< 3,070`）。
+
 ### v0.3.5（2026-12-23）
 
 - **MCP `ImageContent` 图片附件自动挂载与合批交付闭环（Gemini + AI Studio）：**
