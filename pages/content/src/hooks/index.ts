@@ -16,6 +16,7 @@ export {
   useSidebar,
   useSidebarState,
   useUserPreferences,
+  useCustomInstructionsPresets,
   useMCPState,
   useTheme,
   useNotifications,

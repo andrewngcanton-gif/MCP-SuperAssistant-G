@@ -7,14 +7,23 @@ import type { RemoteNotification, NotificationAction } from './config.store';
 import { useAppStore, type AppState } from './app.store'; // Assuming AppState includes theme
 import { createLogger } from '@extension/shared/lib/logger';
 import { telemetry } from '../utils/telemetry';
-import { saveCustomInstructionsToChromeStorage, writeCustomInstructionsFilteredPageBlob } from './customInstructionsStorage';
+import { writeCustomInstructionsFilteredPageBlob } from './customInstructionsStorage';
+import {
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  createDefaultCustomInstructionPreset,
+  type CustomInstructionPreset,
+} from '@extension/shared/lib/custom-instructions';
 
 
 const logger = createLogger('useUIStore');
 
+export type UpdatableUserPreferences = Partial<Omit<UserPreferences, "customInstructions" | "customInstructionsEnabled">>;
+
 export interface UIState {
   sidebar: SidebarState;
   preferences: UserPreferences;
+  customInstructionPresets: CustomInstructionPreset[];
+  activeCustomInstructionPresetId: string;
   notifications: Notification[];
   activeModal: string | null; // e.g., 'settingsModal', 'confirmActionModal'
   isLoading: boolean; // Global UI loading state
@@ -26,7 +35,7 @@ export interface UIState {
   toggleMinimize: (reason?: string) => void;
   resizeSidebar: (width: number) => void;
   setSidebarVisibility: (visible: boolean, reason?: string) => void;
-  updatePreferences: (prefs: Partial<UserPreferences>) => void;
+  updatePreferences: (prefs: UpdatableUserPreferences) => void;
   addNotification: (notification: Omit<Notification, 'id' | 'timestamp'>) => string; // Returns notification ID
   addRemoteNotification: (notification: RemoteNotification) => string; // Enhanced remote notification support
   removeNotification: (id: string) => void;
@@ -79,6 +88,8 @@ export const initialUserPreferences: UserPreferences = {
 const initialState: Omit<UIState, 'toggleSidebar' | 'toggleMinimize' | 'resizeSidebar' | 'setSidebarVisibility' | 'updatePreferences' | 'addNotification' | 'addRemoteNotification' | 'removeNotification' | 'dismissNotification' | 'clearNotifications' | 'openModal' | 'closeModal' | 'setGlobalLoading' | 'setTheme' | 'setMCPEnabled'> = {
   sidebar: initialSidebarState,
   preferences: initialUserPreferences,
+  customInstructionPresets: [createDefaultCustomInstructionPreset()],
+  activeCustomInstructionPresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
   notifications: [],
   activeModal: null,
   isLoading: false,
@@ -125,29 +136,23 @@ export const useUIStore = create<UIState>()(
           eventBus.emit('ui:sidebar-toggle', { visible, reason: reason || 'programmatic' });
         },
 
-        updatePreferences: (prefs: Partial<UserPreferences>) => {
+        updatePreferences: (prefs: UpdatableUserPreferences) => {
           const oldPrefs = get().preferences;
-          const newPrefs = { ...oldPrefs, ...prefs };
+          // Defensive runtime guard: custom instructions are owned by
+          // customInstructionsStorage and projected atomically via setState.
+          const {
+            customInstructions: _ignoredInstructions,
+            customInstructionsEnabled: _ignoredEnabled,
+            ...safePrefs
+          } = prefs as Partial<UserPreferences>;
+          const newPrefs = { ...oldPrefs, ...safePrefs };
           set({ preferences: newPrefs });
           logger.debug('[UIStore] Preferences updated:', newPrefs);
           eventBus.emit('ui:preferences-updated', { preferences: newPrefs });
 
-          // Mirror custom instructions into chrome.storage.local so they are shared
-          // across chat sites. localWriteRevision inside the helper ensures an
-          // in-flight startup hydration read cannot clobber this newer value.
-          const customInstructionsChanged =
-            newPrefs.customInstructions !== oldPrefs.customInstructions ||
-            newPrefs.customInstructionsEnabled !== oldPrefs.customInstructionsEnabled;
-          if (customInstructionsChanged) {
-            void saveCustomInstructionsToChromeStorage({
-              customInstructions: newPrefs.customInstructions,
-              customInstructionsEnabled: newPrefs.customInstructionsEnabled,
-            });
-          }
-
           // If theme is part of preferences and changes, also update the global theme
-          if (prefs.theme && prefs.theme !== oldPrefs.theme) {
-            get().setTheme(prefs.theme);
+          if (safePrefs.theme && safePrefs.theme !== oldPrefs.theme) {
+            get().setTheme(safePrefs.theme);
           }
         },
 
@@ -340,6 +345,8 @@ export const useUIStore = create<UIState>()(
           return {
             ...current,
             ...p,
+            customInstructionPresets: current.customInstructionPresets,
+            activeCustomInstructionPresetId: current.activeCustomInstructionPresetId,
             preferences: { ...current.preferences, ...(p.preferences ?? {}) },
           };
         },

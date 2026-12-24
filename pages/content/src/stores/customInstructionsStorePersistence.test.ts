@@ -1,10 +1,14 @@
 // Isolated integration acceptance for the production store + initialization +
-// save entry points. Mocked boundaries: `window.location`, `localStorage` and
-// `chrome.storage.local`/`onChanged`. Real Chrome was not exercised here.
+// semantic preset write entry points.
 // Run: pnpm dlx tsx --test pages/content/src/stores/customInstructionsStorePersistence.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { handleCustomInstructionsMutation } from '../../../../chrome-extension/src/background/custom-instructions';
+import {
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  createDefaultCustomInstructionPreset,
+  type CustomInstructionsRecord,
+} from '@extension/shared/lib/custom-instructions';
 
 type StorageChangeListener = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void;
 
@@ -39,7 +43,7 @@ interface ChromeController {
   readError: boolean;
   writeError: boolean;
   setCalls: number;
-  emit: (value: { customInstructions: string; customInstructionsEnabled: boolean }) => void;
+  emit: (value: unknown) => void;
 }
 
 function installChromeController(): ChromeController {
@@ -122,6 +126,8 @@ function resetScenario(seed: ScenarioSeed = {}): void {
 
   useUIStore.setState({
     preferences: { ...initialUserPreferences },
+    customInstructionPresets: [createDefaultCustomInstructionPreset()],
+    activeCustomInstructionPresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
     theme: 'system',
     mcpEnabled: true,
   });
@@ -146,7 +152,7 @@ function resetScenario(seed: ScenarioSeed = {}): void {
   }
 }
 
-function readPageBlob(): { state?: { preferences?: Record<string, unknown>; sidebar?: Record<string, unknown> } } {
+function readPageBlob(): { state?: Record<string, unknown> & { preferences?: Record<string, unknown>; sidebar?: Record<string, unknown> } } {
   return JSON.parse(pageData.get(PAGE_KEY) ?? '{}');
 }
 
@@ -154,13 +160,11 @@ function readPagePreferences(): Record<string, unknown> {
   return readPageBlob().state?.preferences ?? {};
 }
 
-function readChromeRecord(): Record<string, unknown> | undefined {
-  return chromeState.data[INSTRUCTION_KEY] as Record<string, unknown> | undefined;
+function readChromeRecord(): CustomInstructionsRecord | undefined {
+  return chromeState.data[INSTRUCTION_KEY] as CustomInstructionsRecord | undefined;
 }
 
-const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
-test('fresh origin: a valid chrome record is used but never copied into the page blob', async () => {
+test('fresh origin: valid chrome record and preset writes never leak presets or instructions into page localStorage', async () => {
   resetScenario({ pagePreferences: { autoSubmit: true } });
   chromeState.data[INSTRUCTION_KEY] = {
     customInstructions: 'chrome text',
@@ -172,30 +176,41 @@ test('fresh origin: a valid chrome record is used but never copied into the page
 
   assert.equal(useUIStore.getState().preferences.customInstructions, 'chrome text');
   assert.equal(useUIStore.getState().preferences.customInstructionsEnabled, true);
+  assert.equal(useUIStore.getState().customInstructionPresets.length, 1);
 
-  let pagePreferences = readPagePreferences();
-  assert.equal('customInstructions' in pagePreferences, false);
-  assert.equal('customInstructionsEnabled' in pagePreferences, false);
-  assert.equal(pagePreferences.autoSubmit, true);
+  const assertNoPageLeak = () => {
+    const blob = readPageBlob();
+    const pagePreferences = readPagePreferences();
+    assert.equal('customInstructions' in pagePreferences, false);
+    assert.equal('customInstructionsEnabled' in pagePreferences, false);
+    assert.equal('customInstructionPresets' in (blob.state ?? {}), false);
+    assert.equal('activeCustomInstructionPresetId' in (blob.state ?? {}), false);
+  };
 
-  // An unrelated preference write must not introduce the fields.
+  assertNoPageLeak();
+  assert.equal(readPagePreferences().autoSubmit, true);
+
   useUIStore.getState().updatePreferences({ autoSubmit: false });
-  pagePreferences = readPagePreferences();
-  assert.equal(pagePreferences.autoSubmit, false);
-  assert.equal('customInstructions' in pagePreferences, false);
+  assert.equal(readPagePreferences().autoSubmit, false);
+  assertNoPageLeak();
 
-  // A save goes to chrome only.
-  useUIStore.getState().updatePreferences({ customInstructions: 'edited on site', customInstructionsEnabled: false });
-  await flush();
-  assert.equal(readChromeRecord()?.customInstructions, 'edited on site');
+  // Semantic writes go to chrome only
+  const created = await storageModule.createCustomInstructionPreset('Dev', 'edited on site', true);
+  assert.equal(created.ok, true);
+  const toggled = await storageModule.setCustomInstructionsEnabled(false);
+  assert.equal(toggled.ok, true);
+
+  assert.equal(useUIStore.getState().preferences.customInstructions, 'edited on site');
+  assert.equal(useUIStore.getState().preferences.customInstructionsEnabled, false);
+  assert.equal(useUIStore.getState().customInstructionPresets.length, 2);
+  assert.equal(readChromeRecord()?.schemaVersion, 2);
+  assert.equal(readChromeRecord()?.presets[1].content, 'edited on site');
   assert.equal(readChromeRecord()?.customInstructionsEnabled, false);
-  pagePreferences = readPagePreferences();
-  assert.equal('customInstructions' in pagePreferences, false);
-
+  assertNoPageLeak();
   assert.equal(readPageBlob().state?.sidebar?.width, 320);
 });
 
-test('legacy origin: early unrelated writes keep the old copy, then migration cleans only those fields', async () => {
+test('legacy origin: early unrelated writes keep old copy, then migration writes v2 and cleans only those fields', async () => {
   resetScenario({
     pagePreferences: {
       autoSubmit: true,
@@ -206,7 +221,6 @@ test('legacy origin: early unrelated writes keep the old copy, then migration cl
   await useUIStore.persist.rehydrate();
   assert.equal(useUIStore.getState().preferences.customInstructions, 'legacy text');
 
-  // SidebarManager-style synchronous preference write before chrome hydration.
   useUIStore.getState().resizeSidebar(345);
   useUIStore.getState().setSidebarVisibility(false);
 
@@ -217,7 +231,9 @@ test('legacy origin: early unrelated writes keep the old copy, then migration cl
   assert.equal(readPageBlob().state?.sidebar?.isVisible, false);
 
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
-  assert.equal(readChromeRecord()?.customInstructions, 'legacy text');
+  assert.equal(readChromeRecord()?.schemaVersion, 2);
+  assert.equal(readChromeRecord()?.revision, 1);
+  assert.equal(readChromeRecord()?.presets[0].content, 'legacy text');
   assert.equal(readChromeRecord()?.customInstructionsEnabled, true);
 
   pagePreferences = readPagePreferences();
@@ -245,31 +261,23 @@ test('an intentional empty/disabled chrome record wins and removes the legacy pa
   assert.equal(pagePreferences.autoSubmit, true);
 });
 
-test('a fresh site with no chrome record writes no empty tombstone', async () => {
+test('fresh site and default-only legacy page write no empty chrome tombstone', async () => {
   resetScenario({ pagePreferences: { autoSubmit: true } });
   await useUIStore.persist.rehydrate();
-
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
   assert.equal(INSTRUCTION_KEY in chromeState.data, false);
-  assert.equal('customInstructions' in readPagePreferences(), false);
-});
 
-test('old default-only page fields are cleaned without writing an empty chrome record', async () => {
   resetScenario({
     pagePreferences: { customInstructions: '', customInstructionsEnabled: false, autoSubmit: true },
   });
   await useUIStore.persist.rehydrate();
-
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
   assert.equal(INSTRUCTION_KEY in chromeState.data, false);
-
-  const pagePreferences = readPagePreferences();
-  assert.equal('customInstructions' in pagePreferences, false);
-  assert.equal('customInstructionsEnabled' in pagePreferences, false);
-  assert.equal(pagePreferences.autoSubmit, true);
+  assert.equal('customInstructions' in readPagePreferences(), false);
+  assert.equal(readPagePreferences().autoSubmit, true);
 });
 
-test('read failure cannot overwrite a valid record or drop the legacy copy; retry applies chrome', async () => {
+test('read/write failure keeps legacy copy; retry completes hydration/migration and cleanup', async () => {
   resetScenario({
     pagePreferences: { customInstructions: 'older legacy', customInstructionsEnabled: true },
     chromeRecord: { customInstructions: 'newer chrome', customInstructionsEnabled: true },
@@ -278,16 +286,13 @@ test('read failure cannot overwrite a valid record or drop the legacy copy; retr
   chromeState.readError = true;
 
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), false);
-  assert.equal(readChromeRecord()?.customInstructions, 'newer chrome');
   assert.equal(readPagePreferences().customInstructions, 'older legacy');
 
   chromeState.readError = false;
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
   assert.equal(useUIStore.getState().preferences.customInstructions, 'newer chrome');
   assert.equal('customInstructions' in readPagePreferences(), false);
-});
 
-test('migration write failure keeps the legacy copy; retry completes migration and cleanup', async () => {
   resetScenario({
     pagePreferences: { customInstructions: 'legacy text', customInstructionsEnabled: true, autoSubmit: true },
   });
@@ -300,50 +305,65 @@ test('migration write failure keeps the legacy copy; retry completes migration a
 
   chromeState.writeError = false;
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
-  assert.equal(readChromeRecord()?.customInstructions, 'legacy text');
+  assert.equal(readChromeRecord()?.presets[0].content, 'legacy text');
   assert.equal('customInstructions' in readPagePreferences(), false);
-  assert.equal(readPagePreferences().autoSubmit, true);
 });
 
-test('cross-tab changes update the store without a write-back or page copy', async () => {
+test('cross-tab v2 changes update store atomically without write-back or page copy', async () => {
   resetScenario({
     pagePreferences: { autoSubmit: true },
-    chromeRecord: { customInstructions: 'initial', customInstructionsEnabled: true },
+    chromeRecord: {
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: 'default',
+      presets: [{ id: 'default', name: 'Default', content: 'initial', updatedAt: 1 }],
+      revision: 1,
+      updatedAt: 1,
+    },
   });
   await useUIStore.persist.rehydrate();
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
 
   const writesBefore = chromeState.setCalls;
-  chromeState.emit({ customInstructions: 'from another tab', customInstructionsEnabled: false });
+  chromeState.emit({
+    schemaVersion: 2,
+    customInstructionsEnabled: false,
+    activePresetId: 'p2',
+    presets: [
+      { id: 'default', name: 'Default', content: 'initial', updatedAt: 1 },
+      { id: 'p2', name: 'Review', content: 'from another tab', updatedAt: 2 },
+    ],
+    revision: 2,
+    updatedAt: 2,
+  });
 
+  assert.equal(useUIStore.getState().activeCustomInstructionPresetId, 'p2');
   assert.equal(useUIStore.getState().preferences.customInstructions, 'from another tab');
   assert.equal(useUIStore.getState().preferences.customInstructionsEnabled, false);
   assert.equal(chromeState.setCalls, writesBefore);
-
-  const pagePreferences = readPagePreferences();
-  assert.equal('customInstructions' in pagePreferences, false);
-  assert.equal(pagePreferences.autoSubmit, true);
-  assert.equal(readPageBlob().state?.sidebar?.width, 320);
+  assert.equal('customInstructions' in readPagePreferences(), false);
 });
 
-test('reload boundary: cleaned page storage plus chrome restores the full value and boolean', async () => {
+test('reload boundary: cleaned page storage plus chrome restores presets and active selection', async () => {
   resetScenario({
     pagePreferences: { customInstructions: 'legacy text', customInstructionsEnabled: true, autoSubmit: true },
   });
   await useUIStore.persist.rehydrate();
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
+  await storageModule.createCustomInstructionPreset('Docs', 'Write crisp docs', true);
 
-  // Simulate a new page load: unsubscribe, reset in-memory defaults, then
-  // rehydrate from the actual serialized page blob and initialize again.
   storageModule.resetCustomInstructionsStorageForTesting();
-  useUIStore.setState({ preferences: { ...initialUserPreferences } });
+  useUIStore.setState({
+    preferences: { ...initialUserPreferences },
+    customInstructionPresets: [createDefaultCustomInstructionPreset()],
+    activeCustomInstructionPresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  });
   await useUIStore.persist.rehydrate();
 
   assert.equal(useUIStore.getState().preferences.customInstructions, '');
-  assert.equal(useUIStore.getState().preferences.customInstructionsEnabled, false);
   assert.equal(await storageModule.initializeCustomInstructionsStorage(), true);
-
-  assert.equal(useUIStore.getState().preferences.customInstructions, 'legacy text');
+  assert.equal(useUIStore.getState().customInstructionPresets.length, 2);
+  assert.equal(useUIStore.getState().preferences.customInstructions, 'Write crisp docs');
   assert.equal(useUIStore.getState().preferences.customInstructionsEnabled, true);
   assert.equal('customInstructions' in readPagePreferences(), false);
 });

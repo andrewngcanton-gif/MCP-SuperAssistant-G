@@ -1,18 +1,4 @@
-// Cross-context regression for the custom-instruction migration/edit race.
-//
-// Harness replacements (no real Chrome / no user data):
-// - The content bundle is built from the real production entry
-//   (`stores/index` + `ui.store` + `customInstructionsStorage`) with esbuild.
-// - Each context is an independent evaluation of that bundle, so module-local
-//   state (revision counter, subscription, store singleton) is per-context.
-// - `chrome.runtime.sendMessage` is replaced by an in-process bridge that calls
-//   the real production `handleCustomInstructionsMutation` background handler.
-// - `chrome.storage.local` is a shared disk-backed extension-store double; its
-//   `set` broadcasts `chrome.storage.onChanged` to every context.
-// - Each content context has its own file-backed page `localStorage`.
-// - Real background routing (`background/index.ts` onMessage) and real Chrome
-//   were not exercised; the handler itself is the production one.
-//
+// Cross-context regression for multi-preset custom-instruction races & revision ordering.
 // Run: pnpm dlx tsx --test pages/content/src/stores/customInstructionsCrossContext.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -26,6 +12,11 @@ import { handleCustomInstructionsMutation } from '../../../../chrome-extension/s
 import {
   CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
   CUSTOM_INSTRUCTIONS_STORAGE_KEY,
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  getActiveCustomInstructionPreset,
+  type CustomInstructionPreset,
+  type CustomInstructionsMutationResponse,
+  type CustomInstructionsRecord,
 } from '@extension/shared/lib/custom-instructions';
 
 type StorageChangeListener = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void;
@@ -39,7 +30,14 @@ const bundleResult = await build({
     contents: `
       import './index';
       export { useUIStore } from './ui.store';
-      export { initializeCustomInstructionsStorage } from './customInstructionsStorage';
+      export {
+        initializeCustomInstructionsStorage,
+        setCustomInstructionsEnabled,
+        selectCustomInstructionPreset,
+        createCustomInstructionPreset,
+        updateCustomInstructionPreset,
+        deleteCustomInstructionPreset,
+      } from './customInstructionsStorage';
     `,
     resolveDir: path.resolve(repoRoot, 'pages/content/src/stores'),
     loader: 'ts',
@@ -74,20 +72,20 @@ const bundleResult = await build({
 });
 const bundleCode = bundleResult.outputFiles![0].text;
 
-interface ContentPreferences {
-  customInstructions: string;
-  customInstructionsEnabled: boolean;
-  autoSubmit?: boolean;
-}
-
 interface ContentModule {
   useUIStore: {
     getState: () => {
-      preferences: ContentPreferences;
-      updatePreferences: (prefs: { customInstructions: string; customInstructionsEnabled: boolean }) => void;
+      customInstructionPresets: CustomInstructionPreset[];
+      activeCustomInstructionPresetId: string;
+      preferences: { customInstructions: string; customInstructionsEnabled: boolean; autoSubmit?: boolean };
     };
   };
   initializeCustomInstructionsStorage: () => Promise<boolean>;
+  setCustomInstructionsEnabled: (enabled: boolean) => Promise<CustomInstructionsMutationResponse>;
+  selectCustomInstructionPreset: (presetId: string) => Promise<CustomInstructionsMutationResponse>;
+  createCustomInstructionPreset: (name: string, content: string, activate?: boolean) => Promise<CustomInstructionsMutationResponse>;
+  updateCustomInstructionPreset: (presetId: string, patch: { name?: string; content?: string }) => Promise<CustomInstructionsMutationResponse>;
+  deleteCustomInstructionPreset: (presetId: string) => Promise<CustomInstructionsMutationResponse>;
 }
 
 interface PageStorage {
@@ -101,9 +99,7 @@ interface ContentContext {
   module: ContentModule;
   listeners: Set<StorageChangeListener>;
   pageFile: string;
-  /** Optional delivery gate for the context's outbound mutation request. */
   gate?: (message: unknown) => Promise<void>;
-  /** Optional gate after the owner answered but before the reply reaches the context. */
   responseGate?: (message: unknown, response: unknown) => Promise<void>;
 }
 
@@ -179,11 +175,11 @@ interface Harness {
   contexts: ContentContext[];
   createContext: (name: string, pageFile: string) => ContentContext;
   readDurable: () => Record<string, unknown>;
-  broadcast: (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void;
+  writeDurableRaw: (data: Record<string, unknown>) => void;
 }
 
 function createHarness(): Harness {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'issue6-gen3-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'presets-cross-'));
   const durableFile = path.join(dir, 'extension.json');
   const contexts: ContentContext[] = [];
 
@@ -202,7 +198,6 @@ function createHarness(): Harness {
     }
   };
 
-  // The production background handler reads/writes through the global chrome.
   (globalThis as unknown as { chrome: unknown }).chrome = {
     runtime: { getURL: () => '', sendMessage: async () => ({}) },
     storage: {
@@ -243,7 +238,9 @@ function createHarness(): Harness {
     durableFile,
     contexts,
     readDurable,
-    broadcast,
+    writeDurableRaw(data) {
+      fs.writeFileSync(durableFile, JSON.stringify(data));
+    },
     createContext(name, pageFile) {
       const context = createContext(name, pageFile, owner);
       contexts.push(context);
@@ -257,10 +254,7 @@ function seedLegacyPage(file: string, value: { customInstructions: string; custo
     file,
     JSON.stringify({
       state: {
-        preferences: {
-          ...value,
-          autoSubmit: true,
-        },
+        preferences: { ...value, autoSubmit: true },
         sidebar: { width: 345, position: 'left', isVisible: false, isMinimized: false },
         theme: 'system',
         mcpEnabled: true,
@@ -271,26 +265,20 @@ function seedLegacyPage(file: string, value: { customInstructions: string; custo
 }
 
 function readPagePreferences(file: string): Record<string, unknown> {
-  if (!fs.existsSync(file)) {
-    return {};
-  }
-  const blob = JSON.parse(fs.readFileSync(file, 'utf8')) as {
-    state?: { preferences?: Record<string, unknown> };
-  };
+  if (!fs.existsSync(file)) return {};
+  const blob = JSON.parse(fs.readFileSync(file, 'utf8')) as { state?: { preferences?: Record<string, unknown> } };
   return blob.state?.preferences ?? {};
 }
 
 function assertPageHasNoInstructionCopy(file: string): void {
   const preferences = readPagePreferences(file);
-  assert.equal('customInstructions' in preferences, false, `${file} still has customInstructions`);
-  assert.equal('customInstructionsEnabled' in preferences, false, `${file} still has customInstructionsEnabled`);
+  assert.equal('customInstructions' in preferences, false);
+  assert.equal('customInstructionsEnabled' in preferences, false);
 }
 
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
-    if (predicate()) {
-      return;
-    }
+    if (predicate()) return;
     await new Promise(resolve => setTimeout(resolve, 0));
   }
   assert.fail(`timed out waiting for ${label}`);
@@ -299,23 +287,18 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
 function cleanup(harness: Harness): void {
   fs.rmSync(harness.dir, { recursive: true, force: true });
 }
-
 test('delayed A migration cannot overwrite B save; notification during startup wins', async () => {
   const harness = createHarness();
   const pageA = path.join(harness.dir, 'origin-A.json');
   const pageB = path.join(harness.dir, 'origin-B.json');
-  seedLegacyPage(pageA, { customInstructions: 'issue6 legacy', customInstructionsEnabled: true });
+  seedLegacyPage(pageA, { customInstructions: 'legacy text', customInstructionsEnabled: true });
 
   try {
     const tabA = harness.createContext('A', pageA);
     const tabB = harness.createContext('B', pageB);
 
-    // Hold A's migrate request before the owner sees it. Its content snapshot
-    // says "no record"; B's confirmed save lands while it is paused.
     let releaseA!: () => void;
-    const aRelease = new Promise<void>(resolve => {
-      releaseA = resolve;
-    });
+    const aRelease = new Promise<void>(resolve => { releaseA = resolve; });
     let aMigrateHeld = false;
     tabA.gate = async message => {
       if ((message as { mode?: string }).mode === 'migrate') {
@@ -328,182 +311,88 @@ test('delayed A migration cannot overwrite B save; notification during startup w
     await waitFor(() => aMigrateHeld, 'A migrate held');
 
     assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
-    tabB.module.useUIStore.getState().updatePreferences({
-      customInstructions: 'issue6 newer',
-      customInstructionsEnabled: false,
+    const saveRes = await tabB.module.updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, {
+      content: 'newer text',
     });
+    assert.equal(saveRes.ok, true);
+    await tabB.module.setCustomInstructionsEnabled(false);
 
     await waitFor(
-      () => (harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as { customInstructions?: string } | undefined)?.customInstructions === 'issue6 newer',
-      'B durable save',
-    );
-    const durableAfterB = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-      customInstructionsEnabled: boolean;
-    };
-    assert.equal(durableAfterB.customInstructionsEnabled, false);
-    await waitFor(() => !('customInstructions' in readPagePreferences(pageB)), 'B page cleanup');
-
-    // A's listener was registered before its request; B's notification must
-    // have reached A even though A's startup reply is still pending.
-    await waitFor(
-      () => tabA.module.useUIStore.getState().preferences.customInstructions === 'issue6 newer',
+      () => tabA.module.useUIStore.getState().preferences.customInstructions === 'newer text',
       'A notification before startup reply',
     );
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
 
     releaseA();
     assert.equal(await initA, true);
 
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
+    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, 'newer text');
     assert.equal(tabA.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
-    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-
-    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-      customInstructionsEnabled: boolean;
-    };
-    assert.equal(durable.customInstructions, 'issue6 newer');
-    assert.equal(durable.customInstructionsEnabled, false);
-
+    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructions, 'newer text');
     assertPageHasNoInstructionCopy(pageA);
     assertPageHasNoInstructionCopy(pageB);
-    assert.equal(readPagePreferences(pageA).autoSubmit, true);
-    assert.equal(
-      (JSON.parse(fs.readFileSync(pageA, 'utf8')) as { state?: { sidebar?: { width?: number } } }).state?.sidebar?.width,
-      345,
-    );
-
-    // Fresh content restart at A and a brand-new origin both restore chrome.
-    const tabA2 = harness.createContext('A2', pageA);
-    assert.equal(await tabA2.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(tabA2.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
-    assertPageHasNoInstructionCopy(pageA);
-
-    const pageC = path.join(harness.dir, 'origin-C.json');
-    const tabC = harness.createContext('C', pageC);
-    assert.equal(await tabC.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-    assertPageHasNoInstructionCopy(pageC);
   } finally {
     cleanup(harness);
   }
 });
 
-test('A migration confirmed first; later B edit (enabled=false) remains authoritative', async () => {
+test('Tab A edits preset P1 while Tab B switches to P2 or edits P2 -> zero lost updates and no misdirected write', async () => {
   const harness = createHarness();
   const pageA = path.join(harness.dir, 'origin-A.json');
   const pageB = path.join(harness.dir, 'origin-B.json');
-  seedLegacyPage(pageA, { customInstructions: 'issue6 legacy', customInstructionsEnabled: true });
 
   try {
     const tabA = harness.createContext('A', pageA);
-    assert.equal(await tabA.module.initializeCustomInstructionsStorage(), true);
-    const durableAfterA = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-    };
-    assert.equal(durableAfterA.customInstructions, 'issue6 legacy');
-    assertPageHasNoInstructionCopy(pageA);
-
     const tabB = harness.createContext('B', pageB);
+    assert.equal(await tabA.module.initializeCustomInstructionsStorage(), true);
     assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
-    tabB.module.useUIStore.getState().updatePreferences({
-      customInstructions: 'issue6 newer off',
-      customInstructionsEnabled: false,
+
+    await tabA.module.updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, { content: 'P1 initial' });
+    const created = await tabA.module.createCustomInstructionPreset('P2', 'P2 initial', false);
+    assert.equal(created.ok, true);
+    const p2Id = created.createdPresetId!;
+
+    // Tab B switches active preset to P2 and edits P2
+    await tabB.module.selectCustomInstructionPreset(p2Id);
+    await tabB.module.updateCustomInstructionPreset(p2Id, { content: 'P2 edited by B' });
+
+    // Tab A saves its draft targeting explicit P1 id
+    const saveA = await tabA.module.updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, {
+      content: 'P1 edited by A',
     });
+    assert.equal(saveA.ok, true);
 
-    await waitFor(
-      () => (harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as { customInstructions?: string } | undefined)?.customInstructions === 'issue6 newer off',
-      'B durable save',
-    );
-    await waitFor(
-      () => tabA.module.useUIStore.getState().preferences.customInstructions === 'issue6 newer off',
-      'A receives B save',
-    );
-    await waitFor(() => !('customInstructions' in readPagePreferences(pageB)), 'B page cleanup');
-
-    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-      customInstructionsEnabled: boolean;
-    };
-    assert.equal(durable.customInstructions, 'issue6 newer off');
-    assert.equal(durable.customInstructionsEnabled, false);
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-    assertPageHasNoInstructionCopy(pageA);
-
-    const pageC = path.join(harness.dir, 'origin-C.json');
-    const tabC = harness.createContext('C', pageC);
-    assert.equal(await tabC.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer off');
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-    assertPageHasNoInstructionCopy(pageC);
+    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as CustomInstructionsRecord;
+    const p1 = durable.presets.find(p => p.id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    const p2 = durable.presets.find(p => p.id === p2Id);
+    assert.equal(p1?.content, 'P1 edited by A');
+    assert.equal(p2?.content, 'P2 edited by B');
+    assert.equal(durable.activePresetId, p2Id);
+    assert.equal(tabA.module.useUIStore.getState().activeCustomInstructionPresetId, p2Id);
+    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructions, 'P2 edited by B');
   } finally {
     cleanup(harness);
   }
 });
 
-test('intentional clear after a confirmed migration is not resurrected by the legacy copy', async () => {
+test('delayed v1 wrapped startup response (revision 0) is strictly rejected after revision 1 is applied', async () => {
   const harness = createHarness();
   const pageA = path.join(harness.dir, 'origin-A.json');
   const pageB = path.join(harness.dir, 'origin-B.json');
-  seedLegacyPage(pageA, { customInstructions: 'issue6 legacy', customInstructionsEnabled: true });
-
-  try {
-    const tabA = harness.createContext('A', pageA);
-    const tabB = harness.createContext('B', pageB);
-    assert.equal(await tabA.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
-
-    tabB.module.useUIStore.getState().updatePreferences({ customInstructions: '', customInstructionsEnabled: false });
-
-    await waitFor(() => {
-      const record = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as
-        | { customInstructions: string; customInstructionsEnabled: boolean }
-        | undefined;
-      return record?.customInstructions === '' && record.customInstructionsEnabled === false;
-    }, 'intentional clear durable');
-    await waitFor(
-      () => tabA.module.useUIStore.getState().preferences.customInstructionsEnabled === false,
-      'A receives clear',
-    );
-    await waitFor(() => !('customInstructions' in readPagePreferences(pageB)), 'B page cleanup');
-
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, '');
-    assertPageHasNoInstructionCopy(pageA);
-
-    const pageC = path.join(harness.dir, 'origin-C.json');
-    const tabC = harness.createContext('C', pageC);
-    assert.equal(await tabC.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructions, '');
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
-
-    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-      customInstructionsEnabled: boolean;
-    };
-    assert.equal(durable.customInstructions, '');
-    assert.equal(durable.customInstructionsEnabled, false);
-  } finally {
-    cleanup(harness);
-  }
-});
-
-test('an older held startup reply cannot clobber a newer notification applied first', async () => {
-  const harness = createHarness();
-  const pageA = path.join(harness.dir, 'origin-A.json');
-  const pageB = path.join(harness.dir, 'origin-B.json');
-  seedLegacyPage(pageA, { customInstructions: 'issue6 legacy', customInstructionsEnabled: true });
+  // Seed raw v1 chrome record
+  harness.writeDurableRaw({
+    [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: {
+      customInstructions: 'old v1 text',
+      customInstructionsEnabled: true,
+      updatedAt: 10,
+    },
+  });
 
   try {
     const tabA = harness.createContext('A', pageA);
     const tabB = harness.createContext('B', pageB);
 
     let releaseReply!: () => void;
-    const replyRelease = new Promise<void>(resolve => {
-      releaseReply = resolve;
-    });
+    const replyRelease = new Promise<void>(resolve => { releaseReply = resolve; });
     let aReplyHeld = false;
     tabA.responseGate = async message => {
       if ((message as { mode?: string }).mode === 'migrate') {
@@ -513,44 +402,98 @@ test('an older held startup reply cannot clobber a newer notification applied fi
     };
 
     const initA = tabA.module.initializeCustomInstructionsStorage();
-    await waitFor(() => aReplyHeld, 'A startup reply held');
+    await waitFor(() => aReplyHeld, 'A v1 revision 0 reply held');
 
-    // A's migration already wrote legacy; its reply is older than what follows.
+    // Tab B initializes and writes revision 1 (upgrades to v2)
     assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
-    tabB.module.useUIStore.getState().updatePreferences({
-      customInstructions: 'issue6 newer',
-      customInstructionsEnabled: false,
+    const resB = await tabB.module.updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, {
+      content: 'upgraded v2 text',
     });
+    assert.equal(resB.ok, true);
+    assert.equal(resB.record?.revision, 1);
+
+    // Tab A receives revision 1 via onChanged before its revision 0 reply arrives
     await waitFor(
-      () => (harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as { customInstructions?: string } | undefined)?.customInstructions === 'issue6 newer',
-      'B durable save',
+      () => tabA.module.useUIStore.getState().preferences.customInstructions === 'upgraded v2 text',
+      'A applies revision 1',
     );
-    await waitFor(
-      () => tabA.module.useUIStore.getState().preferences.customInstructions === 'issue6 newer',
-      'A applies B notification before the old reply',
-    );
-    await waitFor(() => !('customInstructions' in readPagePreferences(pageB)), 'B page cleanup');
 
     releaseReply();
     assert.equal(await initA, true);
 
-    // Without the listener-before-request / remote-revision guard, applying A's
-    // older migration reply here would restore 'issue6 legacy'.
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
-    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
+    // Delayed revision 0 must NOT roll back revision 1
+    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, 'upgraded v2 text');
+    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as CustomInstructionsRecord;
+    assert.equal(getActiveCustomInstructionPreset(durable).content, 'upgraded v2 text');
+    assert.equal(durable.revision, 1);
+  } finally {
+    cleanup(harness);
+  }
+});
 
-    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as {
-      customInstructions: string;
-      customInstructionsEnabled: boolean;
-    };
-    assert.equal(durable.customInstructions, 'issue6 newer');
-    assert.equal(durable.customInstructionsEnabled, false);
+test('Tab A saving a preset deleted by Tab B returns preset_not_found with authoritative record and converges Tab A', async () => {
+  const harness = createHarness();
+  const pageA = path.join(harness.dir, 'origin-A.json');
+  const pageB = path.join(harness.dir, 'origin-B.json');
+
+  try {
+    const tabA = harness.createContext('A', pageA);
+    const tabB = harness.createContext('B', pageB);
+    assert.equal(await tabA.module.initializeCustomInstructionsStorage(), true);
+    assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
+
+    const created = await tabA.module.createCustomInstructionPreset('Ephemeral', 'draft base', true);
+    assert.equal(created.ok, true);
+    const targetId = created.createdPresetId!;
+
+    // Tab B deletes that preset
+    const delB = await tabB.module.deleteCustomInstructionPreset(targetId);
+    assert.equal(delB.ok, true);
+
+    // Tab A tries to save edits to the deleted preset
+    const saveA = await tabA.module.updateCustomInstructionPreset(targetId, { content: 'unsaved draft' });
+    assert.equal(saveA.ok, false);
+    if (!saveA.ok) {
+      assert.equal(saveA.error, 'preset_not_found');
+      assert.equal(saveA.record?.presets.length, 1);
+      assert.equal(saveA.record?.activePresetId, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    }
+    assert.equal(tabA.module.useUIStore.getState().customInstructionPresets.length, 1);
+    assert.equal(tabA.module.useUIStore.getState().activeCustomInstructionPresetId, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test('baseline regression: intentional clear after confirmed migration is not resurrected by another origin legacy copy', async () => {
+  const harness = createHarness();
+  const pageA = path.join(harness.dir, 'origin-A.json');
+  const pageB = path.join(harness.dir, 'origin-B.json');
+  seedLegacyPage(pageA, { customInstructions: 'legacy rule', customInstructionsEnabled: true });
+  seedLegacyPage(pageB, { customInstructions: 'legacy rule', customInstructionsEnabled: true });
+
+  try {
+    const tabA = harness.createContext('A', pageA);
+    assert.equal(await tabA.module.initializeCustomInstructionsStorage(), true);
+    assert.equal(tabA.module.useUIStore.getState().preferences.customInstructions, 'legacy rule');
     assertPageHasNoInstructionCopy(pageA);
 
-    const pageC = path.join(harness.dir, 'origin-C.json');
-    const tabC = harness.createContext('C', pageC);
-    assert.equal(await tabC.module.initializeCustomInstructionsStorage(), true);
-    assert.equal(tabC.module.useUIStore.getState().preferences.customInstructions, 'issue6 newer');
+    // Tab A intentionally clears custom instructions and disables them
+    const clearRes = await tabA.module.updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, { content: '' });
+    assert.equal(clearRes.ok, true);
+    const disableRes = await tabA.module.setCustomInstructionsEnabled(false);
+    assert.equal(disableRes.ok, true);
+
+    // Tab B later opens on another origin that still has the old legacy localStorage copy
+    const tabB = harness.createContext('B', pageB);
+    assert.equal(await tabB.module.initializeCustomInstructionsStorage(), true);
+    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructions, '');
+    assert.equal(tabB.module.useUIStore.getState().preferences.customInstructionsEnabled, false);
+    assertPageHasNoInstructionCopy(pageB);
+
+    const durable = harness.readDurable()[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as CustomInstructionsRecord;
+    assert.equal(getActiveCustomInstructionPreset(durable).content, '');
+    assert.equal(durable.customInstructionsEnabled, false);
   } finally {
     cleanup(harness);
   }

@@ -1,15 +1,36 @@
 import type React from 'react';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useI18n } from '@extension/shared';
-// import { generateInstructions } from './instructionGenerator';
-import { generateInstructionsForPreferences } from './instructionPipeline';
-import { useUserPreferences, useToolEnablement } from '../../../hooks';
-import { useToolStore } from '../../../stores/tool.store';
 import {
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME,
+  MAX_CUSTOM_INSTRUCTION_PRESETS,
+  MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH,
+  isInitialEmptyDefaultState,
+  resolveUniquePresetName,
+  validatePresetName,
+  type CustomInstructionPreset,
+  type CustomInstructionsBundleImportPayload,
+  type CustomInstructionsMutationError,
+} from '@extension/shared/lib/custom-instructions';
+import { generateInstructionsForPreferences } from './instructionPipeline';
+import { useUserPreferences, useCustomInstructionsPresets, useToolEnablement } from '../../../hooks';
+import { useUIStore } from '../../../stores/ui.store';
+import {
+  CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME,
   CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME,
+  createCustomInstructionPreset,
+  createCustomInstructionsBundleExportFile,
   createCustomInstructionsExportFile,
+  deleteCustomInstructionPreset,
+  getActiveCustomInstructionPreset,
+  importCustomInstructionPresets,
   parseCustomInstructionsImport,
   preflightCustomInstructionsImportFile,
+  selectCustomInstructionPreset,
+  setCustomInstructionsEnabled,
+  updateCustomInstructionPreset,
+  type CustomInstructionsImportErrorCode,
 } from '../../../stores/customInstructionsStorage';
 import { cn } from '@src/lib/utils';
 import { logMessage } from '@src/utils/helpers';
@@ -22,23 +43,18 @@ export { instructionsState } from './instructionsState';
 
 const logger = createLogger('InstructionManager');
 
-const IMPORT_ERROR_MESSAGE_KEYS = {
-  too_large: 'instructions.importErrorTooLarge',
-  invalid_json: 'instructions.importErrorInvalidJson',
-  missing_field: 'instructions.importErrorMissingField',
-} as const;
-
 interface StorageFeedback {
   kind: 'success' | 'error';
   message: string;
 }
+
+type PresetActionMode = 'idle' | 'creating' | 'renaming' | 'confirm-delete';
 
 interface InstructionManagerProps {
   adapter: any;
   tools: Array<{ name: string; schema: string; description: string }>;
 }
 
-// Button component for consistent styling
 interface ActionButtonProps {
   onClick: () => void;
   disabled?: boolean;
@@ -46,22 +62,27 @@ interface ActionButtonProps {
   success?: boolean;
   color: 'blue' | 'green' | 'red' | 'amber' | 'purple' | 'slate';
   label: string;
+  compact?: boolean;
 }
 
-const ActionButton: React.FC<ActionButtonProps> = ({ onClick, disabled, loading, success, color, label }) => {
-  // Single accent: primary (indigo) for Save, neutral for everything else.
+const ActionButton: React.FC<ActionButtonProps> = ({ onClick, disabled, loading, success, color, label, compact }) => {
   const isPrimary = color === 'green';
+  const isDanger = color === 'red' && compact;
   const activeStyles = isPrimary
     ? 'bg-indigo-600 hover:bg-indigo-700 text-white dark:bg-indigo-500 dark:hover:bg-indigo-600'
-    : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800';
+    : isDanger
+      ? 'bg-rose-600 hover:bg-rose-700 text-white dark:bg-rose-500 dark:hover:bg-rose-600'
+      : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800';
   const disabledStyles = 'bg-slate-200 dark:bg-slate-700 text-slate-400 dark:text-slate-500 cursor-not-allowed';
 
   return (
     <button
+      type="button"
       onClick={onClick}
       disabled={disabled || loading}
       className={cn(
-        'h-7 px-2.5 text-xs font-medium rounded-md min-w-[64px] text-center transition-colors duration-150',
+        'h-7 px-2.5 text-xs font-medium rounded-md text-center transition-colors duration-150',
+        compact ? 'px-2 min-w-0' : 'min-w-[64px]',
         disabled || loading ? disabledStyles : activeStyles,
       )}>
       {loading ? `${label}...` : success ? `${label} ✓` : label}
@@ -69,283 +90,102 @@ const ActionButton: React.FC<ActionButtonProps> = ({ onClick, disabled, loading,
   );
 };
 
+function getPresetDisplayName(preset: CustomInstructionPreset, t: (key: any, vars?: any) => string): string {
+  if (preset.id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID && preset.name === DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME) {
+    return t('instructions.defaultPresetName');
+  }
+  return preset.name;
+}
+
+function triggerJsonDownload(json: string, fileName: string): void {
+  const blob = new Blob([json], { type: 'application/json' });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
 const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools }) => {
   const { t } = useI18n();
-  // Use Zustand hooks for user preferences and tool enablement
   const { preferences, updatePreferences } = useUserPreferences();
+  const { presets, activePresetId, customInstructions, customInstructionsEnabled } = useCustomInstructionsPresets();
   const { enabledTools: enabledToolsSet, isToolEnabled } = useToolEnablement();
+
+  const activePreset = useMemo(
+    () => getActiveCustomInstructionPreset({ presets, activePresetId }),
+    [presets, activePresetId],
+  );
 
   const [instructions, setInstructions] = useState('');
   const [isEditing, setIsEditing] = useState(false);
-  const [isInserting, setIsInserting] = useState(false);
-  const [isAttaching, setIsAttaching] = useState(false);
-  const [isCopying, setIsCopying] = useState(false);
-  const [copySuccess, setCopySuccess] = useState(false);
-  const [insertSuccess, setInsertSuccess] = useState(false);
-  const [attachSuccess, setAttachSuccess] = useState(false);
 
-  // Custom instructions state - get from preferences
-  const [customInstructions, setCustomInstructions] = useState(preferences.customInstructions || '');
-  const [customInstructionsEnabled, setCustomInstructionsEnabled] = useState(preferences.customInstructionsEnabled || false);
+  // Custom instructions editing & preset UI state
   const [isEditingCustom, setIsEditingCustom] = useState(false);
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [editingPresetName, setEditingPresetName] = useState<string>(DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME);
+  const [draftContent, setDraftContent] = useState('');
+  const [saveDeletedRecovery, setSaveDeletedRecovery] = useState(false);
+  const [isMutatingPreset, setIsMutatingPreset] = useState(false);
+
+  const [presetActionMode, setPresetActionMode] = useState<PresetActionMode>('idle');
+  const [actionTargetPresetId, setActionTargetPresetId] = useState<string | null>(null);
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const actionTargetPreset = useMemo(
+    () => (actionTargetPresetId ? presets.find(preset => preset.id === actionTargetPresetId) ?? null : null),
+    [actionTargetPresetId, presets],
+  );
+  const [presetActionError, setPresetActionError] = useState<string | null>(null);
+  const [pendingBundleImport, setPendingBundleImport] = useState<CustomInstructionsBundleImportPayload | null>(null);
   const [storageFeedback, setStorageFeedback] = useState<StorageFeedback | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const presetNameInputRef = useRef<HTMLInputElement>(null);
+  const customTextareaRef = useRef<HTMLTextAreaElement>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Memoize tools to prevent unnecessary regeneration - use deep comparison of tool data
-  const toolsSignature = useMemo(() => {
-    return tools.map(tool => `${tool.name}:${tool.description || ''}`).sort().join('|');
-  }, [tools]);
-
-  // Memoize enabled tools signature to track changes in tool enablement
-  const enabledToolsSignature = useMemo(() => {
-    const enabledToolNames = tools
-      .filter(tool => isToolEnabled(tool.name))
-      .map(tool => tool.name)
-      .sort()
-      .join('|');
-    return enabledToolNames;
-  }, [tools, isToolEnabled, enabledToolsSet]);
-
-  // Filter tools to only include enabled ones for instruction generation
-  const enabledTools = useMemo(() => {
-    return tools.filter(tool => isToolEnabled(tool.name));
-  }, [tools, isToolEnabled, enabledToolsSet]);
-
-  // Memoize custom instructions key to prevent unnecessary updates
-  const customInstructionsKey = useMemo(() => {
-    return `${customInstructionsEnabled}:${customInstructions}`;
-  }, [customInstructions, customInstructionsEnabled]);
-
-  // Sync local state when preferences change, but never clobber an in-progress
-  // draft while the user is editing custom instructions. The enabled flag is
-  // always synced so cross-tab toggles and startup hydration are reflected.
-  useEffect(() => {
-    setCustomInstructionsEnabled(preferences.customInstructionsEnabled || false);
-    if (!isEditingCustom) {
-      setCustomInstructions(preferences.customInstructions || '');
-    }
-  }, [preferences.customInstructions, preferences.customInstructionsEnabled, isEditingCustom]);
-
-  // Generate instructions with custom instructions - memoized to prevent excessive calls
-  const generateCurrentInstructions = useCallback(() => {
-    // return generateInstructions(enabledTools, customInstructions, customInstructionsEnabled);
-
-    // if (adapter.name === 'OpenRouterAdapter') {
-    //   return generateInstructions(enabledTools, customInstructions, customInstructionsEnabled);
-    // }
-
-    return generateInstructionsForPreferences(
-      {
-        promptMode: preferences.promptMode,
-        customInstructions,
-        customInstructionsEnabled,
-        useRtkWithWebCodex: preferences.useRtkWithWebCodex || false,
-      },
-      enabledTools,
-    );
-  }, [
-    enabledTools,
-    customInstructions,
-    customInstructionsEnabled,
-    preferences.promptMode,
-    preferences.useRtkWithWebCodex,
-  ]);
-
-  // Memoize the actual current instructions to prevent unnecessary re-calculations
-  const currentInstructions = useMemo(() => {
-    return generateCurrentInstructions();
-  }, [generateCurrentInstructions]);
-
-  // Update instructions when tools or tool enablement changes or custom instructions change
-  useEffect(() => {
-    // Also runs with zero tools so the popover gets the "No tools available" text instead of loading forever
-    logMessage(`[InstructionManager] Regenerating instructions based on ${enabledTools.length}/${tools.length} enabled tools`);
-    setInstructions(currentInstructions);
-    // Force update global state to ensure sync
-    instructionsState.setInstructions(currentInstructions);
-
-    return () => {
-      logMessage('[InstructionManager] Cleaning up instruction generator effect');
-    };
-  }, [toolsSignature, enabledToolsSignature, customInstructionsKey, currentInstructions, enabledTools.length, tools.length]);
-
-  // Force instruction regeneration and global sync when enablement changes
-  const forceInstructionUpdate = useCallback(() => {
-    if (tools.length > 0) {
-      const newInstructions = generateCurrentInstructions();
-      logMessage(`[InstructionManager] Force updating instructions based on ${enabledTools.length}/${tools.length} enabled tools`);
-      setInstructions(newInstructions);
-      // Force global state update
-      instructionsState.setInstructions(newInstructions);
-    }
-  }, [tools.length, generateCurrentInstructions, enabledTools.length]);
-
-  // Watch for changes in enabled tools count and force update when it changes
-  const [previousEnabledCount, setPreviousEnabledCount] = useState(enabledTools.length);
-  useEffect(() => {
-    if (previousEnabledCount !== enabledTools.length) {
-      setPreviousEnabledCount(enabledTools.length);
-      // Small delay to ensure store updates have propagated
-      setTimeout(() => {
-        forceInstructionUpdate();
-      }, 50);
-    }
-  }, [enabledTools.length, previousEnabledCount, forceInstructionUpdate]);
-
-  // Debug effect to monitor instruction changes
-  useEffect(() => {
-    logMessage(`[InstructionManager] Instructions updated (${instructions.length} chars)`);
-  }, [instructions]);
-
-  // Enhanced tool enablement change detection using a simpler approach
-  useEffect(() => {
-    let timeoutId: NodeJS.Timeout;
-    
-    // Create a function to check for changes and update instructions
-    const checkAndUpdateInstructions = () => {
-      if (tools.length > 0) {
-        const newInstructions = generateCurrentInstructions();
-        if (newInstructions !== instructions) {
-          logMessage('[InstructionManager] Detected tool enablement change, updating instructions');
-          setInstructions(newInstructions);
-          instructionsState.setInstructions(newInstructions);
-        }
+  const formatMutationError = useCallback(
+    (error: CustomInstructionsMutationError): string => {
+      switch (error) {
+        case 'invalid_name':
+          return t('instructions.errorInvalidName', { max: MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH });
+        case 'duplicate_name':
+          return t('instructions.errorDuplicateName');
+        case 'max_presets_exceeded':
+          return t('instructions.errorMaxPresets', { max: MAX_CUSTOM_INSTRUCTION_PRESETS });
+        case 'preset_not_found':
+          return t('instructions.errorPresetNotFound');
+        case 'cannot_delete_last':
+          return t('instructions.presetCannotDeleteLast');
+        case 'too_large':
+          return t('instructions.errorTooLarge');
+        default:
+          return t('instructions.errorStorage');
       }
-    };
+    },
+    [t],
+  );
 
-    // Set up a periodic check (every 500ms) to catch any missed updates
-    timeoutId = setInterval(checkAndUpdateInstructions, 500);
-
-    return () => {
-      clearInterval(timeoutId);
-    };
-  }, [tools.length, generateCurrentInstructions, instructions]);
-
-  // Update global state when local state changes - separate effect for reliability
-  useEffect(() => {
-    // Don't update if we're in the middle of a global state update
-    if (instructionsState.updating) {
-      return;
-    }
-
-    // Always update global state when local instructions change (unless it's from global state update)
-    if (instructionsState.instructions !== instructions && instructions) {
-      logMessage('[InstructionManager] Updating global state with new instructions');
-      instructionsState.setInstructions(instructions);
-    }
-  }, [instructions]);
-
-  // Update local state when global state changes (sync with MCPPopover)
-  useEffect(() => {
-    const unsubscribe = instructionsState.subscribe(newInstructions => {
-      // Only update local state if it's different from current instructions
-      if (newInstructions !== instructions) {
-        logMessage('[InstructionManager] Syncing instructions from global state');
-        setInstructions(newInstructions);
+  const formatImportError = useCallback(
+    (error: CustomInstructionsImportErrorCode): string => {
+      switch (error) {
+        case 'too_large':
+          return t('instructions.importErrorTooLarge');
+        case 'invalid_json':
+          return t('instructions.importErrorInvalidJson');
+        case 'missing_field':
+          return t('instructions.importErrorMissingField');
+        case 'unsupported_version':
+          return t('instructions.importErrorUnsupportedVersion');
+        case 'max_presets_exceeded':
+          return t('instructions.importErrorMaxPresets', { max: MAX_CUSTOM_INSTRUCTION_PRESETS });
       }
-    });
-
-    return unsubscribe;
-  }, []); // Empty dependency array to avoid recreating subscription
-
-  const handleInsertInChat = useCallback(async () => {
-    if (!instructions) return;
-
-    setIsInserting(true);
-    setInsertSuccess(false);
-    try {
-      logMessage('Inserting instructions into chat');
-      adapter.insertTextIntoInput(instructions);
-      setInsertSuccess(true);
-      setTimeout(() => setInsertSuccess(false), 2000);
-    } catch (error) {
-      logger.error('Error inserting instructions:', error);
-    } finally {
-      setIsInserting(false);
-    }
-  }, [adapter, instructions]);
-
-  const handleCopyToClipboard = useCallback(async () => {
-    if (!instructions) return;
-
-    setIsCopying(true);
-    setCopySuccess(false);
-    try {
-      logMessage('Copying instructions to clipboard');
-      await navigator.clipboard.writeText(instructions);
-      setCopySuccess(true);
-      setTimeout(() => setCopySuccess(false), 2000);
-    } catch (error) {
-      logger.error('Error copying instructions to clipboard:', error);
-    } finally {
-      setIsCopying(false);
-    }
-  }, [instructions]);
-
-  const handleAttachAsFile = useCallback(async () => {
-    if (!instructions || !adapter.supportsFileUpload()) return;
-
-    setIsAttaching(true);
-    setAttachSuccess(false);
-    try {
-      const isPerplexity = adapter.name === 'Perplexity';
-      const isGemini = adapter.name === 'Gemini';
-      const fileType = isPerplexity || isGemini ? 'text/plain' : 'text/markdown';
-      const fileExtension = isPerplexity || isGemini ? '.txt' : '.md';
-      const fileName = `instructions${fileExtension}`;
-
-      logMessage(`Attaching instructions as ${fileName}`);
-      const file = new File([instructions], fileName, { type: fileType });
-      await adapter.attachFile(file);
-      setAttachSuccess(true);
-      setTimeout(() => setAttachSuccess(false), 2000);
-    } catch (error) {
-      logger.error('Error attaching instructions as file:', error);
-    } finally {
-      setIsAttaching(false);
-    }
-  }, [adapter, instructions]);
-
-  const handleSave = useCallback(() => {
-    setIsEditing(false);
-    // Update global state
-    instructionsState.setInstructions(instructions);
-  }, [instructions]);
-
-  const handleCancel = useCallback(() => {
-    const originalInstructions = generateCurrentInstructions();
-    setInstructions(originalInstructions);
-    // Update global state
-    instructionsState.setInstructions(originalInstructions);
-    setIsEditing(false);
-  }, [generateCurrentInstructions]);
-
-  // Custom instructions handlers
-  const handleCustomInstructionsToggle = useCallback(async (enabled: boolean) => {
-    setCustomInstructionsEnabled(enabled);
-    try {
-      updatePreferences({ customInstructionsEnabled: enabled });
-      logMessage(`Custom instructions ${enabled ? 'enabled' : 'disabled'}`);
-    } catch (error) {
-      logMessage(`Error saving custom instructions toggle: ${error}`);
-    }
-  }, [updatePreferences]);
-
-  const handleCustomInstructionsSave = useCallback(async () => {
-    setIsEditingCustom(false);
-    try {
-      updatePreferences({ customInstructions });
-      logMessage('Custom instructions saved');
-    } catch (error) {
-      logMessage(`Error saving custom instructions: ${error}`);
-    }
-  }, [customInstructions, updatePreferences]);
-
-  const handleCustomInstructionsCancel = useCallback(() => {
-    setCustomInstructions(preferences.customInstructions || '');
-    setIsEditingCustom(false);
-  }, [preferences]);
+    },
+    [t],
+  );
 
   const showStorageFeedback = useCallback((feedback: StorageFeedback) => {
     setStorageFeedback(feedback);
@@ -370,43 +210,502 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     [],
   );
 
-  const handleExportCustomInstructions = useCallback(() => {
-    if (!customInstructions.trim()) return;
+  useEffect(() => {
+    if (presetActionMode === 'creating' || presetActionMode === 'renaming') {
+      presetNameInputRef.current?.focus();
+      presetNameInputRef.current?.select();
+    }
+  }, [presetActionMode]);
 
+  useEffect(() => {
+    if (!isMutatingPreset && (presetActionMode === 'renaming' || presetActionMode === 'confirm-delete') && !actionTargetPreset) {
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      setPresetActionError(null);
+      showStorageFeedback({ kind: 'error', message: t('instructions.errorPresetNotFound') });
+    }
+  }, [actionTargetPreset, isMutatingPreset, presetActionMode, showStorageFeedback, t]);
+
+  useEffect(() => {
+    if (isEditingCustom) {
+      customTextareaRef.current?.focus();
+    }
+  }, [isEditingCustom]);
+
+  // Memoize tools to prevent unnecessary regeneration
+  const toolsSignature = useMemo(() => {
+    return tools
+      .map(tool => `${tool.name}:${tool.description || ''}`)
+      .sort()
+      .join('|');
+  }, [tools]);
+
+  const enabledToolsSignature = useMemo(() => {
+    return tools
+      .filter(tool => isToolEnabled(tool.name))
+      .map(tool => tool.name)
+      .sort()
+      .join('|');
+  }, [tools, isToolEnabled, enabledToolsSet]);
+
+  const enabledTools = useMemo(() => {
+    return tools.filter(tool => isToolEnabled(tool.name));
+  }, [tools, isToolEnabled, enabledToolsSet]);
+
+  // Main instructions strictly consume the saved active preset from the store,
+  // never unsaved draftContent.
+  const customInstructionsKey = useMemo(() => {
+    return `${customInstructionsEnabled}:${activePresetId}:${customInstructions}`;
+  }, [customInstructions, customInstructionsEnabled, activePresetId]);
+
+  const generateCurrentInstructions = useCallback(() => {
+    return generateInstructionsForPreferences(
+      {
+        promptMode: preferences.promptMode,
+        customInstructions,
+        customInstructionsEnabled,
+        useRtkWithWebCodex: preferences.useRtkWithWebCodex || false,
+      },
+      enabledTools,
+    );
+  }, [
+    enabledTools,
+    customInstructions,
+    customInstructionsEnabled,
+    preferences.promptMode,
+    preferences.useRtkWithWebCodex,
+  ]);
+
+  const currentInstructions = useMemo(() => {
+    return generateCurrentInstructions();
+  }, [generateCurrentInstructions]);
+
+  useEffect(() => {
+    logMessage(`[InstructionManager] Regenerating instructions based on ${enabledTools.length}/${tools.length} enabled tools`);
+    setInstructions(currentInstructions);
+    instructionsState.setInstructions(currentInstructions);
+
+    return () => {
+      logMessage('[InstructionManager] Cleaning up instruction generator effect');
+    };
+  }, [toolsSignature, enabledToolsSignature, customInstructionsKey, currentInstructions, enabledTools.length, tools.length]);
+
+  const forceInstructionUpdate = useCallback(() => {
+    if (tools.length > 0) {
+      const newInstructions = generateCurrentInstructions();
+      logMessage(`[InstructionManager] Force updating instructions based on ${enabledTools.length}/${tools.length} enabled tools`);
+      setInstructions(newInstructions);
+      instructionsState.setInstructions(newInstructions);
+    }
+  }, [tools.length, generateCurrentInstructions, enabledTools.length]);
+
+  const [previousEnabledCount, setPreviousEnabledCount] = useState(enabledTools.length);
+  useEffect(() => {
+    if (previousEnabledCount !== enabledTools.length) {
+      setPreviousEnabledCount(enabledTools.length);
+      setTimeout(() => {
+        forceInstructionUpdate();
+      }, 50);
+    }
+  }, [enabledTools.length, previousEnabledCount, forceInstructionUpdate]);
+
+  useEffect(() => {
+    logMessage(`[InstructionManager] Instructions updated (${instructions.length} chars)`);
+  }, [instructions]);
+
+  useEffect(() => {
+    const checkAndUpdateInstructions = () => {
+      if (tools.length > 0) {
+        const newInstructions = generateCurrentInstructions();
+        if (newInstructions !== instructions) {
+          logMessage('[InstructionManager] Detected tool enablement change, updating instructions');
+          setInstructions(newInstructions);
+          instructionsState.setInstructions(newInstructions);
+        }
+      }
+    };
+
+    const timeoutId = setInterval(checkAndUpdateInstructions, 500);
+    return () => {
+      clearInterval(timeoutId);
+    };
+  }, [tools.length, generateCurrentInstructions, instructions]);
+
+  useEffect(() => {
+    if (instructionsState.updating) {
+      return;
+    }
+    if (instructionsState.instructions !== instructions && instructions) {
+      logMessage('[InstructionManager] Updating global state with new instructions');
+      instructionsState.setInstructions(instructions);
+    }
+  }, [instructions]);
+
+  useEffect(() => {
+    const unsubscribe = instructionsState.subscribe(newInstructions => {
+      if (newInstructions !== instructions) {
+        logMessage('[InstructionManager] Syncing instructions from global state');
+        setInstructions(newInstructions);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const handleSave = useCallback(() => {
+    setIsEditing(false);
+    instructionsState.setInstructions(instructions);
+  }, [instructions]);
+
+  const handleCancel = useCallback(() => {
+    const originalInstructions = generateCurrentInstructions();
+    setInstructions(originalInstructions);
+    instructionsState.setInstructions(originalInstructions);
+    setIsEditing(false);
+  }, [generateCurrentInstructions]);
+  // Custom instructions & preset handlers
+  const handleCustomInstructionsToggle = useCallback(
+    async (enabled: boolean) => {
+      setIsMutatingPreset(true);
+      try {
+        const response = await setCustomInstructionsEnabled(enabled);
+        if (!response.ok) {
+          showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+          return;
+        }
+        logMessage(`Custom instructions ${enabled ? 'enabled' : 'disabled'}`);
+      } finally {
+        setIsMutatingPreset(false);
+      }
+    },
+    [formatMutationError, showStorageFeedback],
+  );
+
+  const handleSelectPreset = useCallback(
+    async (presetId: string) => {
+      if (isEditingCustom || presetId === activePreset.id) return;
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      setPresetActionError(null);
+      setPendingBundleImport(null);
+      setIsMutatingPreset(true);
+      try {
+        const response = await selectCustomInstructionPreset(presetId);
+        if (!response.ok) {
+          showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+        }
+      } finally {
+        setIsMutatingPreset(false);
+      }
+    },
+    [activePreset.id, formatMutationError, isEditingCustom, showStorageFeedback],
+  );
+
+  const handleStartEditCustom = useCallback(() => {
+    setPresetActionMode('idle');
+    setActionTargetPresetId(null);
+    setPresetActionError(null);
+    setPendingBundleImport(null);
+    setSaveDeletedRecovery(false);
+    setEditingPresetId(activePreset.id);
+    setEditingPresetName(activePreset.name);
+    setDraftContent(activePreset.content);
+    setIsEditingCustom(true);
+  }, [activePreset]);
+
+  const handleCustomInstructionsSave = useCallback(async () => {
+    const targetId = editingPresetId ?? activePreset.id;
+    setIsMutatingPreset(true);
     try {
-      const exportResult = createCustomInstructionsExportFile({ customInstructions, customInstructionsEnabled });
+      const response = await updateCustomInstructionPreset(targetId, { content: draftContent });
+      if (!response.ok) {
+        if (response.error === 'preset_not_found') {
+          setSaveDeletedRecovery(true);
+          setStorageFeedback(null);
+          if (feedbackTimerRef.current !== null) {
+            clearTimeout(feedbackTimerRef.current);
+            feedbackTimerRef.current = null;
+          }
+          return;
+        }
+        showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+        return;
+      }
+      setIsEditingCustom(false);
+      setEditingPresetId(null);
+      setSaveDeletedRecovery(false);
+      showStorageFeedback({ kind: 'success', message: t('instructions.presetSaved') });
+      logMessage('Custom instructions saved');
+    } finally {
+      setIsMutatingPreset(false);
+    }
+  }, [activePreset.id, draftContent, editingPresetId, formatMutationError, showStorageFeedback, t]);
+
+  const handleSaveDraftAsNewPreset = useCallback(async () => {
+    const fallbackName = resolveUniquePresetName(editingPresetName, presets, DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME);
+    setIsMutatingPreset(true);
+    try {
+      const response = await createCustomInstructionPreset(fallbackName, draftContent, true);
+      if (!response.ok) {
+        showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+        return;
+      }
+      setIsEditingCustom(false);
+      setEditingPresetId(null);
+      setSaveDeletedRecovery(false);
+      showStorageFeedback({ kind: 'success', message: t('instructions.presetCreated') });
+    } finally {
+      setIsMutatingPreset(false);
+    }
+  }, [draftContent, editingPresetName, formatMutationError, presets, showStorageFeedback, t]);
+
+  const handleCustomInstructionsCancel = useCallback(() => {
+    setIsEditingCustom(false);
+    setEditingPresetId(null);
+    setSaveDeletedRecovery(false);
+    setDraftContent(activePreset.content);
+  }, [activePreset.content]);
+
+  const handleOpenCreatePreset = useCallback(() => {
+    if (isEditingCustom) return;
+    if (presets.length >= MAX_CUSTOM_INSTRUCTION_PRESETS) {
+      showStorageFeedback({
+        kind: 'error',
+        message: t('instructions.errorMaxPresets', { max: MAX_CUSTOM_INSTRUCTION_PRESETS }),
+      });
+      return;
+    }
+    setPendingBundleImport(null);
+    setActionTargetPresetId(null);
+    setPresetActionMode('creating');
+    setPresetNameInput('');
+    setPresetActionError(null);
+  }, [isEditingCustom, presets.length, showStorageFeedback, t]);
+
+  const handleOpenRenamePreset = useCallback(() => {
+    if (isEditingCustom) return;
+    setPendingBundleImport(null);
+    setActionTargetPresetId(activePreset.id);
+    setPresetActionMode('renaming');
+    setPresetNameInput(getPresetDisplayName(activePreset, t));
+    setPresetActionError(null);
+  }, [activePreset, isEditingCustom, t]);
+
+  const handleOpenDeletePreset = useCallback(() => {
+    if (isEditingCustom || presets.length <= 1) return;
+    setPendingBundleImport(null);
+    setActionTargetPresetId(activePreset.id);
+    setPresetActionMode('confirm-delete');
+    setPresetActionError(null);
+  }, [activePreset.id, isEditingCustom, presets.length]);
+
+  const handleCancelPresetAction = useCallback(() => {
+    setPresetActionMode('idle');
+    setActionTargetPresetId(null);
+    setPresetActionError(null);
+  }, []);
+
+  const handleSubmitPresetName = useCallback(async () => {
+    if (presetActionMode === 'renaming' && (!actionTargetPresetId || !actionTargetPreset)) {
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      setPresetActionError(null);
+      showStorageFeedback({ kind: 'error', message: t('instructions.errorPresetNotFound') });
+      return;
+    }
+
+    const excludeId = presetActionMode === 'renaming' ? (actionTargetPresetId ?? undefined) : undefined;
+    const validation = validatePresetName(presetNameInput, presets, excludeId);
+    if (!validation.ok) {
+      setPresetActionError(formatMutationError(validation.error));
+      return;
+    }
+
+    const localizedDefaultName = t('instructions.defaultPresetName');
+    const isUnrenamedDefault = (preset: CustomInstructionPreset) =>
+      preset.id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID && preset.name === DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME;
+
+    if (
+      presetActionMode === 'renaming' &&
+      actionTargetPreset &&
+      isUnrenamedDefault(actionTargetPreset) &&
+      (validation.name.toLowerCase() === localizedDefaultName.toLowerCase() ||
+        validation.name.toLowerCase() === DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME.toLowerCase())
+    ) {
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      setPresetNameInput('');
+      setPresetActionError(null);
+      return;
+    }
+
+    const conflictsWithLocalizedDefault = presets.some(
+      preset =>
+        preset.id !== excludeId &&
+        isUnrenamedDefault(preset) &&
+        getPresetDisplayName(preset, t).toLowerCase() === validation.name.toLowerCase(),
+    );
+    if (conflictsWithLocalizedDefault) {
+      setPresetActionError(formatMutationError('duplicate_name'));
+      return;
+    }
+
+    setIsMutatingPreset(true);
+    setPresetActionError(null);
+    try {
+      if (presetActionMode === 'creating') {
+        const response = await createCustomInstructionPreset(validation.name, '', true);
+        if (!response.ok) {
+          setPresetActionError(formatMutationError(response.error));
+          return;
+        }
+        setPresetActionMode('idle');
+        setActionTargetPresetId(null);
+        setPresetNameInput('');
+        const createdId = response.createdPresetId ?? response.record?.activePresetId ?? null;
+        setEditingPresetId(createdId);
+        setEditingPresetName(validation.name);
+        setDraftContent('');
+        setSaveDeletedRecovery(false);
+        setIsEditingCustom(true);
+        showStorageFeedback({ kind: 'success', message: t('instructions.presetCreated') });
+      } else if (presetActionMode === 'renaming' && actionTargetPresetId) {
+        const response = await updateCustomInstructionPreset(actionTargetPresetId, { name: validation.name });
+        if (!response.ok) {
+          setPresetActionError(formatMutationError(response.error));
+          return;
+        }
+        setPresetActionMode('idle');
+        setActionTargetPresetId(null);
+        setPresetNameInput('');
+        showStorageFeedback({ kind: 'success', message: t('instructions.presetRenamed') });
+      }
+    } finally {
+      setIsMutatingPreset(false);
+    }
+  }, [
+    actionTargetPreset,
+    actionTargetPresetId,
+    formatMutationError,
+    presetActionMode,
+    presetNameInput,
+    presets,
+    showStorageFeedback,
+    t,
+  ]);
+
+  const handleConfirmDeletePreset = useCallback(async () => {
+    if (!actionTargetPresetId || !actionTargetPreset) {
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      showStorageFeedback({ kind: 'error', message: t('instructions.errorPresetNotFound') });
+      return;
+    }
+    if (presets.length <= 1) {
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      showStorageFeedback({ kind: 'error', message: t('instructions.presetCannotDeleteLast') });
+      return;
+    }
+    setIsMutatingPreset(true);
+    try {
+      const response = await deleteCustomInstructionPreset(actionTargetPresetId);
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      if (!response.ok) {
+        showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+        return;
+      }
+      showStorageFeedback({ kind: 'success', message: t('instructions.presetDeleted') });
+    } finally {
+      setIsMutatingPreset(false);
+    }
+  }, [actionTargetPreset, actionTargetPresetId, formatMutationError, presets.length, showStorageFeedback, t]);
+
+  const handleExportCurrentPreset = useCallback(() => {
+    try {
+      const exportResult = createCustomInstructionsExportFile({
+        name: activePreset.name,
+        content: activePreset.content,
+        customInstructionsEnabled,
+      });
       if (!exportResult.ok) {
         showStorageFeedback({ kind: 'error', message: t('instructions.exportErrorTooLarge') });
         return;
       }
-
-      const blob = new Blob([exportResult.json], { type: 'application/json' });
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      triggerJsonDownload(exportResult.json, CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME);
       showStorageFeedback({ kind: 'success', message: t('instructions.exported') });
-      logMessage('Custom instructions exported');
+      logMessage('Custom instructions preset exported');
     } catch (error) {
       logger.error('Error exporting custom instructions:', error);
     }
-  }, [customInstructions, customInstructionsEnabled, showStorageFeedback, t]);
+  }, [activePreset, customInstructionsEnabled, showStorageFeedback, t]);
+
+  const handleExportAllPresets = useCallback(() => {
+    try {
+      const exportResult = createCustomInstructionsBundleExportFile({
+        schemaVersion: 2,
+        customInstructionsEnabled,
+        activePresetId: activePreset.id,
+        presets,
+      });
+      if (!exportResult.ok) {
+        showStorageFeedback({ kind: 'error', message: t('instructions.exportErrorTooLarge') });
+        return;
+      }
+      triggerJsonDownload(exportResult.json, CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME);
+      showStorageFeedback({ kind: 'success', message: t('instructions.exported') });
+      logMessage('All custom instruction presets exported');
+    } catch (error) {
+      logger.error('Error exporting all custom instruction presets:', error);
+    }
+  }, [activePreset.id, customInstructionsEnabled, presets, showStorageFeedback, t]);
+
+  const executeBundleImport = useCallback(
+    async (
+      strategy: 'merge-bundle' | 'replace-all',
+      payload: CustomInstructionsBundleImportPayload,
+      options?: { requireInitialEmpty?: boolean },
+    ) => {
+      setIsMutatingPreset(true);
+      try {
+        const response = await importCustomInstructionPresets(strategy, payload, options);
+        if (!response.ok) {
+          if (response.error === 'not_initial_empty') {
+            setPendingBundleImport(payload);
+            return;
+          }
+          setPendingBundleImport(null);
+          showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+          return;
+        }
+        setPendingBundleImport(null);
+        showStorageFeedback({
+          kind: 'success',
+          message: t('instructions.importedBundle', { count: payload.presets.length }),
+        });
+        logMessage(`Custom instruction bundle imported (${strategy})`);
+      } finally {
+        setIsMutatingPreset(false);
+      }
+    },
+    [formatMutationError, showStorageFeedback, t],
+  );
 
   const handleImportFileChange = useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
       const input = event.target;
       const file = input.files?.[0];
-      // Reset so re-selecting the same file fires onChange again.
       input.value = '';
       if (!file) return;
 
+      setPresetActionMode('idle');
+      setActionTargetPresetId(null);
+      setPresetActionError(null);
+      setPendingBundleImport(null);
+
       const preflight = preflightCustomInstructionsImportFile(file);
       if (!preflight.ok) {
-        showStorageFeedback({ kind: 'error', message: t(IMPORT_ERROR_MESSAGE_KEYS[preflight.error]) });
+        showStorageFeedback({ kind: 'error', message: formatImportError(preflight.error) });
         return;
       }
 
@@ -414,26 +713,44 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
         const rawText = await file.text();
         const result = parseCustomInstructionsImport(rawText, file.name);
         if (!result.ok) {
-          showStorageFeedback({ kind: 'error', message: t(IMPORT_ERROR_MESSAGE_KEYS[result.error]) });
+          showStorageFeedback({ kind: 'error', message: formatImportError(result.error) });
           return;
         }
 
-        setCustomInstructions(result.value.customInstructions);
-        setCustomInstructionsEnabled(result.value.customInstructionsEnabled);
-        setIsEditingCustom(false);
-        updatePreferences({
-          customInstructions: result.value.customInstructions,
-          customInstructionsEnabled: result.value.customInstructionsEnabled,
-        });
-        showStorageFeedback({ kind: 'success', message: t('instructions.imported') });
-        logMessage('Custom instructions imported');
+        if (result.payload.kind === 'single') {
+          setIsMutatingPreset(true);
+          try {
+            const response = await importCustomInstructionPresets('add-single', result.payload);
+            if (!response.ok) {
+              showStorageFeedback({ kind: 'error', message: formatMutationError(response.error) });
+              return;
+            }
+            setIsEditingCustom(false);
+            setEditingPresetId(null);
+            setSaveDeletedRecovery(false);
+            showStorageFeedback({ kind: 'success', message: t('instructions.imported') });
+            logMessage('Custom instructions imported');
+          } finally {
+            setIsMutatingPreset(false);
+          }
+          return;
+        }
+
+        const latestPresets = useUIStore.getState().customInstructionPresets;
+        if (isInitialEmptyDefaultState({ presets: latestPresets })) {
+          await executeBundleImport('replace-all', result.payload, { requireInitialEmpty: true });
+        } else {
+          setPendingBundleImport(result.payload);
+        }
       } catch (error) {
         logger.error('Error importing custom instructions:', error);
         showStorageFeedback({ kind: 'error', message: t('instructions.importErrorRead') });
       }
     },
-    [showStorageFeedback, t, updatePreferences],
+    [executeBundleImport, formatImportError, formatMutationError, showStorageFeedback, t],
   );
+
+  const canDeletePreset = presets.length > 1;
 
   return (
     <div className="space-y-3 pt-1">
@@ -464,11 +781,12 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
         <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center">
           <div className="flex items-center gap-2">
             <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t('instructions.customTitle')}</span>
-            <label className="flex items-center gap-1.5">
+            <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={customInstructionsEnabled}
-                onChange={e => handleCustomInstructionsToggle(e.target.checked)}
+                disabled={isMutatingPreset}
+                onChange={e => void handleCustomInstructionsToggle(e.target.checked)}
                 className="h-4 w-4 rounded accent-indigo-600"
               />
               <span className="text-xs text-slate-500 dark:text-slate-400">{t('common.enable')}</span>
@@ -477,64 +795,262 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
           <div className="flex items-center gap-1.5">
             {isEditingCustom ? (
               <>
-                <ActionButton onClick={handleCustomInstructionsSave} color="green" label={t('common.save')} />
-                <ActionButton onClick={handleCustomInstructionsCancel} color="red" label={t('common.cancel')} />
+                <ActionButton
+                  onClick={() => void handleCustomInstructionsSave()}
+                  disabled={isMutatingPreset}
+                  color="green"
+                  label={t('common.save')}
+                />
+                <ActionButton
+                  onClick={handleCustomInstructionsCancel}
+                  disabled={isMutatingPreset}
+                  color="red"
+                  label={t('common.cancel')}
+                />
               </>
             ) : (
               <ActionButton
-                onClick={() => setIsEditingCustom(true)}
+                onClick={handleStartEditCustom}
+                disabled={isMutatingPreset}
                 color="blue"
                 label={t('common.edit')}
-                disabled={!customInstructionsEnabled}
               />
             )}
           </div>
         </div>
 
-        <div className="p-3 bg-white dark:bg-slate-900">
-          {isEditingCustom ? (
-            <textarea
-              value={customInstructions}
-              onChange={e => setCustomInstructions(e.target.value)}
-              placeholder={t('instructions.customPlaceholder')}
-              className="w-full h-32 p-2 text-sm border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-200"
-            />
-          ) : (
-            <div className="max-h-32 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent">
-              {customInstructionsEnabled && customInstructions ? (
-                <pre className="text-[11px] font-mono bg-slate-50 dark:bg-slate-800 p-3 rounded-md overflow-x-auto text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
-                  {customInstructions}
-                </pre>
-              ) : (
-                <div className="text-xs text-slate-500 dark:text-slate-400 italic p-3">
-                  {customInstructionsEnabled ? t('instructions.customEmpty') : t('instructions.customDisabled')}
-                </div>
+        {/* Preset Selector & Inline Management Bar */}
+        <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 space-y-1.5">
+          {presetActionMode === 'idle' && (
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label={t('instructions.presetSelectAria')}
+                value={activePreset.id}
+                disabled={isEditingCustom || isMutatingPreset}
+                onChange={e => void handleSelectPreset(e.target.value)}
+                className="flex-1 min-w-0 h-7 px-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed">
+                {presets.map(preset => (
+                  <option key={preset.id} value={preset.id}>
+                    {getPresetDisplayName(preset, t)}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleOpenCreatePreset}
+                disabled={isEditingCustom || isMutatingPreset || presets.length >= MAX_CUSTOM_INSTRUCTION_PRESETS}
+                aria-label={t('instructions.presetNew')}
+                title={t('instructions.presetNew')}
+                className="h-7 w-7 shrink-0 flex items-center justify-center text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                +
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenRenamePreset}
+                disabled={isEditingCustom || isMutatingPreset}
+                aria-label={t('instructions.presetRename')}
+                title={t('instructions.presetRename')}
+                className="h-7 w-7 shrink-0 flex items-center justify-center text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                ✎
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenDeletePreset}
+                disabled={isEditingCustom || isMutatingPreset || !canDeletePreset}
+                aria-label={t('instructions.presetDelete')}
+                title={canDeletePreset ? t('instructions.presetDelete') : t('instructions.presetCannotDeleteLast')}
+                className="h-7 w-7 shrink-0 flex items-center justify-center text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 disabled:opacity-40 disabled:cursor-not-allowed">
+                🗑
+              </button>
+            </div>
+          )}
+
+          {(presetActionMode === 'creating' || presetActionMode === 'renaming') && (
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={presetNameInputRef}
+                  type="text"
+                  value={presetNameInput}
+                  maxLength={MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH}
+                  placeholder={t('instructions.presetNamePlaceholder')}
+                  onChange={e => {
+                    setPresetNameInput(e.target.value);
+                    if (presetActionError) setPresetActionError(null);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSubmitPresetName();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      handleCancelPresetAction();
+                    }
+                  }}
+                  className="flex-1 min-w-0 h-7 px-2 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitPresetName()}
+                  disabled={isMutatingPreset}
+                  aria-label={t('instructions.presetConfirm')}
+                  title={t('instructions.presetConfirm')}
+                  className="h-7 w-7 shrink-0 flex items-center justify-center text-xs font-medium rounded-md bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-40">
+                  ✓
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelPresetAction}
+                  disabled={isMutatingPreset}
+                  aria-label={t('common.cancel')}
+                  title={t('common.cancel')}
+                  className="h-7 w-7 shrink-0 flex items-center justify-center text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
+                  ✕
+                </button>
+              </div>
+              {presetActionError && (
+                <div className="text-[11px] leading-snug text-rose-600 dark:text-rose-400">{presetActionError}</div>
               )}
+            </div>
+          )}
+
+          {presetActionMode === 'confirm-delete' && actionTargetPreset && (
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs text-slate-700 dark:text-slate-300 truncate">
+                {t('instructions.presetDeleteConfirm', { name: getPresetDisplayName(actionTargetPreset, t) })}
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <ActionButton
+                  onClick={() => void handleConfirmDeletePreset()}
+                  disabled={isMutatingPreset || !actionTargetPreset || !canDeletePreset}
+                  color="red"
+                  compact
+                  label={t('instructions.presetDeleteAction')}
+                />
+                <ActionButton
+                  onClick={handleCancelPresetAction}
+                  disabled={isMutatingPreset}
+                  color="slate"
+                  compact
+                  label={t('common.cancel')}
+                />
+              </div>
             </div>
           )}
         </div>
 
+        <div className="p-3 bg-white dark:bg-slate-900 space-y-2">
+          {isEditingCustom ? (
+            <>
+              <textarea
+                ref={customTextareaRef}
+                value={draftContent}
+                onChange={e => setDraftContent(e.target.value)}
+                placeholder={t('instructions.customPlaceholder')}
+                className="w-full h-32 p-2 text-sm border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-200"
+              />
+              {saveDeletedRecovery && (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 px-2 py-1.5">
+                  <span className="text-[11px] text-rose-700 dark:text-rose-300">
+                    {t('instructions.errorPresetNotFound')}
+                  </span>
+                  <ActionButton
+                    onClick={() => void handleSaveDraftAsNewPreset()}
+                    disabled={isMutatingPreset}
+                    color="green"
+                    compact
+                    label={t('instructions.presetSaveAsNew')}
+                  />
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {!customInstructionsEnabled && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                  {t('instructions.presetDisabledHint')}
+                </div>
+              )}
+              <div className="max-h-32 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent">
+                {activePreset.content ? (
+                  <pre className="text-[11px] font-mono bg-slate-50 dark:bg-slate-800 p-3 rounded-md overflow-x-auto text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                    {activePreset.content}
+                  </pre>
+                ) : (
+                  <div className="text-xs text-slate-500 dark:text-slate-400 italic p-3">
+                    {t('instructions.customEmpty')}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
         <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <ActionButton
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                setPresetActionMode('idle');
+                setActionTargetPresetId(null);
+                setPresetActionError(null);
+                setPendingBundleImport(null);
+                fileInputRef.current?.click();
+              }}
+              disabled={isEditingCustom || isMutatingPreset}
               color="blue"
+              compact
               label={t('instructions.import')}
             />
             <ActionButton
-              onClick={handleExportCustomInstructions}
+              onClick={handleExportCurrentPreset}
               color="blue"
-              label={t('instructions.export')}
-              disabled={!customInstructions.trim()}
+              compact
+              label={t('instructions.exportCurrent')}
+            />
+            <ActionButton
+              onClick={handleExportAllPresets}
+              color="blue"
+              compact
+              label={t('instructions.exportAll')}
             />
             <input
               ref={fileInputRef}
               type="file"
               accept=".json,.txt,.md,application/json,text/plain,text/markdown"
               className="hidden"
-              onChange={handleImportFileChange}
+              onChange={e => void handleImportFileChange(e)}
             />
           </div>
+          {pendingBundleImport && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2 py-1.5">
+              <span className="text-[11px] text-slate-700 dark:text-slate-300">
+                {t('instructions.importBundlePrompt', { count: pendingBundleImport.presets.length })}
+              </span>
+              <div className="flex items-center gap-1">
+                <ActionButton
+                  onClick={() => void executeBundleImport('merge-bundle', pendingBundleImport)}
+                  disabled={isMutatingPreset}
+                  color="green"
+                  compact
+                  label={t('instructions.importBundleMerge')}
+                />
+                <ActionButton
+                  onClick={() => void executeBundleImport('replace-all', pendingBundleImport)}
+                  disabled={isMutatingPreset}
+                  color="red"
+                  compact
+                  label={t('instructions.importBundleReplace')}
+                />
+                <ActionButton
+                  onClick={() => setPendingBundleImport(null)}
+                  disabled={isMutatingPreset}
+                  color="slate"
+                  compact
+                  label={t('common.cancel')}
+                />
+              </div>
+            </div>
+          )}
           {storageFeedback && (
             <div
               className={cn(
@@ -560,31 +1076,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
                 <ActionButton onClick={handleCancel} color="red" label={t('common.cancel')} />
               </>
             ) : (
-              <>
-                <ActionButton onClick={() => setIsEditing(true)} color="blue" label={t('common.edit')} />
-                {/* <ActionButton 
-                  onClick={handleCopyToClipboard} 
-                  loading={isCopying}
-                  success={copySuccess}
-                  color="amber" 
-                  label="Copy" 
-                />
-                <ActionButton 
-                  onClick={handleInsertInChat} 
-                  loading={isInserting}
-                  success={insertSuccess}
-                  color="green" 
-                  label="Insert" 
-                />
-                <ActionButton 
-                  onClick={handleAttachAsFile} 
-                  loading={isAttaching}
-                  success={attachSuccess}
-                  disabled={!adapter.supportsFileUpload()} 
-                  color="purple" 
-                  label="Attach" 
-                /> */}
-              </>
+              <ActionButton onClick={() => setIsEditing(true)} color="blue" label={t('common.edit')} />
             )}
           </div>
         </div>

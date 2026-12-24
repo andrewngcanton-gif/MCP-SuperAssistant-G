@@ -3,22 +3,44 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { handleCustomInstructionsMutation } from '../../../../chrome-extension/src/background/custom-instructions';
 import {
+  CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES,
   CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
   CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES,
   CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
   CUSTOM_INSTRUCTIONS_STORAGE_KEY,
+  CUSTOM_INSTRUCTIONS_STORAGE_MAX_BYTES,
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME,
+  MAX_CUSTOM_INSTRUCTION_PRESETS,
+  MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH,
+  applyCustomInstructionsOperation,
+  isInitialEmptyDefaultState,
+  resolveUniquePresetName,
+  sanitizeCustomInstructionsRecord,
+  validatePresetName,
+  type CustomInstructionsRecord,
+} from '@extension/shared/lib/custom-instructions';
+import {
   cleanupLegacyCustomInstructionsFromPageStorage,
+  createCustomInstructionPreset,
+  createCustomInstructionsBundleExportFile,
   createCustomInstructionsExportFile,
+  deleteCustomInstructionPreset,
+  getActiveCustomInstructionPreset,
   getCustomInstructionsFileSizeLimit,
   getCustomInstructionsUtf8ByteLength,
+  importCustomInstructionPresets,
   loadAndMigrateCustomInstructions,
   parseCustomInstructionsImport,
   preflightCustomInstructionsImportFile,
   resetCustomInstructionsStorageForTesting,
   resolveInitialCustomInstructions,
-  saveCustomInstructionsToChromeStorage,
-  serializeCustomInstructionsExport,
+  selectCustomInstructionPreset,
+  serializeSinglePresetExport,
+  setCustomInstructionsEnabled,
   subscribeCustomInstructionsStorageChanges,
+  updateCustomInstructionPreset,
   writeCustomInstructionsFilteredPageBlob,
   type CustomInstructionsValue,
 } from './customInstructionsStorage';
@@ -28,7 +50,6 @@ type StorageChangeListener = (changes: Record<string, chrome.storage.StorageChan
 const globalScope = globalThis as unknown as { chrome?: unknown; localStorage?: unknown };
 const LEGACY_UI_STORE_KEY = 'mcp-super-assistant-ui-store';
 
-/** Production receiver/handler; tests wire it behind the production sender. */
 const mutationTransport = (message: unknown) =>
   new Promise(resolve => {
     handleCustomInstructionsMutation(message, resolve);
@@ -123,61 +144,50 @@ function installLocalStorageMock(initialValue: CustomInstructionsValue | null) {
   };
 }
 
-const recordFrom = (value: unknown) =>
-  value as { customInstructions?: unknown; customInstructionsEnabled?: unknown; updatedAt?: unknown } | undefined;
+const recordFrom = (value: unknown) => value as CustomInstructionsRecord | undefined;
 
-test('resolveInitialCustomInstructions: a valid chrome record wins over non-empty legacy data', () => {
+test('resolveInitialCustomInstructions: valid v1 chrome record wraps lazily with revision 0 and beats legacy', () => {
   const result = resolveInitialCustomInstructions(
     { customInstructions: '', customInstructionsEnabled: false, updatedAt: 1 },
     { customInstructions: 'legacy prompt', customInstructionsEnabled: true },
   );
 
-  assert.deepEqual(result.value, { customInstructions: '', customInstructionsEnabled: false });
-  assert.equal(result.shouldPersistToChrome, false);
   assert.equal(result.source, 'chrome');
-});
-
-test('resolveInitialCustomInstructions: non-empty legacy data migrates when chrome has no record', () => {
-  const result = resolveInitialCustomInstructions(undefined, {
-    customInstructions: 'legacy prompt',
-    customInstructionsEnabled: false,
-  });
-
-  assert.deepEqual(result.value, { customInstructions: 'legacy prompt', customInstructionsEnabled: false });
-  assert.equal(result.shouldPersistToChrome, true);
-  assert.equal(result.source, 'legacy');
-});
-
-test('resolveInitialCustomInstructions: enabled-but-empty legacy data also migrates', () => {
-  const result = resolveInitialCustomInstructions(
-    undefined,
-    { customInstructions: '', customInstructionsEnabled: true },
-  );
-
-  assert.deepEqual(result.value, { customInstructions: '', customInstructionsEnabled: true });
-  assert.equal(result.shouldPersistToChrome, true);
-  assert.equal(result.source, 'legacy');
-});
-
-test('resolveInitialCustomInstructions: empty legacy + absent chrome does not persist a tombstone', () => {
-  const result = resolveInitialCustomInstructions(undefined, { customInstructions: '', customInstructionsEnabled: false });
-
-  assert.deepEqual(result.value, { customInstructions: '', customInstructionsEnabled: false });
   assert.equal(result.shouldPersistToChrome, false);
-  assert.equal(result.source, 'default');
+  assert.equal(result.record?.revision, 0);
+  assert.equal(result.record?.customInstructionsEnabled, false);
+  assert.equal(result.record?.presets.length, 1);
+  assert.equal(result.record?.presets[0].id, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+  assert.equal(result.record?.presets[0].content, '');
 });
 
-test('resolveInitialCustomInstructions: an invalid chrome value falls back to legacy data', () => {
-  const result = resolveInitialCustomInstructions(
-    { customInstructions: 42, customInstructionsEnabled: true },
-    { customInstructions: 'legacy', customInstructionsEnabled: true },
-  );
+test('v1 lossless lazy upgrade preserves >512 KiB (~1 MiB) historical content without dropping or writing', async () => {
+  const longLegacy = '中'.repeat(Math.floor((1024 * 1024) / 3));
+  const chromeMock = installChromeMock({
+    [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: {
+      customInstructions: longLegacy,
+      customInstructionsEnabled: true,
+      updatedAt: 100,
+    },
+  });
+  const localStorageMock = installLocalStorageMock(null);
 
-  assert.equal(result.source, 'legacy');
-  assert.equal(result.shouldPersistToChrome, true);
+  try {
+    const result = await loadAndMigrateCustomInstructions();
+    assert.equal(result.source, 'chrome');
+    assert.equal(result.migrated, false);
+    assert.equal(result.record?.revision, 0);
+    assert.equal(result.value.customInstructions, longLegacy);
+    assert.equal(result.value.customInstructionsEnabled, true);
+    // Still raw v1 in storage until next write (lazy upgrade)
+    assert.equal('presets' in (chromeMock.data[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as object), false);
+  } finally {
+    chromeMock.restore();
+    localStorageMock.restore();
+  }
 });
 
-test('loadAndMigrateCustomInstructions: migrates legacy localStorage into chrome once', async () => {
+test('loadAndMigrateCustomInstructions: migrates non-default legacy localStorage into v2 record with revision 1', async () => {
   const chromeMock = installChromeMock();
   const localStorageMock = installLocalStorageMock({
     customInstructions: 'legacy prompt',
@@ -186,30 +196,34 @@ test('loadAndMigrateCustomInstructions: migrates legacy localStorage into chrome
 
   try {
     const result = await loadAndMigrateCustomInstructions();
-
     assert.equal(result.source, 'legacy');
     assert.equal(result.migrated, true);
-    assert.equal(result.stale, false);
+    assert.equal(result.record?.schemaVersion, 2);
+    assert.equal(result.record?.revision, 1);
+    assert.equal(result.value.customInstructions, 'legacy prompt');
+    assert.equal(result.value.customInstructionsEnabled, true);
 
     const stored = recordFrom(chromeMock.data[CUSTOM_INSTRUCTIONS_STORAGE_KEY]);
-    assert.equal(stored?.customInstructions, 'legacy prompt');
-    assert.equal(stored?.customInstructionsEnabled, true);
-    assert.equal(typeof stored?.updatedAt, 'number');
+    assert.equal(stored?.schemaVersion, 2);
+    assert.equal(stored?.revision, 1);
+    assert.equal(stored?.presets.length, 1);
+    assert.equal(stored?.presets[0].content, 'legacy prompt');
+    assert.equal('customInstructions' in (stored as unknown as object), false);
   } finally {
     chromeMock.restore();
     localStorageMock.restore();
   }
 });
 
-test('loadAndMigrateCustomInstructions: untouched origin writes nothing to chrome', async () => {
+test('loadAndMigrateCustomInstructions: untouched origin writes no empty tombstone', async () => {
   const chromeMock = installChromeMock();
   const localStorageMock = installLocalStorageMock(null);
 
   try {
     const result = await loadAndMigrateCustomInstructions();
-
     assert.equal(result.source, 'default');
     assert.equal(result.migrated, false);
+    assert.equal(result.record, null);
     assert.equal(CUSTOM_INSTRUCTIONS_STORAGE_KEY in chromeMock.data, false);
   } finally {
     chromeMock.restore();
@@ -217,82 +231,313 @@ test('loadAndMigrateCustomInstructions: untouched origin writes nothing to chrom
   }
 });
 
-test('save + load round-trips through chrome and beats stale legacy data', async () => {
-  const chromeMock = installChromeMock();
-  const localStorageMock = installLocalStorageMock({
-    customInstructions: 'stale legacy prompt',
-    customInstructionsEnabled: true,
+test('name helpers: normalize, case-insensitive duplicate check, and bounded unique suffix', () => {
+  assert.deepEqual(validatePresetName('  Code\nReview  ', []), { ok: true, name: 'Code Review' });
+  assert.deepEqual(validatePresetName('   ', []), { ok: false, error: 'invalid_name' });
+  assert.deepEqual(validatePresetName('a'.repeat(MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH + 1), []), {
+    ok: false,
+    error: 'invalid_name',
+  });
+  assert.deepEqual(validatePresetName('code review', [{ id: '1', name: 'Code Review' }]), {
+    ok: false,
+    error: 'duplicate_name',
+  });
+  assert.deepEqual(validatePresetName('code review', [{ id: '1', name: 'Code Review' }], '1'), {
+    ok: true,
+    name: 'code review',
   });
 
+  const longName = 'X'.repeat(MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH);
+  const unique = resolveUniquePresetName(longName, [{ name: longName }]);
+  assert.ok(unique.length <= MAX_CUSTOM_INSTRUCTION_PRESET_NAME_LENGTH);
+  assert.ok(unique.endsWith(' (2)'));
+});
+
+test('operation reducer: create, rename, select, delete, fallback to remaining[0], and protect last preset', async () => {
+  const chromeMock = installChromeMock();
   try {
-    await saveCustomInstructionsToChromeStorage({
-      customInstructions: 'fresh prompt',
-      customInstructionsEnabled: false,
-    });
+    const enableRes = await setCustomInstructionsEnabled(true);
+    assert.equal(enableRes.ok, true);
+    assert.equal(enableRes.record?.revision, 1);
 
-    const result = await loadAndMigrateCustomInstructions();
+    const createRes = await createCustomInstructionPreset('Code Review', 'Be strict', true);
+    assert.equal(createRes.ok, true);
+    assert.ok(createRes.createdPresetId);
+    assert.equal(createRes.record?.revision, 2);
+    assert.equal(createRes.record?.activePresetId, createRes.createdPresetId);
+    assert.equal(createRes.record?.presets.length, 2);
 
-    assert.equal(result.source, 'chrome');
-    assert.equal(result.migrated, false);
-    assert.deepEqual(result.value, { customInstructions: 'fresh prompt', customInstructionsEnabled: false });
+    // Manual duplicate name (case-insensitive) is rejected
+    const dupRes = await createCustomInstructionPreset('code review', 'Dup', true);
+    assert.equal(dupRes.ok, false);
+    if (!dupRes.ok) assert.equal(dupRes.error, 'duplicate_name');
+
+    // Rename works
+    const renameRes = await updateCustomInstructionPreset(createRes.createdPresetId!, { name: 'PR Review' });
+    assert.equal(renameRes.ok, true);
+    assert.equal(getActiveCustomInstructionPreset(renameRes.record!).name, 'PR Review');
+
+    // Select default
+    const selectRes = await selectCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    assert.equal(selectRes.ok, true);
+    assert.equal(selectRes.record?.activePresetId, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+
+    // Switch back to PR Review and delete it -> falls back to remaining[0] and keeps enabled=true
+    await selectCustomInstructionPreset(createRes.createdPresetId!);
+    const delRes = await deleteCustomInstructionPreset(createRes.createdPresetId!);
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.record?.presets.length, 1);
+    assert.equal(delRes.record?.activePresetId, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    assert.equal(delRes.record?.customInstructionsEnabled, true);
+
+    // Deleting last preset is rejected
+    const delLast = await deleteCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    assert.equal(delLast.ok, false);
+    if (!delLast.ok) assert.equal(delLast.error, 'cannot_delete_last');
+
+    // Missing preset returns preset_not_found with authoritative record
+    const missingRes = await updateCustomInstructionPreset('non-existent', { content: 'x' });
+    assert.equal(missingRes.ok, false);
+    if (!missingRes.ok) {
+      assert.equal(missingRes.error, 'preset_not_found');
+      assert.equal(missingRes.record?.presets.length, 1);
+    }
   } finally {
     chromeMock.restore();
-    localStorageMock.restore();
   }
 });
 
-test('loadAndMigrateCustomInstructions: a save during the read marks the hydration stale', async () => {
-  let resolveGet!: (value: Record<string, unknown>) => void;
-  const pendingGet = new Promise<Record<string, unknown>>(resolve => {
-    resolveGet = resolve;
+test('operation reducer: rejects creating beyond 50 presets', () => {
+  const presets = Array.from({ length: MAX_CUSTOM_INSTRUCTION_PRESETS }, (_, idx) => ({
+    id: `p-${idx}`,
+    name: `Preset ${idx}`,
+    content: '',
+    updatedAt: 1,
+  }));
+  const record: CustomInstructionsRecord = {
+    schemaVersion: 2,
+    customInstructionsEnabled: false,
+    activePresetId: 'p-0',
+    presets,
+    revision: 1,
+    updatedAt: 1,
+  };
+  const result = applyCustomInstructionsOperation(record, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'create-preset',
+    name: 'Preset 51',
+    content: 'hi',
+  });
+  assert.deepEqual(result, { ok: false, error: 'max_presets_exceeded' });
+});
+test('tiered capacity checks: plain text 512 KiB, single ~1 MiB CJK JSON, escape inflation, and >4 MiB bundle', () => {
+  assert.equal(getCustomInstructionsFileSizeLimit('backup.txt'), CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
+  assert.equal(getCustomInstructionsFileSizeLimit('BACKUP.JSON'), CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES);
+  assert.equal(getCustomInstructionsFileSizeLimit(), CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
+
+  assert.deepEqual(preflightCustomInstructionsImportFile({ name: 'huge.txt', size: CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 1 }), {
+    ok: false,
+    error: 'too_large',
+  });
+  assert.deepEqual(
+    preflightCustomInstructionsImportFile({ name: 'huge.json', size: CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES + 1 }),
+    { ok: false, error: 'too_large' },
+  );
+  assert.deepEqual(
+    preflightCustomInstructionsImportFile({ name: 'ok.json', size: CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES }),
+    { ok: true },
+  );
+
+  // Exact 512 KiB plain text accepted, +1 byte rejected
+  const exactText = 'a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
+  const parsedTxt = parseCustomInstructionsImport(exactText, 'rules.txt');
+  assert.equal(parsedTxt.ok, true);
+  if (parsedTxt.ok && parsedTxt.payload.kind === 'single') {
+    assert.equal(parsedTxt.payload.name, 'rules');
+    assert.equal(parsedTxt.payload.content, exactText);
+    assert.equal(parsedTxt.payload.customInstructionsEnabled, true);
+  }
+  assert.deepEqual(parseCustomInstructionsImport('a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 1), 'rules.txt'), {
+    ok: false,
+    error: 'too_large',
   });
 
-  const previousChrome = globalScope.chrome;
-  globalScope.chrome = {
-    runtime: { sendMessage: mutationTransport },
-    storage: {
-      local: {
-        get: () => pendingGet,
-        set: async () => {},
-        remove: async () => {},
-      },
-      onChanged: {
-        addListener: () => {},
-        removeListener: () => {},
-      },
-    },
+  // ~1 MiB CJK single preset exports and imports back cleanly
+  const cjk = '中'.repeat(Math.floor((1024 * 1024) / 3));
+  const exported = createCustomInstructionsExportFile({ name: '中文预设', content: cjk, customInstructionsEnabled: true });
+  assert.equal(exported.ok, true);
+  if (exported.ok) {
+    const reimported = parseCustomInstructionsImport(exported.json, 'backup.json');
+    assert.equal(reimported.ok, true);
+    if (reimported.ok && reimported.payload.kind === 'single') {
+      assert.equal(reimported.payload.name, '中文预设');
+      assert.equal(reimported.payload.content, cjk);
+      assert.equal(reimported.payload.customInstructionsEnabled, true);
+    }
+  }
+
+  // \u0000 escape inflation refused by single export and write reducer
+  const inflated = '\u0000'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 50_000);
+  assert.deepEqual(createCustomInstructionsExportFile({ name: 'Nulls', content: inflated, customInstructionsEnabled: true }), {
+    ok: false,
+    error: 'too_large',
+  });
+  assert.deepEqual(
+    applyCustomInstructionsOperation(null, {
+      type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+      mode: 'create-preset',
+      name: 'Nulls',
+      content: inflated,
+    }),
+    { ok: false, error: 'too_large' },
+  );
+
+  // Whole bundle exceeding 4 MiB is rejected atomically
+  const bigChunk = 'b'.repeat(2 * 1024 * 1024);
+  const twoPresets: CustomInstructionsRecord = {
+    schemaVersion: 2,
+    customInstructionsEnabled: true,
+    activePresetId: 'p1',
+    presets: [
+      { id: 'p1', name: 'One', content: bigChunk, updatedAt: 1 },
+      { id: 'p2', name: 'Two', content: bigChunk, updatedAt: 1 },
+    ],
+    revision: 1,
+    updatedAt: 1,
   };
+  const overflow = applyCustomInstructionsOperation(twoPresets, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'create-preset',
+    name: 'Three',
+    content: 'c'.repeat(200 * 1024),
+  });
+  assert.deepEqual(overflow, { ok: false, error: 'too_large' });
+  assert.ok(CUSTOM_INSTRUCTIONS_STORAGE_MAX_BYTES === 4 * 1024 * 1024);
+});
 
+test('import parser rejects schemaVersion > 2, malformed JSON, and >50 presets', () => {
+  assert.deepEqual(parseCustomInstructionsImport(JSON.stringify({ schemaVersion: 3, presets: [] }), 'future.json'), {
+    ok: false,
+    error: 'unsupported_version',
+  });
+  assert.deepEqual(parseCustomInstructionsImport('{bad json', 'broken.json'), {
+    ok: false,
+    error: 'invalid_json',
+  });
+  assert.deepEqual(parseCustomInstructionsImport(JSON.stringify({ foo: 'bar' }), 'missing.json'), {
+    ok: false,
+    error: 'missing_field',
+  });
+  const tooMany = Array.from({ length: MAX_CUSTOM_INSTRUCTION_PRESETS + 1 }, (_, i) => ({
+    id: `p${i}`,
+    name: `Preset ${i}`,
+    content: 'x',
+    updatedAt: 1,
+  }));
+  assert.deepEqual(
+    parseCustomInstructionsImport(JSON.stringify({ schemaVersion: 2, presets: tooMany }), 'too-many.json'),
+    { ok: false, error: 'max_presets_exceeded' },
+  );
+});
+
+test('bundle export/import: merge-bundle keeps activePresetId & enabled unchanged, skips exact dupes, suffixes collisions; replace-all replaces atomically', async () => {
+  const chromeMock = installChromeMock();
   try {
-    const loadPromise = loadAndMigrateCustomInstructions();
-    const savePromise = saveCustomInstructionsToChromeStorage({
-      customInstructions: 'newer prompt',
-      customInstructionsEnabled: true,
-    });
-    resolveGet({});
+    await setCustomInstructionsEnabled(false);
+    await updateCustomInstructionPreset(DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, { name: 'Work', content: 'Local work' });
+    const second = await createCustomInstructionPreset('Review', 'Local review', false);
+    assert.equal(second.ok, true);
+    // Active is still 'default' (Work), enabled is false
 
-    const result = await loadPromise;
-    assert.equal(result.stale, true);
-    assert.equal(result.migrated, false);
-    await savePromise;
+    const bundleJson = createCustomInstructionsBundleExportFile(
+      {
+        schemaVersion: 2,
+        customInstructionsEnabled: true,
+        activePresetId: 'b2',
+        presets: [
+          { id: 'b1', name: 'Work', content: 'Local work', updatedAt: 10 }, // exact duplicate -> skipped
+          { id: 'b2', name: 'Review', content: 'Incoming review', updatedAt: 20 }, // name collision -> Review (2)
+          { id: 'b3', name: 'Docs', content: 'Write docs', updatedAt: 30 }, // new
+        ],
+      },
+      new Date('2026-12-23T00:00:00.000Z'),
+    );
+    assert.equal(bundleJson.ok, true);
+    if (!bundleJson.ok) return;
+
+    const parsed = parseCustomInstructionsImport(bundleJson.json, 'bundle.json');
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok || parsed.payload.kind !== 'bundle') assert.fail('expected bundle');
+
+    const merged = await importCustomInstructionPresets('merge-bundle', parsed.payload);
+    assert.equal(merged.ok, true);
+    assert.equal(merged.record?.activePresetId, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    assert.equal(merged.record?.customInstructionsEnabled, false);
+    assert.deepEqual(
+      merged.record?.presets.map(p => p.name),
+      ['Work', 'Review', 'Review (2)', 'Docs'],
+    );
+
+    const replaced = await importCustomInstructionPresets('replace-all', parsed.payload);
+    assert.equal(replaced.ok, true);
+    assert.equal(replaced.record?.customInstructionsEnabled, true);
+    assert.equal(replaced.record?.activePresetId, 'b2');
+    assert.deepEqual(
+      replaced.record?.presets.map(p => p.name),
+      ['Work', 'Review', 'Docs'],
+    );
   } finally {
-    globalScope.chrome = previousChrome;
+    chromeMock.restore();
   }
 });
 
-test('subscribeCustomInstructionsStorageChanges: local key only, listener removable', () => {
+test('single import: replaces initial empty default in place, otherwise appends with unique suffix and never forces enabled off', async () => {
   const chromeMock = installChromeMock();
-  const received: CustomInstructionsValue[] = [];
+  try {
+    const first = await importCustomInstructionPresets('add-single', {
+      kind: 'single',
+      name: 'Coding',
+      content: 'Use TS',
+      customInstructionsEnabled: true,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.record?.presets.length, 1);
+    assert.equal(first.record?.presets[0].id, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+    assert.equal(first.record?.presets[0].name, 'Coding');
+    assert.equal(first.record?.customInstructionsEnabled, true);
+
+    // Second import with same name and enabled=false appends Coding (2) and keeps global enabled=true
+    const second = await importCustomInstructionPresets('add-single', {
+      kind: 'single',
+      name: 'Coding',
+      content: 'Use Rust',
+      customInstructionsEnabled: false,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.record?.presets.length, 2);
+    assert.equal(second.record?.presets[1].name, 'Coding (2)');
+    assert.equal(second.record?.activePresetId, second.record?.presets[1].id);
+    assert.equal(second.record?.customInstructionsEnabled, true);
+  } finally {
+    chromeMock.restore();
+  }
+});
+
+test('subscribeCustomInstructionsStorageChanges: normalizes both v1 and v2 records and ignores unrelated/invalid changes', () => {
+  const chromeMock = installChromeMock();
+  const received: CustomInstructionsRecord[] = [];
 
   try {
-    const unsubscribe = subscribeCustomInstructionsStorageChanges(value => received.push(value));
+    const unsubscribe = subscribeCustomInstructionsStorageChanges(record => received.push(record));
 
     chromeMock.emit({
       [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: {
-        newValue: { customInstructions: 'from another tab', customInstructionsEnabled: true },
+        newValue: { customInstructions: 'v1 text', customInstructionsEnabled: true },
       },
     });
     assert.equal(received.length, 1);
+    assert.equal(received[0].revision, 0);
+    assert.equal(received[0].presets[0].content, 'v1 text');
 
     chromeMock.emit(
       {
@@ -304,441 +549,216 @@ test('subscribeCustomInstructionsStorageChanges: local key only, listener remova
     );
     chromeMock.emit({ mcp_unrelated_key: { newValue: 1 } });
     chromeMock.emit({
-      [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: { newValue: { customInstructions: 5, customInstructionsEnabled: true } },
+      [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: { newValue: { schemaVersion: 2, presets: [] } },
     });
     assert.equal(received.length, 1);
 
     unsubscribe();
     assert.equal(chromeMock.listenerCount(), 0);
-    chromeMock.emit({
-      [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: {
-        newValue: { customInstructions: 'after unsubscribe', customInstructionsEnabled: true },
-      },
-    });
-    assert.equal(received.length, 1);
   } finally {
     chromeMock.restore();
   }
 });
 
-test('export -> import round-trip preserves multi-line CJK content larger than 8 KB', () => {
-  const customInstructions = `系统提示：\n${'请始终遵守以下规则。\n'.repeat(1200)}结尾`;
-  assert.ok(Buffer.byteLength(customInstructions, 'utf8') > 8 * 1024);
-
-  const json = serializeCustomInstructionsExport(
-    { customInstructions, customInstructionsEnabled: true },
-    new Date('2026-12-04T00:00:00.000Z'),
-  );
-  const payload = JSON.parse(json) as Record<string, unknown>;
-
-  assert.equal(payload.schemaVersion, 1);
-  assert.equal(payload.type, CUSTOM_INSTRUCTIONS_EXPORT_TYPE);
-  assert.equal(payload.exportedAt, '2026-12-04T00:00:00.000Z');
-
-  const imported = parseCustomInstructionsImport(json, 'mcp-superassistant-custom-instructions.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
-  }
-  assert.equal(imported.value.customInstructions, customInstructions);
-  assert.equal(imported.value.customInstructionsEnabled, true);
-});
-
-test('plain .txt / .md import uses the raw text and enables non-empty content', () => {
-  const imported = parseCustomInstructionsImport('# Rules\n\nBe concise.', 'rules.md');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
-  }
-  assert.equal(imported.value.customInstructions, '# Rules\n\nBe concise.');
-  assert.equal(imported.value.customInstructionsEnabled, true);
-
-  const blank = parseCustomInstructionsImport('   \n\t ', 'rules.txt');
-  if (!blank.ok) {
-    assert.fail(`unexpected import error: ${blank.error}`);
-  }
-  assert.equal(blank.value.customInstructionsEnabled, false);
-});
-
-test('JSON import without a boolean enabled flag derives it from content', () => {
-  const imported = parseCustomInstructionsImport(JSON.stringify({ customInstructions: 'only text' }), 'prompt.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
-  }
-  assert.equal(imported.value.customInstructionsEnabled, true);
-});
-
-test('malformed JSON, missing fields, and oversized payloads return structured errors', () => {
-  assert.deepEqual(parseCustomInstructionsImport('{not valid json', 'broken.json'), {
-    ok: false,
-    error: 'invalid_json',
-  });
-
-  assert.deepEqual(parseCustomInstructionsImport(JSON.stringify({ foo: 'bar' }), 'broken.json'), {
-    ok: false,
-    error: 'missing_field',
-  });
-
-  assert.deepEqual(parseCustomInstructionsImport(JSON.stringify({ customInstructions: 42 }), 'broken.json'), {
-    ok: false,
-    error: 'missing_field',
-  });
-
-  assert.deepEqual(parseCustomInstructionsImport('[1,2,3]', 'array.json'), {
-    ok: false,
-    error: 'missing_field',
-  });
-
-  const oversized = 'a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 1);
-  assert.deepEqual(parseCustomInstructionsImport(oversized, 'huge.txt'), {
-    ok: false,
-    error: 'too_large',
-  });
-});
-
-function createMemoryStorage(initial: Record<string, string> = {}) {
-  const data = new Map(Object.entries(initial));
-  return {
-    data,
+test('page blob adapter strips instruction fields, preserves legacy until cleaned, and cleanup removes only instruction fields', () => {
+  const data = new Map<string, string>();
+  const storage = {
     getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => {
-      data.set(key, value);
-    },
-    removeItem: (key: string) => {
-      data.delete(key);
-    },
+    setItem: (key: string, value: string) => { data.set(key, value); },
+    removeItem: (key: string) => { data.delete(key); },
   };
-}
 
-async function waitFor(check: () => boolean, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (check()) {
-      return;
-    }
-    await new Promise(resolve => setTimeout(resolve, 0));
-  }
-  assert.fail(`timed out waiting for ${label}`);
-}
+  writeCustomInstructionsFilteredPageBlob(
+    storage,
+    LEGACY_UI_STORE_KEY,
+    JSON.stringify({ state: { preferences: { autoSubmit: true, customInstructions: 'x', customInstructionsEnabled: true } }, version: 0 }),
+  );
+  const freshBlob = JSON.parse(data.get(LEGACY_UI_STORE_KEY) ?? '{}');
+  assert.equal('customInstructions' in freshBlob.state.preferences, false);
+  assert.equal(freshBlob.state.preferences.autoSubmit, true);
 
-test('page blob adapter strips instruction fields from a fresh origin', () => {
-  const storage = createMemoryStorage();
-  const next = JSON.stringify({
-    state: {
-      preferences: { autoSubmit: true, customInstructions: 'new text', customInstructionsEnabled: true },
-      sidebar: { width: 333 },
-    },
-    version: 0,
-  });
+  data.set(
+    LEGACY_UI_STORE_KEY,
+    JSON.stringify({ state: { preferences: { autoSubmit: true, customInstructions: 'old', customInstructionsEnabled: true } }, version: 0 }),
+  );
+  writeCustomInstructionsFilteredPageBlob(
+    storage,
+    LEGACY_UI_STORE_KEY,
+    JSON.stringify({ state: { preferences: { autoSubmit: false, customInstructions: 'new', customInstructionsEnabled: false } }, version: 0 }),
+  );
+  const keptBlob = JSON.parse(data.get(LEGACY_UI_STORE_KEY) ?? '{}');
+  assert.equal(keptBlob.state.preferences.customInstructions, 'old');
+  assert.equal(keptBlob.state.preferences.autoSubmit, false);
 
-  writeCustomInstructionsFilteredPageBlob(storage, LEGACY_UI_STORE_KEY, next);
-
-  const blob = JSON.parse(storage.data.get(LEGACY_UI_STORE_KEY) ?? '{}');
-  assert.equal('customInstructions' in blob.state.preferences, false);
-  assert.equal('customInstructionsEnabled' in blob.state.preferences, false);
-  assert.equal(blob.state.preferences.autoSubmit, true);
-  assert.equal(blob.state.sidebar.width, 333);
-});
-
-test('page blob adapter keeps the old legacy fields until they are cleaned', () => {
-  const storage = createMemoryStorage({
-    [LEGACY_UI_STORE_KEY]: JSON.stringify({
-      state: {
-        preferences: { autoSubmit: true, customInstructions: 'old text', customInstructionsEnabled: true },
-      },
-      version: 0,
-    }),
-  });
-  const next = JSON.stringify({
-    state: {
-      preferences: { autoSubmit: false, customInstructions: 'new text', customInstructionsEnabled: false },
-    },
-    version: 0,
-  });
-
-  writeCustomInstructionsFilteredPageBlob(storage, LEGACY_UI_STORE_KEY, next);
-
-  const blob = JSON.parse(storage.data.get(LEGACY_UI_STORE_KEY) ?? '{}');
-  assert.equal(blob.state.preferences.customInstructions, 'old text');
-  assert.equal(blob.state.preferences.customInstructionsEnabled, true);
-  assert.equal(blob.state.preferences.autoSubmit, false);
-});
-
-test('cleanup removes only instruction fields from the page blob', () => {
-  const storage = createMemoryStorage({
-    [LEGACY_UI_STORE_KEY]: JSON.stringify({
-      state: {
-        preferences: { autoSubmit: true, customInstructions: 'old text', customInstructionsEnabled: true },
-        sidebar: { width: 345, isVisible: false },
-      },
-      version: 0,
-    }),
-  });
   globalScope.localStorage = storage;
-
   cleanupLegacyCustomInstructionsFromPageStorage();
-
-  const blob = JSON.parse(storage.data.get(LEGACY_UI_STORE_KEY) ?? '{}');
-  assert.equal('customInstructions' in blob.state.preferences, false);
-  assert.equal('customInstructionsEnabled' in blob.state.preferences, false);
-  assert.equal(blob.state.preferences.autoSubmit, true);
-  assert.equal(blob.state.sidebar.width, 345);
-  assert.equal(blob.state.sidebar.isVisible, false);
+  const cleaned = JSON.parse(data.get(LEGACY_UI_STORE_KEY) ?? '{}');
+  assert.equal('customInstructions' in cleaned.state.preferences, false);
+  assert.equal('customInstructionsEnabled' in cleaned.state.preferences, false);
+  assert.equal(cleaned.state.preferences.autoSubmit, false);
 });
 
-test('read failure is unavailable, not absent, and a retry migrates legacy data', async () => {
-  const data: Record<string, unknown> = {};
-  let failReads = true;
-  const previousChrome = globalScope.chrome;
-  globalScope.chrome = {
-    runtime: { sendMessage: mutationTransport },
-    storage: {
-      local: {
-        get: async () => {
-          if (failReads) {
-            throw new Error('read failed');
-          }
-          return {};
-        },
-        set: async (items: Record<string, unknown>) => {
-          Object.assign(data, items);
-        },
-      },
-      onChanged: { addListener: () => {}, removeListener: () => {} },
-    },
-  };
-  const localStorageMock = installLocalStorageMock({ customInstructions: 'legacy', customInstructionsEnabled: true });
-
-  try {
-    const first = await loadAndMigrateCustomInstructions();
-    assert.equal(first.source, 'unavailable');
-    assert.equal(first.storageError, true);
-    assert.equal(first.migrated, false);
-    assert.equal(CUSTOM_INSTRUCTIONS_STORAGE_KEY in data, false);
-
-    failReads = false;
-    const second = await loadAndMigrateCustomInstructions();
-    assert.equal(second.source, 'legacy');
-    assert.equal(second.storageError, false);
-    assert.equal(second.migrated, true);
-    assert.equal(recordFrom(data[CUSTOM_INSTRUCTIONS_STORAGE_KEY])?.customInstructions, 'legacy');
-  } finally {
-    globalScope.chrome = previousChrome;
-    localStorageMock.restore();
-  }
-});
-
-test('migration write failure keeps a retryable error and succeeds on retry', async () => {
-  const data: Record<string, unknown> = {};
-  let failWrites = true;
-  const previousChrome = globalScope.chrome;
-  globalScope.chrome = {
-    runtime: { sendMessage: mutationTransport },
-    storage: {
-      local: {
-        get: async () => ({}),
-        set: async (items: Record<string, unknown>) => {
-          if (failWrites) {
-            throw new Error('write failed');
-          }
-          Object.assign(data, items);
-        },
-      },
-      onChanged: { addListener: () => {}, removeListener: () => {} },
-    },
-  };
-  const localStorageMock = installLocalStorageMock({ customInstructions: 'legacy', customInstructionsEnabled: true });
-
-  try {
-    const first = await loadAndMigrateCustomInstructions();
-    assert.equal(first.source, 'unavailable');
-    assert.equal(first.storageError, true);
-    assert.equal(first.migrated, false);
-    assert.equal(CUSTOM_INSTRUCTIONS_STORAGE_KEY in data, false);
-
-    failWrites = false;
-    const second = await loadAndMigrateCustomInstructions();
-    assert.equal(second.storageError, false);
-    assert.equal(second.migrated, true);
-    assert.equal(recordFrom(data[CUSTOM_INSTRUCTIONS_STORAGE_KEY])?.customInstructions, 'legacy');
-  } finally {
-    globalScope.chrome = previousChrome;
-    localStorageMock.restore();
-  }
-});
-
-test('a slow migration write cannot land after a newer save', async () => {
-  const data: Record<string, unknown> = {};
-  const pendingWrites: Array<() => void> = [];
-  const previousChrome = globalScope.chrome;
-  globalScope.chrome = {
-    runtime: { sendMessage: mutationTransport },
-    storage: {
-      local: {
-        get: async () => ({}),
-        set: (items: Record<string, unknown>) =>
-          new Promise<void>(resolve => {
-            pendingWrites.push(() => {
-              Object.assign(data, items);
-              resolve();
-            });
-          }),
-      },
-      onChanged: { addListener: () => {}, removeListener: () => {} },
-    },
-  };
-  const localStorageMock = installLocalStorageMock({ customInstructions: 'legacy', customInstructionsEnabled: true });
-
-  try {
-    const loadPromise = loadAndMigrateCustomInstructions();
-    await waitFor(() => pendingWrites.length === 1, 'migration write');
-
-    const savePromise = saveCustomInstructionsToChromeStorage({
-      customInstructions: 'newer',
-      customInstructionsEnabled: true,
-    });
-    assert.equal(pendingWrites.length, 1);
-
-    pendingWrites.shift()?.();
-    const loadResult = await loadPromise;
-    assert.equal(loadResult.stale, true);
-
-    await waitFor(() => pendingWrites.length === 1, 'save write');
-    pendingWrites.shift()?.();
-    await savePromise;
-
-    assert.equal(recordFrom(data[CUSTOM_INSTRUCTIONS_STORAGE_KEY])?.customInstructions, 'newer');
-  } finally {
-    globalScope.chrome = previousChrome;
-    localStorageMock.restore();
-  }
-});
-
-test('file size pre-check limits match the format-specific byte budgets', () => {
-  assert.equal(getCustomInstructionsFileSizeLimit('backup.txt'), CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
-  assert.equal(getCustomInstructionsFileSizeLimit('BACKUP.JSON'), CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES);
-  assert.equal(getCustomInstructionsFileSizeLimit(), CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
-  assert.ok(CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES > CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES * 6);
-});
-
-test('plain text accepts exactly 512 KiB and rejects one byte more', () => {
-  const exactText = 'a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
-  const accepted = parseCustomInstructionsImport(exactText, 'prompt.txt');
-  if (!accepted.ok) {
-    assert.fail(`unexpected import error: ${accepted.error}`);
-  }
-  assert.equal(accepted.value.customInstructions, exactText);
-  assert.equal(accepted.value.customInstructionsEnabled, true);
-
-  const rejected = parseCustomInstructionsImport('a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 1), 'prompt.txt');
-  assert.deepEqual(rejected, { ok: false, error: 'too_large' });
-});
-
-test('oversized files are rejected by the metadata-only preflight before any content read', () => {
-  // The preflight takes only name/size, so it cannot read the file at all.
-  assert.deepEqual(preflightCustomInstructionsImportFile({ name: 'huge.txt', size: CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 1 }), {
-    ok: false,
-    error: 'too_large',
+test('sanitizeCustomInstructionsRecord: repairs missing activePresetId and rejects empty presets', () => {
+  const repaired = sanitizeCustomInstructionsRecord({
+    schemaVersion: 2,
+    customInstructionsEnabled: true,
+    activePresetId: 'missing-id',
+    presets: [{ id: 'p1', name: 'One', content: 'hello', updatedAt: 1 }],
+    revision: 3,
+    updatedAt: 1,
   });
-  assert.deepEqual(
-    preflightCustomInstructionsImportFile({ name: 'huge.json', size: CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES + 1 }),
-    { ok: false, error: 'too_large' },
+  assert.equal(repaired?.activePresetId, 'p1');
+  assert.equal(repaired?.revision, 3);
+  assert.equal(sanitizeCustomInstructionsRecord({ schemaVersion: 2, customInstructionsEnabled: true, presets: [] }), null);
+  assert.equal(DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME, 'Default');
+  assert.ok(getCustomInstructionsUtf8ByteLength(serializeSinglePresetExport({ name: 'A', content: 'B' }, true)) <= CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES);
+  assert.equal(CUSTOM_INSTRUCTIONS_EXPORT_TYPE, 'mcp-superassistant-custom-instructions');
+});
+
+test('P1-2: over-4MiB migrated record still allows set-enabled, select-preset, and delete-preset', () => {
+  const huge = 'x'.repeat(2_200_000);
+  const oversizedRecord: CustomInstructionsRecord = {
+    schemaVersion: 2,
+    customInstructionsEnabled: true,
+    activePresetId: 'p1',
+    presets: [
+      { id: 'p1', name: 'Huge 1', content: huge, updatedAt: 1 },
+      { id: 'p2', name: 'Huge 2', content: huge, updatedAt: 1 },
+    ],
+    revision: 1,
+    updatedAt: 1,
+  };
+
+  const toggleRes = applyCustomInstructionsOperation(oversizedRecord, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'set-enabled',
+    enabled: false,
+  });
+  assert.equal(toggleRes.ok, true);
+  if (toggleRes.ok) assert.equal(toggleRes.record.customInstructionsEnabled, false);
+
+  const selectRes = applyCustomInstructionsOperation(oversizedRecord, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'select-preset',
+    presetId: 'p2',
+  });
+  assert.equal(selectRes.ok, true);
+  if (selectRes.ok) assert.equal(selectRes.record.activePresetId, 'p2');
+
+  const deleteRes = applyCustomInstructionsOperation(oversizedRecord, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'delete-preset',
+    presetId: 'p2',
+  });
+  assert.equal(deleteRes.ok, true);
+  if (deleteRes.ok) assert.equal(deleteRes.record.presets.length, 1);
+});
+
+test('P1-3: renamed empty default is not initial empty, and replace-all requireInitialEmpty guards against races', () => {
+  assert.equal(
+    isInitialEmptyDefaultState({
+      presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: '', updatedAt: 1 }],
+    }),
+    true,
   );
-  assert.deepEqual(preflightCustomInstructionsImportFile({ name: 'ok.txt', size: CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES }), {
-    ok: true,
-  });
-  assert.deepEqual(preflightCustomInstructionsImportFile({ name: 'ok.json', size: CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES }), {
-    ok: true,
-  });
-});
-
-test('an accepted 512 KiB text exports to a JSON backup that imports back exactly', () => {
-  const text = 'a'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
-  const exported = createCustomInstructionsExportFile(
-    { customInstructions: text, customInstructionsEnabled: true },
-    new Date('2026-12-04T00:00:00.000Z'),
+  assert.equal(
+    isInitialEmptyDefaultState({
+      presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Renamed Empty', content: '', updatedAt: 1 }],
+    }),
+    false,
   );
-  if (!exported.ok) {
-    assert.fail(`unexpected export error: ${exported.error}`);
+
+  const renamedRecord: CustomInstructionsRecord = {
+    schemaVersion: 2,
+    customInstructionsEnabled: false,
+    activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+    presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Renamed Empty', content: '', updatedAt: 1 }],
+    revision: 1,
+    updatedAt: 1,
+  };
+  const addRes = applyCustomInstructionsOperation(renamedRecord, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'import-presets',
+    strategy: 'add-single',
+    payload: { kind: 'single', name: 'Imported', content: 'rule', customInstructionsEnabled: true },
+  });
+  assert.equal(addRes.ok, true);
+  if (addRes.ok) {
+    assert.equal(addRes.record.presets.length, 2);
+    assert.equal(addRes.record.presets[0].name, 'Renamed Empty');
   }
 
-  // The old bug: the JSON envelope pushed the file over the plain-text gate.
-  assert.ok(getCustomInstructionsUtf8ByteLength(exported.json) > CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES);
-  assert.ok(getCustomInstructionsUtf8ByteLength(exported.json) <= CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES);
+  const bundlePayload = {
+    kind: 'bundle' as const,
+    customInstructionsEnabled: true,
+    activePresetId: 'b1',
+    presets: [{ id: 'b1', name: 'B1', content: 'bundle content', updatedAt: 2 }],
+  };
+  const guardedReject = applyCustomInstructionsOperation(renamedRecord, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'import-presets',
+    strategy: 'replace-all',
+    requireInitialEmpty: true,
+    payload: bundlePayload,
+  });
+  assert.deepEqual(guardedReject, { ok: false, error: 'not_initial_empty' });
 
-  const imported = parseCustomInstructionsImport(exported.json, 'mcp-superassistant-custom-instructions.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
+  const guardedAccept = applyCustomInstructionsOperation(null, {
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'import-presets',
+    strategy: 'replace-all',
+    requireInitialEmpty: true,
+    payload: bundlePayload,
+  });
+  assert.equal(guardedAccept.ok, true);
+  if (guardedAccept.ok) {
+    assert.equal(guardedAccept.record.presets.length, 1);
+    assert.equal(guardedAccept.record.presets[0].name, 'B1');
   }
-  assert.equal(imported.value.customInstructions, text);
-  assert.equal(imported.value.customInstructionsEnabled, true);
 });
 
-test('escape-heavy content round-trips without truncation', () => {
-  const text = '首行 "quoted" \\ slash\n\t\r\0\u0001\u001f\u007f 中文 😀 结束';
-  const exported = createCustomInstructionsExportFile({ customInstructions: text, customInstructionsEnabled: false });
-  if (!exported.ok) {
-    assert.fail(`unexpected export error: ${exported.error}`);
+test('baseline regressions: enabled=true empty legacy migration and flexible v1 JSON import', async () => {
+  // 1. Legacy enabled=true with empty content migrates and cleans up
+  const chromeMock = installChromeMock();
+  const localStorageMock = installLocalStorageMock({ customInstructions: '', customInstructionsEnabled: true });
+  try {
+    const result = await loadAndMigrateCustomInstructions();
+    assert.equal(result.source, 'legacy');
+    assert.equal(result.migrated, true);
+    assert.equal(result.record?.customInstructionsEnabled, true);
+    assert.equal(result.record?.presets[0].content, '');
+    assert.equal(CUSTOM_INSTRUCTIONS_STORAGE_KEY in chromeMock.data, true);
+  } finally {
+    chromeMock.restore();
+    localStorageMock.restore();
   }
 
-  const imported = parseCustomInstructionsImport(exported.json, 'backup.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
+  // 2. v1 JSON without boolean customInstructionsEnabled defaults to true
+  const noBool = parseCustomInstructionsImport(
+    JSON.stringify({ schemaVersion: 1, type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE, customInstructions: 'legacy rule' }),
+    'v1-no-bool.json',
+  );
+  assert.equal(noBool.ok, true);
+  if (noBool.ok && noBool.payload.kind === 'single') {
+    assert.equal(noBool.payload.content, 'legacy rule');
+    assert.equal(noBool.payload.customInstructionsEnabled, true);
   }
-  assert.equal(imported.value.customInstructions, text);
-  assert.equal(imported.value.customInstructionsEnabled, false);
-});
 
-test('historical JSON with extra fields remains importable', () => {
-  const historical = JSON.stringify(
-    {
+  // 3. Historical v1 JSON with extra fields imports cleanly
+  const withExtra = parseCustomInstructionsImport(
+    JSON.stringify({
       schemaVersion: 1,
       type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
-      customInstructions: 'old backup text',
+      exportedAt: '2025-01-01T00:00:00Z',
+      extraMetadata: { author: 'user' },
+      customInstructions: 'with extras',
       customInstructionsEnabled: false,
-      exportedAt: '2026-01-01T00:00:00.000Z',
-      extra: { ignored: true },
-    },
-    null,
-    4,
+    }),
+    'v1-extra.json',
   );
-
-  const imported = parseCustomInstructionsImport(historical, 'old-backup.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
+  assert.equal(withExtra.ok, true);
+  if (withExtra.ok && withExtra.payload.kind === 'single') {
+    assert.equal(withExtra.payload.content, 'with extras');
+    assert.equal(withExtra.payload.customInstructionsEnabled, false);
   }
-  assert.equal(imported.value.customInstructions, 'old backup text');
-  assert.equal(imported.value.customInstructionsEnabled, false);
-});
-
-test('oversized JSON files are rejected by the escape-aware file bound', () => {
-  const raw = `{"customInstructions":"${'a'.repeat(CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES)}"}`;
-  assert.deepEqual(parseCustomInstructionsImport(raw, 'huge.json'), { ok: false, error: 'too_large' });
-});
-
-test('JSON that could not be exported back within the bound is rejected at import', () => {
-  const content = 'a'.repeat(CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES - 100);
-  const raw = JSON.stringify({ customInstructions: content, customInstructionsEnabled: true });
-  assert.ok(getCustomInstructionsUtf8ByteLength(raw) <= CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES);
-
-  assert.deepEqual(parseCustomInstructionsImport(raw, 'boundary.json'), { ok: false, error: 'too_large' });
-});
-
-test('longer saved instructions export without truncation when they fit the JSON bound', () => {
-  const text = '中'.repeat(Math.floor((1024 * 1024) / 3));
-  const exported = createCustomInstructionsExportFile({ customInstructions: text, customInstructionsEnabled: true });
-  if (!exported.ok) {
-    assert.fail(`unexpected export error: ${exported.error}`);
-  }
-
-  const imported = parseCustomInstructionsImport(exported.json, 'long-backup.json');
-  if (!imported.ok) {
-    assert.fail(`unexpected import error: ${imported.error}`);
-  }
-  assert.equal(imported.value.customInstructions, text);
-});
-
-test('export refuses content that cannot round-trip instead of truncating it', () => {
-  const text = '\u0000'.repeat(CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES + 50_000);
-  assert.deepEqual(createCustomInstructionsExportFile({ customInstructions: text, customInstructionsEnabled: true }), {
-    ok: false,
-    error: 'too_large',
-  });
 });

@@ -2,13 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * InstructionManager import/export coverage (real React mount, real file input, real Blob).
- *
- * Every case goes through the component's actual event handlers: the hidden file input's
- * change event, metadata preflight, File.text(), the production parser, Zustand preference
- * updates, the instruction generator/broadcast, and the export button's Blob/anchor path.
- * Only the browser download boundary (URL.createObjectURL/revokeObjectURL + anchor click) is
- * intercepted; no file is written to the user's download directory.
+ * InstructionManager multi-preset, draft protection, and import/export DOM tests
+ * (real React mount, in-memory chrome.storage.local + real background handler).
  */
 
 import { createRoot, type Root } from 'react-dom/client';
@@ -17,10 +12,21 @@ import InstructionManager, {
 } from '@src/components/sidebar/Instructions/InstructionManager';
 import { useToolStore } from '@src/stores/tool.store';
 import { useUIStore, initialUserPreferences } from '@src/stores/ui.store';
+import '@src/stores/index';
 import {
+  CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME,
   CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME,
   CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+  CUSTOM_INSTRUCTIONS_STORAGE_KEY,
+  initializeCustomInstructionsStorage,
+  resetCustomInstructionsStorageForTesting,
 } from '@src/stores/customInstructionsStorage';
+import {
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+  createDefaultCustomInstructionPreset,
+  type CustomInstructionsRecord,
+} from '@extension/shared/lib/custom-instructions';
+import { handleCustomInstructionsMutation } from '../../chrome-extension/src/background/custom-instructions';
 import { resetI18nForTesting } from '@extension/shared';
 
 declare global {
@@ -29,6 +35,8 @@ declare global {
     __testsDone?: boolean;
   }
 }
+
+type StorageChangeListener = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void;
 
 const results: Array<{ name: string; pass: boolean; error?: string }> = [];
 const assert = (cond: unknown, msg: string): void => {
@@ -44,8 +52,72 @@ const TOOLS = [
 const OLD_CONTENT = 'OLD\nexisting 指令 "quoted"';
 const ROUND_TRIP_CONTENT = '第一行\nsecond line\n"quoted" and \\backslash\\\n中文引号“测试”';
 
-function resetStores(prefs: Record<string, unknown> = {}): void {
+interface ChromeEnv {
+  data: Record<string, unknown>;
+  emit: (record: CustomInstructionsRecord) => void;
+}
+
+let chromeEnv: ChromeEnv;
+
+function installChromeBridge(initialRecord?: CustomInstructionsRecord): ChromeEnv {
+  const data: Record<string, unknown> = initialRecord ? { [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: initialRecord } : {};
+  const listeners = new Set<StorageChangeListener>();
+
+  const emitChanges = (changes: Record<string, chrome.storage.StorageChange>) => {
+    for (const listener of listeners) {
+      listener(changes, 'local');
+    }
+  };
+
+  (globalThis as unknown as { chrome: unknown }).chrome = {
+    runtime: {
+      sendMessage: (message: unknown) =>
+        new Promise(resolve => {
+          handleCustomInstructionsMutation(message, resolve);
+        }),
+    },
+    storage: {
+      local: {
+        async get(key: string) {
+          return key in data ? { [key]: data[key] } : {};
+        },
+        async set(items: Record<string, unknown>) {
+          const changes: Record<string, chrome.storage.StorageChange> = {};
+          for (const [key, newValue] of Object.entries(items)) {
+            changes[key] = { oldValue: data[key], newValue };
+            data[key] = newValue;
+          }
+          emitChanges(changes);
+        },
+        async remove(key: string) {
+          delete data[key];
+        },
+      },
+      onChanged: {
+        addListener(listener: StorageChangeListener) {
+          listeners.add(listener);
+        },
+        removeListener(listener: StorageChangeListener) {
+          listeners.delete(listener);
+        },
+      },
+    },
+  };
+
+  return {
+    data,
+    emit(record: CustomInstructionsRecord) {
+      const oldValue = data[CUSTOM_INSTRUCTIONS_STORAGE_KEY];
+      data[CUSTOM_INSTRUCTIONS_STORAGE_KEY] = record;
+      emitChanges({ [CUSTOM_INSTRUCTIONS_STORAGE_KEY]: { oldValue, newValue: record } });
+    },
+  };
+}
+
+async function resetStores(initialRecord?: CustomInstructionsRecord): Promise<void> {
+  resetCustomInstructionsStorageForTesting();
   localStorage.clear();
+  chromeEnv = installChromeBridge(initialRecord);
   instructionsState.instructions = '';
   instructionsState.listeners.splice(0, instructionsState.listeners.length);
   useToolStore.setState({
@@ -58,11 +130,14 @@ function resetStores(prefs: Record<string, unknown> = {}): void {
     isLoadingEnablement: false,
   });
   useUIStore.setState({
-    preferences: { ...initialUserPreferences, ...prefs },
+    preferences: { ...initialUserPreferences },
+    customInstructionPresets: [createDefaultCustomInstructionPreset()],
+    activeCustomInstructionPresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
     notifications: [],
     activeModal: null,
     isLoading: false,
   });
+  await initializeCustomInstructionsStorage();
 }
 
 interface Mounted {
@@ -97,7 +172,7 @@ function textOf(el: Element | null): string {
 
 async function waitFor(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
   const deadline = performance.now() + timeoutMs;
-  while (!predicate() && performance.now() < deadline) await sleep(25);
+  while (!predicate() && performance.now() < deadline) await sleep(20);
   assert(predicate(), `timed out waiting for ${label}`);
 }
 
@@ -105,6 +180,22 @@ function buttonByText(container: HTMLElement, label: string): HTMLButtonElement 
   const button = [...container.querySelectorAll<HTMLButtonElement>('button')].find(b => textOf(b) === label);
   assert(button, `button "${label}" exists`);
   return button!;
+}
+
+function buttonByAria(container: HTMLElement, ariaLabel: string): HTMLButtonElement {
+  const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${ariaLabel}"]`);
+  assert(button, `button aria-label "${ariaLabel}" exists`);
+  return button!;
+}
+
+function setReactInputValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string): void {
+  const proto = Object.getPrototypeOf(el);
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+  descriptor?.set?.call(el, value);
+  el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  if (el.tagName !== 'SELECT') {
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
 }
 
 function makeFile(content: string, name: string, type = 'text/plain'): File {
@@ -116,14 +207,6 @@ async function importFile(input: HTMLInputElement, file: File): Promise<void> {
   dt.items.add(file);
   input.files = dt.files;
   input.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-function prefs(): { customInstructions: string; customInstructionsEnabled: boolean } {
-  const current = useUIStore.getState().preferences;
-  return {
-    customInstructions: current.customInstructions,
-    customInstructionsEnabled: current.customInstructionsEnabled,
-  };
 }
 
 function mainInstructions(container: HTMLElement): string {
@@ -141,217 +224,335 @@ async function runTest(name: string, fn: () => Promise<void>): Promise<void> {
     console.error(`FAIL: ${name}`, err);
   }
 }
-
 async function main(): Promise<void> {
-  await runTest('disabled state imports .txt, .md and .json and enables custom instructions', async () => {
-    resetStores({ customInstructions: '', customInstructionsEnabled: false });
+  await runTest('preset CRUD: create enters edit mode, unsaved draft does not pollute broadcast, save/switch/rename/delete work', async () => {
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+      presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'BASE_RULE', updatedAt: 1 }],
+      revision: 1,
+      updatedAt: 1,
+    });
     const mounted = await mountManager();
     try {
-      const cases: Array<{ file: File; expected: string }> = [
-        { file: makeFile('TXT\n第一行 "quote"', 'notes.txt', 'text/plain'), expected: 'TXT\n第一行 "quote"' },
-        { file: makeFile('MD\n第二行', 'notes.md', 'text/markdown'), expected: 'MD\n第二行' },
-        {
-          file: makeFile(
-            JSON.stringify({ customInstructions: 'JSON\n第三行', customInstructionsEnabled: true }),
-            'backup.json',
-            'application/json',
-          ),
-          expected: 'JSON\n第三行',
-        },
-      ];
+      await waitFor(() => instructionsState.instructions.includes('BASE_RULE'), 3000, 'base rule in broadcast');
+      // Last preset cannot be deleted
+      assert(buttonByAria(mounted.container, 'Delete preset').disabled === true, 'delete disabled on last preset');
 
-      for (const item of cases) {
-        useUIStore.getState().updatePreferences({ customInstructionsEnabled: false });
-        await waitFor(() => !useUIStore.getState().preferences.customInstructionsEnabled, 2000, 'disabled state');
-        await waitFor(() => textOf(mounted.container).includes('Custom instructions disabled'), 2000, 'disabled copy');
-        await importFile(mounted.input, item.file);
-        await waitFor(
-          () => useUIStore.getState().preferences.customInstructions === item.expected,
-          2000,
-          `import ${item.file.name}`,
-        );
-        const after = prefs();
-        assert(after.customInstructionsEnabled === true, `${item.file.name} enables custom instructions`);
-        assert(textOf(mounted.container).includes('Imported'), `${item.file.name} shows the success message`);
-        assert(
-          mainInstructions(mounted.container).includes(item.expected),
-          `${item.file.name} content reaches the generated instructions`,
-        );
-        assert(
-          instructionsState.instructions.includes(item.expected),
-          `${item.file.name} content reaches the instruction broadcast`,
-        );
-        assert(mounted.input.value === '', `${item.file.name} input value is reset for re-selection`);
-      }
+      // Create new preset -> enters edit mode automatically
+      buttonByAria(mounted.container, 'New preset').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="Preset name..."]') !== null, 2000, 'name input');
+      const nameInput = mounted.container.querySelector('input[placeholder="Preset name..."]') as HTMLInputElement;
+      setReactInputValue(nameInput, 'Code Review');
+      buttonByAria(mounted.container, 'Confirm').click();
+      await waitFor(() => mounted.container.querySelector('textarea') !== null, 2000, 'auto entered edit mode');
+
+      // Unsaved draft must NOT pollute instructionsState
+      const textarea = mounted.container.querySelector('textarea') as HTMLTextAreaElement;
+      setReactInputValue(textarea, 'UNSAVED_DRAFT_SECRET');
+      await sleep(80);
+      assert(!instructionsState.instructions.includes('UNSAVED_DRAFT_SECRET'), 'unsaved draft stays out of broadcast');
+
+      // Save -> immediately updates broadcast
+      buttonByText(mounted.container, 'Save').click();
+      await waitFor(() => instructionsState.instructions.includes('UNSAVED_DRAFT_SECRET'), 3000, 'saved draft in broadcast');
+      assert(useUIStore.getState().customInstructionPresets.length === 2, 'two presets stored');
+
+      // Switch back to Default via select -> broadcast immediately updates
+      const select = mounted.container.querySelector('select') as HTMLSelectElement;
+      setReactInputValue(select, DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID);
+      await waitFor(() => instructionsState.instructions.includes('BASE_RULE'), 3000, 'switched back to Default');
+      assert(!instructionsState.instructions.includes('UNSAVED_DRAFT_SECRET'), 'old preset removed from broadcast');
+
+      // Switch to Code Review, rename, then delete -> falls back to Default and keeps enabled=true
+      const reviewPreset = useUIStore.getState().customInstructionPresets.find(p => p.name === 'Code Review')!;
+      setReactInputValue(select, reviewPreset.id);
+      await waitFor(() => useUIStore.getState().activeCustomInstructionPresetId === reviewPreset.id, 2000, 'selected review');
+
+      buttonByAria(mounted.container, 'Rename preset').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="Preset name..."]') !== null, 2000, 'rename input');
+      setReactInputValue(mounted.container.querySelector('input[placeholder="Preset name..."]') as HTMLInputElement, 'PR Review');
+      buttonByAria(mounted.container, 'Confirm').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.some(p => p.name === 'PR Review'), 2000, 'renamed');
+
+      buttonByAria(mounted.container, 'Delete preset').click();
+      await waitFor(() => textOf(mounted.container).includes('Delete "PR Review"?'), 2000, 'delete confirm');
+      buttonByText(mounted.container, 'Delete').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.length === 1, 2000, 'deleted');
+      assert(useUIStore.getState().activeCustomInstructionPresetId === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, 'fell back to first remaining');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === true, 'enabled switch preserved');
     } finally {
       await mounted.unmount();
     }
   });
 
-  await runTest('JSON backup restores a disabled flag without adding its content to the prompt', async () => {
-    resetStores({ customInstructions: OLD_CONTENT, customInstructionsEnabled: true });
-    const mounted = await mountManager();
-    const savedText = 'DISABLED_BACKUP\n保留但不发送';
-    try {
-      await waitFor(() => mainInstructions(mounted.container).includes(OLD_CONTENT), 3000, 'old instructions');
-      await importFile(mounted.input, makeFile(JSON.stringify({
-        customInstructions: savedText,
-        customInstructionsEnabled: false,
-      }), 'disabled-backup.json', 'application/json'));
-      await waitFor(() => prefs().customInstructions === savedText, 2000, 'disabled backup content');
-      await waitFor(() => textOf(mounted.container).includes('Custom instructions disabled'), 2000, 'disabled preview');
-      assert(prefs().customInstructionsEnabled === false, 'JSON disabled flag is restored');
-      assert(!mainInstructions(mounted.container).includes(savedText), 'disabled content stays out of the generated prompt');
-      assert(!instructionsState.instructions.includes(savedText), 'disabled content stays out of the instruction broadcast');
-      assert(!instructionsState.instructions.includes(OLD_CONTENT), 'previous enabled instructions are removed');
-    } finally {
-      await mounted.unmount();
-    }
-  });
-
-  await runTest('invalid JSON, missing field and read failure preserve old content and enabled state', async () => {
-    resetStores({ customInstructions: OLD_CONTENT, customInstructionsEnabled: true });
+  await runTest('draft protection: cross-tab deletion does not clobber draft; save failure offers Save as new preset recovery', async () => {
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: 'p2',
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'DEF', updatedAt: 1 },
+        { id: 'p2', name: 'Ephemeral', content: 'ORIG', updatedAt: 1 },
+      ],
+      revision: 1,
+      updatedAt: 1,
+    });
     const mounted = await mountManager();
     try {
-      await waitFor(() => mainInstructions(mounted.container).includes(OLD_CONTENT), 3000, 'old instructions');
+      await waitFor(() => instructionsState.instructions.includes('ORIG'), 3000, 'initial p2');
+      buttonByText(mounted.container, 'Edit').click();
+      await waitFor(() => mounted.container.querySelector('textarea') !== null, 2000, 'edit mode');
+      const textarea = mounted.container.querySelector('textarea') as HTMLTextAreaElement;
+      setReactInputValue(textarea, 'PRECIOUS_DRAFT');
 
-      const cases: Array<{ file: File; message: string }> = [
-        { file: makeFile('{not valid json', 'bad.json', 'application/json'), message: 'Import failed: invalid JSON format' },
-        {
-          file: makeFile(JSON.stringify({ customInstructionsEnabled: false }), 'missing.json', 'application/json'),
-          message: 'Import failed: no custom instructions found in file',
-        },
-      ];
-
-      for (const item of cases) {
-        await importFile(mounted.input, item.file);
-        await waitFor(() => textOf(mounted.container).includes(item.message), 3000, item.message);
-        const after = prefs();
-        assert(after.customInstructions === OLD_CONTENT, `${item.file.name} keeps the old content`);
-        assert(after.customInstructionsEnabled === true, `${item.file.name} keeps the enabled state`);
-        assert(mainInstructions(mounted.container).includes(OLD_CONTENT), `${item.file.name} keeps old prompt text`);
-      }
-
-      const unreadable = makeFile('would be readable', 'unreadable.md', 'text/markdown');
-      Object.defineProperty(unreadable, 'text', {
-        value: () => Promise.reject(new Error('simulated read failure')),
+      // Simulate another tab deleting p2
+      chromeEnv.emit({
+        schemaVersion: 2,
+        customInstructionsEnabled: true,
+        activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'DEF', updatedAt: 2 }],
+        revision: 2,
+        updatedAt: 2,
       });
-      await importFile(mounted.input, unreadable);
-      await waitFor(() => textOf(mounted.container).includes('Import failed: could not read the file'), 3000, 'read error');
-      const afterReadError = prefs();
-      assert(afterReadError.customInstructions === OLD_CONTENT, 'read failure keeps the old content');
-      assert(afterReadError.customInstructionsEnabled === true, 'read failure keeps the enabled state');
+      await sleep(80);
+
+      // Draft must still be intact in textarea
+      assert((mounted.container.querySelector('textarea') as HTMLTextAreaElement).value === 'PRECIOUS_DRAFT', 'draft preserved after cross-tab delete');
+
+      // Clicking Save hits preset_not_found, preserves draft, and shows Save as new preset
+      buttonByText(mounted.container, 'Save').click();
+      await waitFor(() => textOf(mounted.container).includes('This preset was deleted in another tab'), 3000, 'deleted error');
+      assert((mounted.container.querySelector('textarea') as HTMLTextAreaElement).value === 'PRECIOUS_DRAFT', 'draft preserved after failed save');
+
+      buttonByText(mounted.container, 'Save as new preset').click();
+      await waitFor(() => useUIStore.getState().preferences.customInstructions === 'PRECIOUS_DRAFT', 3000, 'saved as new preset');
+      assert(useUIStore.getState().customInstructionPresets.length === 2, 'recovered as new preset');
+      assert(instructionsState.instructions.includes('PRECIOUS_DRAFT'), 'recovered preset broadcast');
     } finally {
       await mounted.unmount();
     }
   });
 
-  await runTest('oversized file is rejected from metadata before File.text() is called', async () => {
-    resetStores({ customInstructions: OLD_CONTENT, customInstructionsEnabled: true });
+  await runTest('import .txt, .md, v1 .json, invalid files, and oversized preflight', async () => {
+    await resetStores();
     const mounted = await mountManager();
     try {
+      await importFile(mounted.input, makeFile('TXT_RULE', 'daily.txt', 'text/plain'));
+      await waitFor(() => useUIStore.getState().preferences.customInstructions === 'TXT_RULE', 3000, 'txt import');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === true, 'txt enables');
+      assert(useUIStore.getState().customInstructionPresets.length === 1, 'initial empty replaced in place');
+
+      await importFile(mounted.input, makeFile('MD_RULE', 'review.md', 'text/markdown'));
+      await waitFor(() => useUIStore.getState().preferences.customInstructions === 'MD_RULE', 3000, 'md import');
+      assert(useUIStore.getState().customInstructionPresets.length === 2, 'second single import appends preset');
+
+      const v1Json = JSON.stringify({
+        schemaVersion: 1,
+        type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+        customInstructions: 'V1_JSON_RULE',
+        customInstructionsEnabled: false,
+      });
+      await importFile(mounted.input, makeFile(v1Json, 'legacy.json', 'application/json'));
+      await waitFor(() => useUIStore.getState().preferences.customInstructions === 'V1_JSON_RULE', 3000, 'v1 json import');
+      assert(useUIStore.getState().customInstructionPresets.length === 3, 'v1 json import appends third preset');
+
+      // Oversized txt rejected before File.text()
       const oversized = new File([new Uint8Array(512 * 1024 + 1)], 'huge.txt', { type: 'text/plain' });
       let readCalls = 0;
       Object.defineProperty(oversized, 'text', {
-        value: () => {
-          readCalls++;
-          return Promise.resolve('should not be read');
-        },
+        value: () => { readCalls++; return Promise.resolve('nope'); },
       });
       await importFile(mounted.input, oversized);
-      await waitFor(() => textOf(mounted.container).includes('Import failed: file is too large'), 3000, 'too large');
-      assert(readCalls === 0, 'oversized metadata rejected before file.text()');
-      const after = prefs();
-      assert(after.customInstructions === OLD_CONTENT, 'oversized file keeps the old content');
-      assert(after.customInstructionsEnabled === true, 'oversized file keeps the enabled state');
+      await waitFor(() => textOf(mounted.container).includes('Import failed: file is too large'), 3000, 'oversized');
+      assert(readCalls === 0, 'preflight blocked File.text()');
+
+      // Invalid JSON preserves state
+      await importFile(mounted.input, makeFile('{broken', 'bad.json', 'application/json'));
+      await waitFor(() => textOf(mounted.container).includes('Import failed: invalid JSON format'), 3000, 'bad json');
+      assert(useUIStore.getState().preferences.customInstructions === 'V1_JSON_RULE', 'state preserved');
     } finally {
       await mounted.unmount();
     }
   });
 
-  await runTest('re-selecting the same file, and cancelling the picker, behave predictably', async () => {
-    resetStores({ customInstructions: '', customInstructionsEnabled: false });
+  await runTest('Export Current, Export All, and v2 Bundle inline Merge vs Replace All', async () => {
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: ROUND_TRIP_CONTENT, updatedAt: 1 },
+        { id: 'p2', name: 'Second', content: OLD_CONTENT, updatedAt: 2 },
+      ],
+      revision: 1,
+      updatedAt: 1,
+    });
+    const mounted = await mountManager();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalClick = HTMLAnchorElement.prototype.click;
+    try {
+      let lastBlob: Blob | null = null;
+      let lastDownload = '';
+      URL.createObjectURL = (value: Blob | MediaSource) => { lastBlob = value as Blob; return 'blob:test'; };
+      URL.revokeObjectURL = () => {};
+      HTMLAnchorElement.prototype.click = function () { lastDownload = this.download; };
+
+      // Export Current (v1 compatible)
+      buttonByText(mounted.container, 'Export Current').click();
+      await waitFor(() => lastBlob !== null, 2000, 'single export blob');
+      assert(lastDownload === CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME, `single filename ${lastDownload}`);
+      const singleJson = JSON.parse(await lastBlob!.text());
+      assert(singleJson.schemaVersion === 1 && singleJson.type === CUSTOM_INSTRUCTIONS_EXPORT_TYPE, 'v1 export');
+      assert(singleJson.customInstructions === ROUND_TRIP_CONTENT, 'single content');
+
+      // Export All (v2 bundle)
+      lastBlob = null;
+      buttonByText(mounted.container, 'Export All').click();
+      await waitFor(() => lastBlob !== null, 2000, 'bundle export blob');
+      assert(lastDownload === CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME, `bundle filename ${lastDownload}`);
+      const bundleText = await lastBlob!.text();
+      const bundleJson = JSON.parse(bundleText);
+      assert(bundleJson.schemaVersion === 2 && bundleJson.presets.length === 2, 'v2 bundle');
+
+      // Import a v2 bundle when non-empty -> shows inline Merge / Replace All confirmation
+      const incomingBundle = JSON.stringify({
+        schemaVersion: 2,
+        type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+        customInstructionsEnabled: false,
+        activePresetId: 'inc-1',
+        presets: [
+          { id: 'inc-1', name: 'Incoming One', content: 'INC_1', updatedAt: 10 },
+          { id: 'inc-2', name: 'Incoming Two', content: 'INC_2', updatedAt: 11 },
+        ],
+      });
+      await importFile(mounted.input, makeFile(incomingBundle, 'presets.json', 'application/json'));
+      await waitFor(() => textOf(mounted.container).includes('Found 2 presets:'), 2000, 'bundle confirm bar');
+      buttonByText(mounted.container, 'Merge').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.length === 4, 3000, 'merged 4 presets');
+      assert(useUIStore.getState().activeCustomInstructionPresetId === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, 'merge kept active');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === true, 'merge kept enabled');
+
+      // Import again and choose Replace All
+      await importFile(mounted.input, makeFile(incomingBundle, 'presets.json', 'application/json'));
+      await waitFor(() => textOf(mounted.container).includes('Found 2 presets:'), 2000, 'bundle confirm bar 2');
+      buttonByText(mounted.container, 'Replace All').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.length === 2, 3000, 'replaced with 2 presets');
+      assert(useUIStore.getState().preferences.customInstructions === 'INC_1', 'replace activated inc-1');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === false, 'replace restored enabled=false');
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      HTMLAnchorElement.prototype.click = originalClick;
+      await mounted.unmount();
+    }
+  });
+
+  await runTest('too_large save failure preserves unsaved draft and shows error', async () => {
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+      presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'SMALL', updatedAt: 1 }],
+      revision: 1,
+      updatedAt: 1,
+    });
     const mounted = await mountManager();
     try {
-      const file = makeFile('REPEAT\n重复内容', 'repeat.md', 'text/markdown');
-      await importFile(mounted.input, file);
-      await waitFor(() => prefs().customInstructions === 'REPEAT\n重复内容', 2000, 'first import');
-
-      // Same File object again: the component cleared input.value, so onChange fires again.
-      await importFile(mounted.input, file);
-      await waitFor(
-        () => textOf(mounted.container).match(/Imported/g)?.length === 1,
-        2000,
-        'second import feedback visible',
-      );
-      assert(prefs().customInstructions === 'REPEAT\n重复内容', 're-import keeps the same content');
-
-      const beforeCancel = prefs();
-      mounted.input.dispatchEvent(new Event('change', { bubbles: true }));
-      await sleep(200);
-      assert(prefs().customInstructions === beforeCancel.customInstructions, 'empty picker keeps content');
-      assert(prefs().customInstructionsEnabled === beforeCancel.customInstructionsEnabled, 'empty picker keeps enabled');
-      assert(!textOf(mounted.container).includes('Import failed'), 'empty picker shows no error');
+      buttonByText(mounted.container, 'Edit').click();
+      await waitFor(() => mounted.container.querySelector('textarea') !== null, 2000, 'edit mode');
+      const textarea = mounted.container.querySelector('textarea') as HTMLTextAreaElement;
+      const hugeDraft = String.fromCharCode(0).repeat(600 * 1024);
+      setReactInputValue(textarea, hugeDraft);
+      buttonByText(mounted.container, 'Save').click();
+      await waitFor(() => textOf(mounted.container).includes('Too large to save'), 3000, 'too_large feedback');
+      assert((mounted.container.querySelector('textarea') as HTMLTextAreaElement).value === hugeDraft, 'huge draft preserved');
+      assert(useUIStore.getState().preferences.customInstructions === 'SMALL', 'saved content unchanged');
     } finally {
       await mounted.unmount();
     }
   });
 
-  await runTest('export captures a real Blob, filename and URL cleanup, then re-imports unchanged', async () => {
-    resetStores({ customInstructions: ROUND_TRIP_CONTENT, customInstructionsEnabled: true });
+  await runTest('P1-1: confirm-delete locks target presetId across cross-tab switch and cross-tab delete', async () => {
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: 'p2',
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'DEF', updatedAt: 1 },
+        { id: 'p2', name: 'Ephemeral', content: 'EPH', updatedAt: 2 },
+      ],
+      revision: 1,
+      updatedAt: 1,
+    });
     const mounted = await mountManager();
     try {
-      await waitFor(() => mainInstructions(mounted.container).includes('第一行'), 3000, 'round-trip instructions');
+      buttonByAria(mounted.container, 'Delete preset').click();
+      await waitFor(() => textOf(mounted.container).includes('Delete "Ephemeral"?'), 2000, 'confirm delete ephemeral');
 
-      const originalCreate = URL.createObjectURL;
-      const originalRevoke = URL.revokeObjectURL;
-      const originalClick = HTMLAnchorElement.prototype.click;
-      let blob: Blob | null = null;
-      let downloadName = '';
-      const revoked: string[] = [];
-      try {
-        URL.createObjectURL = (value: Blob | MediaSource) => {
-          blob = value as Blob;
-          return 'blob:dom-test-object-url';
-        };
-        URL.revokeObjectURL = (url: string) => {
-          revoked.push(url);
-        };
-        HTMLAnchorElement.prototype.click = function () {
-          downloadName = this.download;
-        };
+      // Another tab switches active preset to Default while Ephemeral still exists
+      chromeEnv.emit({
+        schemaVersion: 2,
+        customInstructionsEnabled: true,
+        activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        presets: [
+          { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'DEF', updatedAt: 1 },
+          { id: 'p2', name: 'Ephemeral', content: 'EPH', updatedAt: 2 },
+        ],
+        revision: 2,
+        updatedAt: 2,
+      });
+      await sleep(80);
+      // Confirm bar must still reference Ephemeral, not Default
+      assert(textOf(mounted.container).includes('Delete "Ephemeral"?'), 'still targeting Ephemeral');
 
-        buttonByText(mounted.container, 'Export').click();
-        await waitFor(() => blob !== null, 2000, 'Blob created');
-        assert(downloadName === CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME, `download name ${downloadName}`);
-        assert(blob!.type === 'application/json', `Blob type ${blob!.type}`);
+      // Now another tab deletes Ephemeral, leaving only Default
+      chromeEnv.emit({
+        schemaVersion: 2,
+        customInstructionsEnabled: true,
+        activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'DEF', updatedAt: 3 }],
+        revision: 3,
+        updatedAt: 3,
+      });
+      await waitFor(() => !textOf(mounted.container).includes('Delete "Ephemeral"?'), 2000, 'confirm bar auto-closed');
+      assert(textOf(mounted.container).includes('This preset was deleted in another tab'), 'missing target error shown');
+      assert(useUIStore.getState().customInstructionPresets.length === 1, 'Default preserved');
+    } finally {
+      await mounted.unmount();
+    }
+  });
 
-        const json = JSON.parse(await blob!.text());
-        assert(json.type === CUSTOM_INSTRUCTIONS_EXPORT_TYPE, 'export type marker');
-        assert(json.customInstructions === ROUND_TRIP_CONTENT, 'export preserves exact text');
-        assert(json.customInstructionsEnabled === true, 'export preserves enabled state');
-        assert(typeof json.exportedAt === 'string' && !Number.isNaN(Date.parse(json.exportedAt)), 'export timestamp');
-        await waitFor(() => textOf(mounted.container).includes('Exported'), 2000, 'export feedback');
+  await runTest('P1-4: zh-CN localized default name blocks duplicate create and treats default rename as no-op', async () => {
+    resetI18nForTesting('zh-CN');
+    await resetStores({
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+      presets: [{ id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: 'BASE', updatedAt: 1 }],
+      revision: 1,
+      updatedAt: 1,
+    });
+    const mounted = await mountManager();
+    try {
+      // Creating a preset named 默认 is rejected as duplicate
+      buttonByAria(mounted.container, '新建预设').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="输入预设名称..."]') !== null, 2000, 'zh name input');
+      setReactInputValue(mounted.container.querySelector('input[placeholder="输入预设名称..."]') as HTMLInputElement, '默认');
+      buttonByAria(mounted.container, '确认').click();
+      await waitFor(() => textOf(mounted.container).includes('已存在同名预设'), 2000, 'zh duplicate error');
+      buttonByAria(mounted.container, '取消').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="输入预设名称..."]') === null, 2000, 'create canceled');
 
-        await waitFor(() => revoked.length === 1, 3000, 'object URL revoked');
-        assert(revoked[0] === 'blob:dom-test-object-url', 'revokes the created URL');
-
-        // Real export JSON back through the real file input.
-        const roundTrip = new File([await blob!.text()], 'round-trip.json', { type: 'application/json' });
-        useUIStore.getState().updatePreferences({ customInstructions: '', customInstructionsEnabled: false });
-        await sleep(50);
-        await importFile(mounted.input, roundTrip);
-        await waitFor(() => prefs().customInstructions === ROUND_TRIP_CONTENT, 3000, 'round-trip import');
-        assert(prefs().customInstructionsEnabled === true, 'round-trip keeps enabled state');
-        assert(
-          instructionsState.instructions.includes(ROUND_TRIP_CONTENT),
-          'round-trip content reaches the broadcast',
-        );
-      } finally {
-        URL.createObjectURL = originalCreate;
-        URL.revokeObjectURL = originalRevoke;
-        HTMLAnchorElement.prototype.click = originalClick;
-      }
+      // Renaming unrenamed default preset to 默认 is a no-op that preserves underlying Default
+      buttonByAria(mounted.container, '重命名预设').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="输入预设名称..."]') !== null, 2000, 'zh rename input');
+      setReactInputValue(mounted.container.querySelector('input[placeholder="输入预设名称..."]') as HTMLInputElement, '默认');
+      buttonByAria(mounted.container, '确认').click();
+      await waitFor(() => mounted.container.querySelector('input[placeholder="输入预设名称..."]') === null, 2000, 'rename closed');
+      assert(useUIStore.getState().customInstructionPresets[0].name === 'Default', 'underlying Default preserved');
     } finally {
       await mounted.unmount();
     }

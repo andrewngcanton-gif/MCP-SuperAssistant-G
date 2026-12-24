@@ -1,104 +1,129 @@
 /**
- * Chrome-local persistence for custom instructions.
+ * Chrome-local persistence for multi-preset custom instructions.
  *
- * Custom instructions used to live only in the host page's `localStorage`
- * (Zustand persist blob `mcp-super-assistant-ui-store`), which made them
- * origin-local (gemini.google.com vs aistudio.google.com) and easy to lose.
- * `chrome.storage.local` is extension-wide, survives site data clearing and has
- * a 10 MB quota, which comfortably fits long system prompts (unlike
- * `chrome.storage.sync` with its 8 KB per-item limit).
- *
- * All migration decisions and user edits are sent to the background owner
- * (`chrome-extension/src/background/custom-instructions.ts`). That owner
- * performs the read-and-conditionally-write as one extension-wide serialized
- * operation, so a delayed migration in one tab can never overwrite a confirmed
- * save from another tab. Content contexts never write chrome storage directly.
+ * All migration decisions and preset mutations are sent to the background owner
+ * (`chrome-extension/src/background/custom-instructions.ts`), which serializes
+ * reads, validation, capacity checks, and writes with a monotonic revision.
+ * Content contexts never write `chrome.storage.local` directly.
  *
  * The Zustand store keeps its synchronous `localStorage` adapter for every
- * other preference (SidebarManager reads that blob synchronously), but two
- * guards keep the instruction fields out of it:
- *
- * 1. `writeCustomInstructionsFilteredPageBlob` strips the two fields from every
- *    Zustand write.
- * 2. While an origin still has the old fields in its blob and chrome has not
- *    been confirmed yet, those exact old values are merged back so an early
- *    unrelated write cannot erase the only legacy copy. Once the owner confirms
- *    an authoritative record, the fields are removed from that origin's blob
- *    without touching any other value.
+ * other preference, while `writeCustomInstructionsFilteredPageBlob` ensures
+ * custom-instruction fields and presets never leak into host-page `localStorage`.
  */
 import { createLogger } from '@extension/shared/lib/logger';
 import {
+  CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME,
+  CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME,
+  CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+  CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_MUTATION_ERRORS,
   CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+  CUSTOM_INSTRUCTIONS_SCHEMA_VERSION,
   CUSTOM_INSTRUCTIONS_STORAGE_KEY,
-  isValidCustomInstructionsRecord,
+  CUSTOM_INSTRUCTIONS_STORAGE_MAX_BYTES,
+  DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME,
+  MAX_CUSTOM_INSTRUCTION_PRESETS,
+  areCustomInstructionsStatesEqual,
+  generateCustomInstructionPresetId,
+  getActiveCustomInstructionPreset,
+  getCustomInstructionsUtf8ByteLength,
+  isInitialEmptyDefaultState,
+  isRecordWithinCapacityBounds,
+  isSinglePresetWithinExportBound,
+  normalizePresetName,
   resolveInitialCustomInstructions,
-  type CustomInstructionsMutationMode,
+  resolveUniquePresetName,
+  sanitizeCustomInstructionsRecord,
+  serializePresetsBundleExport,
+  serializeSinglePresetExport,
+  type CustomInstructionPreset,
+  type CustomInstructionsBundleImportPayload,
+  type CustomInstructionsImportPayload,
+  type CustomInstructionsImportStrategy,
+  type CustomInstructionsLegacyValue,
+  type CustomInstructionsMutationError,
+  type CustomInstructionsMutationRequest,
   type CustomInstructionsMutationResponse,
   type CustomInstructionsRecord,
   type CustomInstructionsResolution,
+  type CustomInstructionsSingleImportPayload,
   type CustomInstructionsSource,
+  type CustomInstructionsState,
   type CustomInstructionsValue,
+  type CustomInstructionsWriteRequest,
 } from '@extension/shared/lib/custom-instructions';
 
-export { CUSTOM_INSTRUCTIONS_STORAGE_KEY };
+export {
+  CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME,
+  CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME,
+  CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+  CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES,
+  CUSTOM_INSTRUCTIONS_STORAGE_KEY,
+  CUSTOM_INSTRUCTIONS_STORAGE_MAX_BYTES,
+  getActiveCustomInstructionPreset,
+  getCustomInstructionsUtf8ByteLength,
+  isInitialEmptyDefaultState,
+  resolveInitialCustomInstructions,
+  serializePresetsBundleExport,
+  serializeSinglePresetExport,
+};
 export type {
+  CustomInstructionPreset,
+  CustomInstructionsBundleImportPayload,
+  CustomInstructionsImportPayload,
+  CustomInstructionsImportStrategy,
+  CustomInstructionsLegacyValue,
+  CustomInstructionsMutationError,
+  CustomInstructionsMutationResponse,
   CustomInstructionsRecord,
   CustomInstructionsResolution,
+  CustomInstructionsSingleImportPayload,
   CustomInstructionsSource,
+  CustomInstructionsState,
   CustomInstructionsValue,
 };
-export { resolveInitialCustomInstructions };
 
 const logger = createLogger('customInstructionsStorage');
 
-export const CUSTOM_INSTRUCTIONS_EXPORT_TYPE = 'mcp-superassistant-custom-instructions';
-export const CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME = 'mcp-superassistant-custom-instructions.json';
-
-/** Plain-text import/file limit: 512 KiB of UTF-8 text. */
-export const CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES = 512 * 1024;
-
-/**
- * JSON import/export limit. A 512 KiB plain-text prompt can serialize to up to
- * 6 bytes per input byte (worst case `\u0000`-style control escapes), plus the
- * small metadata envelope. This bound therefore covers every accepted plain
- * text backup while keeping JSON files bounded.
- */
-export const CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES = CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES * 6 + 64 * 1024;
-
-/** Zustand persist key owned by `useUIStore` (must keep its synchronous localStorage adapter). */
 const LEGACY_UI_STORE_STORAGE_KEY = 'mcp-super-assistant-ui-store';
-
 const CUSTOM_INSTRUCTIONS_PREFERENCE_KEYS = ['customInstructions', 'customInstructionsEnabled'] as const;
 
 export interface CustomInstructionsLoadResult {
-  value: CustomInstructionsValue;
+  record: CustomInstructionsRecord | null;
+  value: CustomInstructionsLegacyValue;
   shouldPersistToChrome: boolean;
   source: CustomInstructionsSource | 'unavailable';
-  /** True when the owner wrote this context's legacy value to chrome. */
   migrated: boolean;
-  /** True when a newer local save happened while the owner request was in flight. */
   stale: boolean;
-  /** True when chrome storage read/migration failed; keep legacy and retry later. */
   storageError: boolean;
-  /** True when the owner confirmed an authoritative record decision. */
   confirmed: boolean;
 }
 
-export interface CustomInstructionsStorageUpdate extends CustomInstructionsValue {
-  source: 'startup' | 'cross-tab';
+export interface CustomInstructionsStorageUpdate {
+  state: CustomInstructionsState;
+  source: 'startup' | 'cross-tab' | 'mutation';
 }
 
-export type CustomInstructionsImportErrorCode = 'too_large' | 'invalid_json' | 'missing_field';
+export type CustomInstructionsImportErrorCode =
+  | 'too_large'
+  | 'invalid_json'
+  | 'missing_field'
+  | 'unsupported_version'
+  | 'max_presets_exceeded';
 
 export type CustomInstructionsImportResult =
-  | { ok: true; value: CustomInstructionsValue }
+  | { ok: true; payload: CustomInstructionsImportPayload }
   | { ok: false; error: CustomInstructionsImportErrorCode };
 
 export type CustomInstructionsExportResult = { ok: true; json: string } | { ok: false; error: 'too_large' };
 
-/** Increments on every local save so an in-flight startup response can be discarded. */
+let lastAppliedRevision = -1;
+let lastAppliedState: CustomInstructionsState | null = null;
 let localWriteRevision = 0;
-/** Increments whenever a cross-tab notification is applied during this page's lifetime. */
 let remoteApplyRevision = 0;
 
 let storageApplier: ((update: CustomInstructionsStorageUpdate) => void) | null = null;
@@ -109,65 +134,184 @@ function isMutationResponse(value: unknown): value is CustomInstructionsMutation
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return false;
   }
-  const candidate = value as Partial<CustomInstructionsMutationResponse>;
+  const candidate = value as Record<string, unknown>;
   if (candidate.ok === true) {
-    const record = (candidate as { record?: unknown }).record;
+    const record = candidate.record;
     return (
-      typeof (candidate as { written?: unknown }).written === 'boolean' &&
-      (record === null || isValidCustomInstructionsRecord(record))
+      typeof candidate.written === 'boolean' &&
+      (record === null || sanitizeCustomInstructionsRecord(record) !== null)
     );
   }
   if (candidate.ok === false) {
-    return candidate.error === 'invalid_request' || candidate.error === 'storage_error';
+    const error = candidate.error;
+    const record = candidate.record;
+    return (
+      typeof error === 'string' &&
+      CUSTOM_INSTRUCTIONS_MUTATION_ERRORS.has(error as CustomInstructionsMutationError) &&
+      (record === undefined || record === null || sanitizeCustomInstructionsRecord(record) !== null)
+    );
   }
   return false;
 }
 
-/**
- * Ask the background owner to migrate or edit. Returns null on transport
- * failure; callers must keep the legacy copy and retry instead of writing
- * chrome storage directly.
- */
-async function requestCustomInstructionsMutation(
-  mode: CustomInstructionsMutationMode,
-  value: CustomInstructionsValue,
+async function sendCustomInstructionsMutation(
+  request: CustomInstructionsMutationRequest,
 ): Promise<CustomInstructionsMutationResponse | null> {
   try {
     if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
       return null;
     }
-
-    const response: unknown = await chrome.runtime.sendMessage({
-      type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
-      mode,
-      value,
-    });
-    return isMutationResponse(response) ? response : null;
+    const response: unknown = await chrome.runtime.sendMessage(request);
+    if (!isMutationResponse(response)) {
+      return null;
+    }
+    if (response.ok) {
+      return {
+        ...response,
+        record: response.record === null ? null : sanitizeCustomInstructionsRecord(response.record),
+      };
+    }
+    return {
+      ...response,
+      ...(response.record !== undefined
+        ? { record: response.record === null ? null : sanitizeCustomInstructionsRecord(response.record) }
+        : {}),
+    };
   } catch (error) {
-    // Never log instruction content; only the transport failure.
-    logger.warn('[customInstructionsStorage] Mutation request failed:', error);
+    logger.warn(`[customInstructionsStorage] Mutation (${request.mode}) request failed:`, error);
     return null;
   }
 }
 
-export function readLegacyCustomInstructionsFromLocalStorage(): CustomInstructionsValue | null {
+function applyAuthoritativeRecord(
+  record: CustomInstructionsRecord,
+  source: 'startup' | 'cross-tab' | 'mutation',
+): boolean {
+  if (record.revision < lastAppliedRevision) {
+    return false;
+  }
+  if (record.revision === lastAppliedRevision) {
+    if (record.revision > 0) {
+      return false;
+    }
+    if (lastAppliedState && areCustomInstructionsStatesEqual(lastAppliedState, record)) {
+      return false;
+    }
+  }
+
+  lastAppliedRevision = record.revision;
+  lastAppliedState = record;
+  if (source === 'cross-tab') {
+    remoteApplyRevision += 1;
+  }
+
+  storageApplier?.({ state: record, source });
+  cleanupLegacyCustomInstructionsFromPageStorage();
+  return true;
+}
+
+async function submitWriteOperation(
+  request: CustomInstructionsWriteRequest,
+): Promise<CustomInstructionsMutationResponse> {
+  localWriteRevision += 1;
+  const response = await sendCustomInstructionsMutation(request);
+  if (!response) {
+    return { ok: false, error: 'storage_error' };
+  }
+
+  if (response.ok) {
+    if (response.record) {
+      applyAuthoritativeRecord(response.record, 'mutation');
+    } else {
+      cleanupLegacyCustomInstructionsFromPageStorage();
+    }
+    return response;
+  }
+
+  if (response.record) {
+    applyAuthoritativeRecord(response.record, 'mutation');
+  }
+  return response;
+}
+
+export function setCustomInstructionsEnabled(enabled: boolean): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'set-enabled',
+    enabled,
+  });
+}
+
+export function selectCustomInstructionPreset(presetId: string): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'select-preset',
+    presetId,
+  });
+}
+
+export function createCustomInstructionPreset(
+  name: string,
+  content: string,
+  activate = true,
+): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'create-preset',
+    name,
+    content,
+    activate,
+  });
+}
+
+export function updateCustomInstructionPreset(
+  presetId: string,
+  patch: { name?: string; content?: string },
+): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'update-preset',
+    presetId,
+    patch,
+  });
+}
+
+export function deleteCustomInstructionPreset(presetId: string): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'delete-preset',
+    presetId,
+  });
+}
+
+export function importCustomInstructionPresets(
+  strategy: CustomInstructionsImportStrategy,
+  payload: CustomInstructionsImportPayload,
+  options?: { requireInitialEmpty?: boolean },
+): Promise<CustomInstructionsMutationResponse> {
+  return submitWriteOperation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'import-presets',
+    strategy,
+    payload,
+    ...(options?.requireInitialEmpty ? { requireInitialEmpty: true } : {}),
+  });
+}
+export function readLegacyCustomInstructionsFromLocalStorage(): CustomInstructionsLegacyValue | null {
   try {
     if (typeof localStorage === 'undefined') {
       return null;
     }
-
     const raw = localStorage.getItem(LEGACY_UI_STORE_STORAGE_KEY);
     if (!raw) {
       return null;
     }
-
     const parsed = JSON.parse(raw) as { state?: { preferences?: unknown } } | null;
     const preferences = parsed?.state?.preferences;
     if (!preferences || typeof preferences !== 'object') {
       return null;
     }
-
-    const candidate = preferences as Partial<CustomInstructionsValue>;
+    const candidate = preferences as Partial<CustomInstructionsLegacyValue>;
     return {
       customInstructions: typeof candidate.customInstructions === 'string' ? candidate.customInstructions : '',
       customInstructionsEnabled:
@@ -178,35 +322,19 @@ export function readLegacyCustomInstructionsFromLocalStorage(): CustomInstructio
   }
 }
 
-/**
- * Persist a user edit/import via the extension-wide owner. Bumps the revision
- * synchronously so a startup response that is still in flight is discarded
- * instead of overwriting this newer value. On success, any legacy copy in this
- * origin's page blob is no longer needed and is cleaned up.
- */
-export async function saveCustomInstructionsToChromeStorage(value: CustomInstructionsValue): Promise<boolean> {
-  localWriteRevision += 1;
-  const response = await requestCustomInstructionsMutation('edit', value);
-  if (response?.ok) {
-    cleanupLegacyCustomInstructionsFromPageStorage();
-    return true;
-  }
-  return false;
-}
-
 export async function loadAndMigrateCustomInstructions(): Promise<CustomInstructionsLoadResult> {
   const revisionAtStart = localWriteRevision;
   const legacyStored = readLegacyCustomInstructionsFromLocalStorage();
 
-  const response = await requestCustomInstructionsMutation(
-    'migrate',
-    legacyStored ?? { customInstructions: '', customInstructionsEnabled: false },
-  );
+  const response = await sendCustomInstructionsMutation({
+    type: CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE,
+    mode: 'migrate',
+    value: legacyStored ?? { customInstructions: '', customInstructionsEnabled: false },
+  });
 
   if (!response || !response.ok) {
-    // Do NOT treat a broken extension store as "no record": keep the legacy
-    // copy and let a later initialization retry.
     return {
+      record: null,
       value: { customInstructions: '', customInstructionsEnabled: false },
       shouldPersistToChrome: false,
       source: 'unavailable',
@@ -221,6 +349,7 @@ export async function loadAndMigrateCustomInstructions(): Promise<CustomInstruct
 
   if (!response.record) {
     return {
+      record: null,
       value: { customInstructions: '', customInstructionsEnabled: false },
       shouldPersistToChrome: false,
       source: 'default',
@@ -231,9 +360,11 @@ export async function loadAndMigrateCustomInstructions(): Promise<CustomInstruct
     };
   }
 
+  const activePreset = getActiveCustomInstructionPreset(response.record);
   return {
+    record: response.record,
     value: {
-      customInstructions: response.record.customInstructions,
+      customInstructions: activePreset.content,
       customInstructionsEnabled: response.record.customInstructionsEnabled,
     },
     shouldPersistToChrome: false,
@@ -245,35 +376,30 @@ export async function loadAndMigrateCustomInstructions(): Promise<CustomInstruct
   };
 }
 
-/** Subscribe to `chrome.storage.local` changes for the custom-instructions key (cross-tab sync). */
 export function subscribeCustomInstructionsStorageChanges(
-  listener: (value: CustomInstructionsValue) => void,
+  listener: (record: CustomInstructionsRecord) => void,
 ): () => void {
   if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) {
     return () => {};
   }
-
   const handleChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
     if (areaName !== 'local') {
       return;
     }
-
     const change = changes[CUSTOM_INSTRUCTIONS_STORAGE_KEY];
-    if (!change || !isValidCustomInstructionsRecord(change.newValue)) {
+    if (!change) {
       return;
     }
-
-    listener({
-      customInstructions: change.newValue.customInstructions,
-      customInstructionsEnabled: change.newValue.customInstructionsEnabled,
-    });
+    const record = sanitizeCustomInstructionsRecord(change.newValue);
+    if (!record) {
+      return;
+    }
+    listener(record);
   };
-
   chrome.storage.onChanged.addListener(handleChanged);
   return () => chrome.storage.onChanged.removeListener(handleChanged);
 }
 
-/** Wiring point so this module stays free of a circular import on `ui.store`. */
 export function setCustomInstructionsStorageApplier(
   applier: (update: CustomInstructionsStorageUpdate) => void,
 ): void {
@@ -284,13 +410,8 @@ function ensureStorageSubscription(): void {
   if (storageSubscription) {
     return;
   }
-
-  storageSubscription = subscribeCustomInstructionsStorageChanges(value => {
-    remoteApplyRevision += 1;
-    storageApplier?.({ ...value, source: 'cross-tab' });
-    // The notification proves chrome holds a record; the page legacy copy is
-    // no longer the only source and can be removed.
-    cleanupLegacyCustomInstructionsFromPageStorage();
+  storageSubscription = subscribeCustomInstructionsStorageChanges(record => {
+    applyAuthoritativeRecord(record, 'cross-tab');
   });
 }
 
@@ -311,8 +432,8 @@ function parsePageBlob(raw: string | null): PersistedPageBlob | null {
   }
 }
 
-function readInstructionFields(preferences: Record<string, unknown>): Partial<CustomInstructionsValue> | null {
-  const fields: Partial<CustomInstructionsValue> = {};
+function readInstructionFields(preferences: Record<string, unknown>): Partial<CustomInstructionsLegacyValue> | null {
+  const fields: Partial<CustomInstructionsLegacyValue> = {};
   if (typeof preferences.customInstructions === 'string') {
     fields.customInstructions = preferences.customInstructions;
   }
@@ -322,11 +443,6 @@ function readInstructionFields(preferences: Record<string, unknown>): Partial<Cu
   return Object.keys(fields).length > 0 ? fields : null;
 }
 
-/**
- * Zustand persist storage adapter hook: write a page blob that never contains
- * the custom-instruction fields, while preserving the fields that already
- * existed in this origin's blob (the pre-chrome legacy copy) until cleanup.
- */
 export function writeCustomInstructionsFilteredPageBlob(
   storage: Pick<Storage, 'getItem' | 'setItem'>,
   storageKey: string,
@@ -338,17 +454,14 @@ export function writeCustomInstructionsFilteredPageBlob(
     if (!nextBlob) {
       return;
     }
-
     const preferences = nextBlob.state?.preferences;
     if (!preferences || typeof preferences !== 'object') {
       storage.setItem(storageKey, nextSerializedState);
       return;
     }
-
     for (const key of CUSTOM_INSTRUCTIONS_PREFERENCE_KEYS) {
       delete preferences[key];
     }
-
     const existingPreferences = existingBlob?.state?.preferences;
     const legacyFields =
       existingPreferences && typeof existingPreferences === 'object'
@@ -357,18 +470,12 @@ export function writeCustomInstructionsFilteredPageBlob(
     if (legacyFields) {
       Object.assign(preferences, legacyFields);
     }
-
     storage.setItem(storageKey, JSON.stringify(nextBlob));
   } catch (error) {
     logger.warn('[customInstructionsStorage] Failed to filter page storage blob:', error);
   }
 }
 
-/**
- * Remove the legacy instruction fields from this origin's page blob without
- * touching any other persisted value. Only call after the owner has confirmed
- * an authoritative record (or only default fields were present).
- */
 export function cleanupLegacyCustomInstructionsFromPageStorage(
   storageKey: string = LEGACY_UI_STORE_STORAGE_KEY,
 ): void {
@@ -376,14 +483,12 @@ export function cleanupLegacyCustomInstructionsFromPageStorage(
     if (typeof localStorage === 'undefined') {
       return;
     }
-
     const raw = localStorage.getItem(storageKey);
     const blob = parsePageBlob(raw);
     const preferences = blob?.state?.preferences;
     if (!raw || !blob || !preferences || typeof preferences !== 'object') {
       return;
     }
-
     let changed = false;
     for (const key of CUSTOM_INSTRUCTIONS_PREFERENCE_KEYS) {
       if (Object.prototype.hasOwnProperty.call(preferences, key)) {
@@ -391,7 +496,6 @@ export function cleanupLegacyCustomInstructionsFromPageStorage(
         changed = true;
       }
     }
-
     if (changed) {
       localStorage.setItem(storageKey, JSON.stringify(blob));
     }
@@ -400,12 +504,6 @@ export function cleanupLegacyCustomInstructionsFromPageStorage(
   }
 }
 
-/**
- * Idempotent startup initializer: register the cross-tab listener BEFORE asking
- * the background owner to migrate, so a remote change that lands while the
- * request is in flight is applied and cannot be overwritten by a stale reply.
- * Returns false when the owner request failed; a later call retries.
- */
 export function initializeCustomInstructionsStorage(): Promise<boolean> {
   if (initializationPromise) {
     return initializationPromise;
@@ -417,20 +515,20 @@ export function initializeCustomInstructionsStorage(): Promise<boolean> {
       return false;
     }
 
-    // No lost-update window: subscribe before the migrate request, not after it.
     ensureStorageSubscription();
     const remoteRevisionAtStart = remoteApplyRevision;
 
     const loadResult = await loadAndMigrateCustomInstructions();
     if (loadResult.storageError) {
-      // Keep the page legacy copy untouched and retry on a later call.
       return false;
     }
 
-    // If a cross-tab change was applied while the request was in flight, it is
-    // at least as new as this reply; never let the reply clobber it.
-    if (!loadResult.stale && remoteApplyRevision === remoteRevisionAtStart && loadResult.source !== 'default') {
-      storageApplier({ ...loadResult.value, source: 'startup' });
+    if (loadResult.record) {
+      if (loadResult.record.revision > 0) {
+        applyAuthoritativeRecord(loadResult.record, 'startup');
+      } else if (!loadResult.stale && remoteApplyRevision === remoteRevisionAtStart) {
+        applyAuthoritativeRecord(loadResult.record, 'startup');
+      }
     }
 
     if (loadResult.confirmed) {
@@ -457,31 +555,9 @@ export function initializeCustomInstructionsStorage(): Promise<boolean> {
   return initializationPromise;
 }
 
-export function serializeCustomInstructionsExport(value: CustomInstructionsValue, now: Date = new Date()): string {
-  return JSON.stringify(
-    {
-      schemaVersion: 1,
-      type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
-      customInstructions: value.customInstructions,
-      customInstructionsEnabled: value.customInstructionsEnabled,
-      exportedAt: now.toISOString(),
-    },
-    null,
-    2,
-  );
-}
-
-export function getCustomInstructionsUtf8ByteLength(text: string): number {
-  if (typeof TextEncoder !== 'undefined') {
-    return new TextEncoder().encode(text).length;
-  }
-  return text.length;
-}
-
-/** The UI pre-check and parser share this limit so a file is never read just to be rejected. */
 export function getCustomInstructionsFileSizeLimit(fileName?: string): number {
   return fileName?.toLowerCase().endsWith('.json')
-    ? CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES
+    ? CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES
     : CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES;
 }
 
@@ -492,58 +568,68 @@ export interface CustomInstructionsImportFileInfo {
 
 export type CustomInstructionsImportPreflightResult = { ok: true } | { ok: false; error: 'too_large' };
 
-/**
- * Metadata-only preflight: it cannot read file contents, so callers can prove
- * an oversized file is rejected before `file.text()` or any other read.
- */
 export function preflightCustomInstructionsImportFile(
   file: CustomInstructionsImportFileInfo,
 ): CustomInstructionsImportPreflightResult {
   return file.size > getCustomInstructionsFileSizeLimit(file.name) ? { ok: false, error: 'too_large' } : { ok: true };
 }
 
-/**
- * Build an export only when its serialized JSON is guaranteed to pass the JSON
- * import bound. Never truncates; returns `too_large` so the UI can refuse.
- */
 export function createCustomInstructionsExportFile(
-  value: CustomInstructionsValue,
+  preset: { name?: string; content: string; customInstructionsEnabled: boolean },
   now: Date = new Date(),
 ): CustomInstructionsExportResult {
-  const json = serializeCustomInstructionsExport(value, now);
+  const json = serializeSinglePresetExport(preset, preset.customInstructionsEnabled, now);
   if (getCustomInstructionsUtf8ByteLength(json) > CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES) {
     return { ok: false, error: 'too_large' };
   }
   return { ok: true, json };
 }
 
-function isExportableCustomInstructions(value: CustomInstructionsValue): boolean {
-  return getCustomInstructionsUtf8ByteLength(serializeCustomInstructionsExport(value)) <= CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES;
+export function createCustomInstructionsBundleExportFile(
+  state: CustomInstructionsState,
+  now: Date = new Date(),
+): CustomInstructionsExportResult {
+  const json = serializePresetsBundleExport(state, now);
+  if (getCustomInstructionsUtf8ByteLength(json) > CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES) {
+    return { ok: false, error: 'too_large' };
+  }
+  return { ok: true, json };
 }
 
-/**
- * Parse an imported file. `.json` (or text that looks like JSON) expects the
- * export shape above; anything else is treated as plain text instructions.
- *
- * Plain text keeps the 512 KiB file cap. JSON gets the larger, escape-aware
- * file cap, but the parsed content must still re-serialize within that cap so
- * an accepted backup can always be exported again without truncation.
- */
+function derivePresetNameFromFileName(fileName?: string): string {
+  if (!fileName) {
+    return DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME;
+  }
+  const base = fileName.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
+  return resolveUniquePresetName(base, [], DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME);
+}
+
 export function parseCustomInstructionsImport(rawText: string, fileName?: string): CustomInstructionsImportResult {
   const trimmed = rawText.trim();
   const looksLikeJson = (fileName?.toLowerCase().endsWith('.json') ?? false) || trimmed.startsWith('{');
-  const fileLimit = looksLikeJson ? CUSTOM_INSTRUCTIONS_JSON_MAX_BYTES : CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES;
+  const fileLimit = looksLikeJson
+    ? CUSTOM_INSTRUCTIONS_BUNDLE_JSON_MAX_BYTES
+    : CUSTOM_INSTRUCTIONS_IMPORT_MAX_BYTES;
 
   if (getCustomInstructionsUtf8ByteLength(rawText) > fileLimit) {
     return { ok: false, error: 'too_large' };
   }
 
   if (!looksLikeJson) {
-    const value: CustomInstructionsValue = {
-      customInstructions: rawText,
-      customInstructionsEnabled: trimmed.length > 0,
+    const name = derivePresetNameFromFileName(fileName);
+    const enabled = trimmed.length > 0;
+    if (!isSinglePresetWithinExportBound({ name, content: rawText }, enabled)) {
+      return { ok: false, error: 'too_large' };
+    }
+    return {
+      ok: true,
+      payload: {
+        kind: 'single',
+        name,
+        content: rawText,
+        customInstructionsEnabled: enabled,
+      },
     };
-    return isExportableCustomInstructions(value) ? { ok: true, value } : { ok: false, error: 'too_large' };
   }
 
   let parsed: unknown;
@@ -557,27 +643,117 @@ export function parseCustomInstructionsImport(rawText: string, fileName?: string
     return { ok: false, error: 'missing_field' };
   }
 
-  const candidate = parsed as Partial<CustomInstructionsValue>;
+  const candidate = parsed as Record<string, unknown>;
+  if (typeof candidate.schemaVersion === 'number' && candidate.schemaVersion > CUSTOM_INSTRUCTIONS_SCHEMA_VERSION) {
+    return { ok: false, error: 'unsupported_version' };
+  }
+
+  if (candidate.schemaVersion === CUSTOM_INSTRUCTIONS_SCHEMA_VERSION || Array.isArray(candidate.presets)) {
+    if (!Array.isArray(candidate.presets) || candidate.presets.length === 0) {
+      return { ok: false, error: 'missing_field' };
+    }
+    if (candidate.presets.length > MAX_CUSTOM_INSTRUCTION_PRESETS) {
+      return { ok: false, error: 'max_presets_exceeded' };
+    }
+
+    const now = Date.now();
+    const presets: CustomInstructionPreset[] = [];
+    const usedIds = new Set<string>();
+    let mappedActiveId: string | null = null;
+
+    for (const rawPreset of candidate.presets) {
+      if (!rawPreset || typeof rawPreset !== 'object' || Array.isArray(rawPreset)) {
+        return { ok: false, error: 'missing_field' };
+      }
+      const p = rawPreset as Record<string, unknown>;
+      if (typeof p.name !== 'string' || typeof p.content !== 'string') {
+        return { ok: false, error: 'missing_field' };
+      }
+      const normalizedName = normalizePresetName(p.name);
+      if (!normalizedName) {
+        return { ok: false, error: 'missing_field' };
+      }
+      const rawId = typeof p.id === 'string' && p.id.trim().length > 0 ? p.id.trim() : '';
+      const id = rawId && !usedIds.has(rawId) ? rawId : generateCustomInstructionPresetId(usedIds, now);
+      usedIds.add(id);
+      const safeName = resolveUniquePresetName(normalizedName, presets, DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME);
+      const presetUpdatedAt =
+        typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt) ? p.updatedAt : now;
+      presets.push({
+        id,
+        name: safeName,
+        content: p.content,
+        updatedAt: presetUpdatedAt,
+      });
+      if (typeof candidate.activePresetId === 'string' && p.id === candidate.activePresetId && mappedActiveId === null) {
+        mappedActiveId = id;
+      }
+    }
+
+    const enabled =
+      typeof candidate.customInstructionsEnabled === 'boolean'
+        ? candidate.customInstructionsEnabled
+        : presets.some(preset => preset.content.trim().length > 0);
+    const activePresetId = mappedActiveId ?? presets[0].id;
+
+    const bundleRecord: CustomInstructionsRecord = {
+      schemaVersion: CUSTOM_INSTRUCTIONS_SCHEMA_VERSION,
+      customInstructionsEnabled: enabled,
+      activePresetId,
+      presets,
+      revision: 1,
+      updatedAt: now,
+    };
+    if (!isRecordWithinCapacityBounds(bundleRecord)) {
+      return { ok: false, error: 'too_large' };
+    }
+
+    return {
+      ok: true,
+      payload: {
+        kind: 'bundle',
+        customInstructionsEnabled: enabled,
+        activePresetId,
+        presets,
+      },
+    };
+  }
+
   if (typeof candidate.customInstructions !== 'string') {
     return { ok: false, error: 'missing_field' };
   }
 
-  const value: CustomInstructionsValue = {
-    customInstructions: candidate.customInstructions,
-    customInstructionsEnabled:
-      typeof candidate.customInstructionsEnabled === 'boolean'
-        ? candidate.customInstructionsEnabled
-        : candidate.customInstructions.trim().length > 0,
-  };
+  const rawName =
+    typeof candidate.name === 'string' && normalizePresetName(candidate.name)
+      ? candidate.name
+      : derivePresetNameFromFileName(fileName);
+  const name = resolveUniquePresetName(rawName, [], DEFAULT_CUSTOM_INSTRUCTION_PRESET_NAME);
+  const enabled =
+    typeof candidate.customInstructionsEnabled === 'boolean'
+      ? candidate.customInstructionsEnabled
+      : candidate.customInstructions.trim().length > 0;
 
-  return isExportableCustomInstructions(value) ? { ok: true, value } : { ok: false, error: 'too_large' };
+  if (!isSinglePresetWithinExportBound({ name, content: candidate.customInstructions }, enabled)) {
+    return { ok: false, error: 'too_large' };
+  }
+
+  return {
+    ok: true,
+    payload: {
+      kind: 'single',
+      name,
+      content: candidate.customInstructions,
+      customInstructionsEnabled: enabled,
+    },
+  };
 }
 
-/** Test-only reset for module-level single-flight/listener/revision state. */
 export function resetCustomInstructionsStorageForTesting(): void {
   storageSubscription?.();
   storageSubscription = null;
   initializationPromise = null;
   localWriteRevision = 0;
   remoteApplyRevision = 0;
+  lastAppliedRevision = -1;
+  lastAppliedState = null;
 }

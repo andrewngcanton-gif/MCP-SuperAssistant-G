@@ -208,6 +208,16 @@ export const useUserPreferences = () =>
     })
   ));
 
+export const useCustomInstructionsPresets = () =>
+  useUIStore(useShallow(
+    (state) => ({
+      presets: state.customInstructionPresets,
+      activePresetId: state.activeCustomInstructionPresetId,
+      customInstructions: state.preferences.customInstructions,
+      customInstructionsEnabled: state.preferences.customInstructionsEnabled,
+    })
+  ));
+
 // Hook for MCP toggle state management
 export const useMCPState = () =>
   useUIStore(useShallow(

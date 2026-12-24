@@ -5,9 +5,11 @@ import { useUIStore } from './ui.store';
 import { useAdapterStore } from './adapter.store';
 import { useConfigStore } from './config.store';
 import {
+  getActiveCustomInstructionPreset,
   initializeCustomInstructionsStorage,
   setCustomInstructionsStorageApplier,
 } from './customInstructionsStorage';
+import { areCustomInstructionsStatesEqual, CUSTOM_INSTRUCTIONS_SCHEMA_VERSION } from '@extension/shared/lib/custom-instructions';
 import { eventBus } from '../events';
 import { createLogger } from '@extension/shared/lib/logger';
 
@@ -56,19 +58,28 @@ export const useRootStoreState = () => {
 // they never flow back through updatePreferences (which would write back to
 // chrome.storage.local and loop across tabs).
 setCustomInstructionsStorageApplier(update => {
-  const currentPreferences = useUIStore.getState().preferences;
+  const currentState = useUIStore.getState();
+  const activePreset = getActiveCustomInstructionPreset(update.state);
+  const currentSnapshot = {
+    schemaVersion: CUSTOM_INSTRUCTIONS_SCHEMA_VERSION as 2,
+    customInstructionsEnabled: currentState.preferences.customInstructionsEnabled,
+    activePresetId: currentState.activeCustomInstructionPresetId,
+    presets: currentState.customInstructionPresets,
+  };
   if (
-    currentPreferences.customInstructions === update.customInstructions &&
-    currentPreferences.customInstructionsEnabled === update.customInstructionsEnabled
+    areCustomInstructionsStatesEqual(currentSnapshot, update.state) &&
+    currentState.preferences.customInstructions === activePreset.content
   ) {
     return;
   }
 
   useUIStore.setState({
+    customInstructionPresets: update.state.presets,
+    activeCustomInstructionPresetId: update.state.activePresetId,
     preferences: {
-      ...currentPreferences,
-      customInstructions: update.customInstructions,
-      customInstructionsEnabled: update.customInstructionsEnabled,
+      ...currentState.preferences,
+      customInstructions: activePreset.content,
+      customInstructionsEnabled: update.state.customInstructionsEnabled,
     },
   });
 
