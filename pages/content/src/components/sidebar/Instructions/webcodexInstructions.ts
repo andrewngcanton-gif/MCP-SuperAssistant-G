@@ -225,14 +225,13 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
   }
 
   if (names.callRuntimeTool) {
-    const parts = [`\`${names.callRuntimeTool}\` inspect_project_artifact(action:"image")`];
-    if (names.runShell) {
-      parts.push(`crop/>4MiB: \`${names.runShell}\``);
-    }
-    if (names.readFiles) {
-      parts.push(`not \`${names.readFiles}\``);
-    }
-    bullets.push(`- PNG/JPG/WebP: ${parts.join('; ')}.`);
+    // `<=8 imgs & 12MiB/turn` reflects the extension's per-auto-delivery batch cap
+    // (<=4 MiB per image, <=4 images / 12 MiB per result, <=8 images / 12 MiB per batch).
+    const readFilesSuffix = names.readFiles ? `; not \`${names.readFiles}\`` : '';
+    const imageRule = names.runShell
+      ? `\`${names.callRuntimeTool}\` inspect_project_artifact(action:"image") (<=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns); crop/resize >4MiB first: \`${names.runShell}\`${readFilesSuffix}`
+      : `\`${names.callRuntimeTool}\` inspect_project_artifact(action:"image") (<=4MiB/img, <=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns)${readFilesSuffix}`;
+    bullets.push(`- PNG/JPG/WebP: ${imageRule}.`);
   }
 
   if (bullets.length === 0) return '';

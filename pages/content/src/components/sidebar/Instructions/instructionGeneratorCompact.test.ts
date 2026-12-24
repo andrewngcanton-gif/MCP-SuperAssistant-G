@@ -100,7 +100,8 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
   (globalThis as any).location = { hostname: 'gemini.google.com' };
   try {
     const out = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
-    assert.ok(out.length < 3070, `expected compact prompt < 3070 chars, got ${out.length}`);
+    // Baseline raised from < 3070 (3061 chars) to < 3150 (3135 chars) after adding WebCodex image attachment quota guidance (+74 chars).
+    assert.ok(out.length < 3150, `expected compact prompt < 3150 chars, got ${out.length}`);
     assert.ok(out.includes('WEBCODEX RULES'));
     assert.ok(
       out.includes(
@@ -712,7 +713,8 @@ test('WebCodex run_shell short default timeout (v0.5.0 = 60s) adds timeout_secs 
   assert.ok(
     compact.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
   );
-  assert.ok(compact.length < 3200, `expected v0.5.0 compact prompt < 3200 chars, got ${compact.length}`);
+  // Baseline raised from < 3200 (3169 chars) to < 3260 (3243 chars) after adding WebCodex image attachment quota guidance (+74 chars).
+  assert.ok(compact.length < 3260, `expected v0.5.0 compact prompt < 3260 chars, got ${compact.length}`);
 
   const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', v050Tools, '', false, false));
   assert.ok(
@@ -1214,7 +1216,7 @@ test('summarizeCompactToolVisibility reports core/deferred counts and full defer
   assert.equal(summarizeCompactToolVisibility([], 'compact').deferredCount, 0);
 });
 
-test('compact instructions prohibit calling host-native tools via JSONL within 3070 char budget', () => {
+test('compact instructions prohibit calling host-native tools via JSONL within 3150 char budget', () => {
   const outDefault = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
   assert.ok(outDefault.length < 3070, `expected default compact prompt < 3070 chars, got ${outDefault.length}`);
   assert.ok(/google:search|native/i.test(outDefault), 'expected host-native search prohibition rule in compact instructions');
@@ -1223,7 +1225,8 @@ test('compact instructions prohibit calling host-native tools via JSONL within 3
   try {
     (globalThis as any).location = { hostname: 'gemini.google.com' };
     const outGemini = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
-    assert.ok(outGemini.length < 3070, `expected Gemini compact prompt < 3070 chars, got ${outGemini.length}`);
+    // Baseline raised from < 3070 (3061 chars) to < 3150 (3135 chars) after adding WebCodex image attachment quota guidance (+74 chars).
+    assert.ok(outGemini.length < 3150, `expected Gemini compact prompt < 3150 chars, got ${outGemini.length}`);
     assert.ok(outGemini.length > outDefault.length, 'Gemini host prompt should include Gemini-specific note');
     assert.ok(/google:search|native/i.test(outGemini), 'expected host-native search prohibition rule on Gemini');
   } finally {
@@ -1235,29 +1238,79 @@ test('compact instructions prohibit calling host-native tools via JSONL within 3
   }
 });
 
-test('buildWebCodexFileEditGuidance emits dynamic image inspection rule only when call_runtime_tool is advertised', () => {
+test('buildWebCodexFileEditGuidance emits dynamic image inspection and quota rule across tool availability branches', () => {
+  const extractImageLine = (text: string) => text.split('\n').find(line => line.includes('PNG/JPG/WebP:')) ?? '';
+
+  // 1. runShell + readFiles both advertised (dynamic custom tool names, not default webcodex.*)
   const withAll = buildWebCodexFileEditGuidance([
     { name: 'mcp__webcodex__call_runtime_tool', schema: '{}' },
     { name: 'mcp__webcodex__run_shell', schema: '{}' },
     { name: 'mcp__webcodex__read_files', schema: '{}' },
   ]);
-  const imgLine = withAll.split('\n').find(line => line.includes('PNG/JPG/WebP:')) ?? '';
-  assert.ok(imgLine.includes('mcp__webcodex__call_runtime_tool'), `expected dynamic call_runtime_tool on image line: ${imgLine}`);
-  assert.ok(imgLine.includes('inspect_project_artifact(action:"image")'), `expected action:image on image line: ${imgLine}`);
-  assert.ok(imgLine.includes('mcp__webcodex__run_shell'), `expected dynamic run_shell on image line: ${imgLine}`);
-  assert.ok(imgLine.includes('mcp__webcodex__read_files'), `expected dynamic read_files on image line: ${imgLine}`);
+  assert.equal(
+    extractImageLine(withAll),
+    '- PNG/JPG/WebP: `mcp__webcodex__call_runtime_tool` inspect_project_artifact(action:"image") (<=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns); crop/resize >4MiB first: `mcp__webcodex__run_shell`; not `mcp__webcodex__read_files`.',
+  );
+  assert.ok(!extractImageLine(withAll).includes('webcodex.'), 'must not hardcode default webcodex.* tool names');
 
+  // 2. runShell absent, readFiles present (includes <=4MiB/img, omits crop/resize)
+  const withoutRunShell = buildWebCodexFileEditGuidance([
+    { name: 'mcp__webcodex__call_runtime_tool', schema: '{}' },
+    { name: 'mcp__webcodex__read_files', schema: '{}' },
+  ]);
+  const noShellLine = extractImageLine(withoutRunShell);
+  assert.equal(
+    noShellLine,
+    '- PNG/JPG/WebP: `mcp__webcodex__call_runtime_tool` inspect_project_artifact(action:"image") (<=4MiB/img, <=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns); not `mcp__webcodex__read_files`.',
+  );
+  assert.ok(noShellLine.includes('<=4MiB/img'));
+  assert.ok(!noShellLine.includes('crop/resize'));
+
+  // 3a. readFiles absent with runShell enabled (must not contain `not `)
+  const withoutReadFilesWithShell = buildWebCodexFileEditGuidance([
+    { name: 'mcp__webcodex__call_runtime_tool', schema: '{}' },
+    { name: 'mcp__webcodex__run_shell', schema: '{}' },
+  ]);
+  const noReadWithShellLine = extractImageLine(withoutReadFilesWithShell);
+  assert.equal(
+    noReadWithShellLine,
+    '- PNG/JPG/WebP: `mcp__webcodex__call_runtime_tool` inspect_project_artifact(action:"image") (<=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns); crop/resize >4MiB first: `mcp__webcodex__run_shell`.',
+  );
+  assert.ok(!noReadWithShellLine.includes('not '));
+
+  // 3b. readFiles absent with runShell disabled (must not contain `not ` or `crop/resize`)
   const runtimeOnly = buildWebCodexFileEditGuidance([
     { name: 'wc.call_runtime_tool', schema: '{}' },
     { name: 'webcodex.call_runtime_tool', schema: '{}' },
   ]);
-  assert.ok(runtimeOnly.includes('webcodex.call_runtime_tool'));
+  const runtimeOnlyLine = extractImageLine(runtimeOnly);
+  assert.equal(
+    runtimeOnlyLine,
+    '- PNG/JPG/WebP: `webcodex.call_runtime_tool` inspect_project_artifact(action:"image") (<=4MiB/img, <=4 imgs/result, <=8 imgs & 12MiB/turn; split across turns).',
+  );
+  assert.ok(!runtimeOnlyLine.includes('not '));
+  assert.ok(!runtimeOnlyLine.includes('crop/resize'));
   assert.ok(!runtimeOnly.includes('run_shell'));
   assert.ok(!runtimeOnly.includes('read_files'));
 
+  // WebCodex without call_runtime_tool omits the image rule
   const withoutRuntime = buildWebCodexFileEditGuidance([
     { name: 'webcodex.run_shell', schema: '{}' },
     { name: 'webcodex.read_files', schema: '{}' },
   ]);
   assert.ok(!withoutRuntime.includes('inspect_project_artifact'));
+  assert.ok(!withoutRuntime.includes('PNG/JPG/WebP:'));
+
+  // 4. Non-WebCodex MCP servers are unaffected (no image quota hint injected)
+  const nonWebCodexTools = [
+    { name: 'other.call_runtime_tool', schema: '{}', description: 'Call runtime tool.' },
+    { name: 'other.run_shell', schema: '{}', description: 'Run shell command.' },
+    { name: 'other.read_files', schema: '{}', description: 'Read files.' },
+  ];
+  assert.equal(buildWebCodexFileEditGuidance(nonWebCodexTools), '');
+  const nonWebCodexCompact = generateInstructionsCompact(nonWebCodexTools, '', false, false);
+  assert.ok(!nonWebCodexCompact.includes('PNG/JPG/WebP'));
+  assert.ok(!nonWebCodexCompact.includes('<=8 imgs & 12MiB/turn'));
+  assert.ok(!nonWebCodexCompact.includes('<=4 imgs/result'));
+  assert.ok(!nonWebCodexCompact.includes('inspect_project_artifact'));
 });
