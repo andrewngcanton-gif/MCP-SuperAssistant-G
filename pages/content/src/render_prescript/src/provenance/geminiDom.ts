@@ -11,20 +11,27 @@
  * turn gating, recovery, automation, and result folding share one source of truth.
  */
 
-export const GEMINI_USER_QUERY_SELECTOR = 'user-query, section[data-test-id="user-query"]';
+export const GEMINI_USER_QUERY_SELECTOR =
+  'user-query, section[data-test-id="user-query"], app-chat-turns-user';
 
-export const GEMINI_MODEL_RESPONSE_SELECTOR = 'model-response, section[data-test-id="model-response"]';
+export const GEMINI_MODEL_RESPONSE_SELECTOR =
+  'model-response, section[data-test-id="model-response"], app-chat-turns-agent';
 
-export const GEMINI_USER_PROMPT_BUBBLE_SELECTOR = 'div[data-testid="user-prompt-bubble"]';
+export const GEMINI_USER_PROMPT_BUBBLE_SELECTOR =
+  'div[data-testid="user-prompt-bubble"], ai-element-user-query-bubble';
 
-export const GEMINI_USER_PROMPT_CONTENT_SELECTOR = 'div.query-content, div[data-testid="user-prompt-content"]';
+export const GEMINI_USER_PROMPT_CONTENT_SELECTOR =
+  'div.query-content, div[data-testid="user-prompt-content"], ai-element-user-query-bubble';
 
 export const GEMINI_CAPSULE_USER_PROMPT_CONTENT_SELECTOR = 'div[data-testid="user-prompt-content"]';
+
+export const GEMINI_NON_DESTRUCTIVE_USER_PROMPT_CONTENT_SELECTOR =
+  'div[data-testid="user-prompt-content"], ai-element-user-query-bubble';
 
 export const GEMINI_MODEL_RESPONSE_TURN_ID_ATTR = 'data-model-response-turn-id';
 
 export const GEMINI_TURN_WRAPPER_BOUNDARY_SELECTOR =
-  "body, html, main, [role='main'], article, .chat-web, .chat-history, .main-content, infinite-scroller";
+  "body, html, main, [role='main'], article, .chat-web, .chat-history, .main-content, infinite-scroller, app-chat-page, app-chat-transcript";
 
 export function queryGeminiUserQueries(root: ParentNode = document): Element[] {
   if (typeof document === 'undefined') return [];
@@ -61,6 +68,10 @@ export function isGeminiCapsuleUserPromptContent(element: Element | null): boole
   return Boolean(element?.matches(GEMINI_CAPSULE_USER_PROMPT_CONTENT_SELECTOR));
 }
 
+export function isGeminiNonDestructiveUserPromptContent(element: Element | null): boolean {
+  return Boolean(element?.matches(GEMINI_NON_DESTRUCTIVE_USER_PROMPT_CONTENT_SELECTOR));
+}
+
 /**
  * Collect stable host-owned identifiers associated with a Gemini model response
  * across both legacy Angular and rolled-out React/Base UI layouts.
@@ -76,12 +87,14 @@ export function collectGeminiModelResponseIds(
     modelResponse?.getAttribute('id'),
     modelResponse?.getAttribute('data-response-id'),
     modelResponse?.getAttribute('data-turn-id'),
+    modelResponse?.getAttribute('data-row-key'),
     modelResponse?.getAttribute('data-message-id'),
     modelResponse?.getAttribute(GEMINI_MODEL_RESPONSE_TURN_ID_ATTR),
     legacyInner?.getAttribute('id'),
     capsuleInner?.getAttribute(GEMINI_MODEL_RESPONSE_TURN_ID_ATTR),
     container?.getAttribute('id'),
     container?.getAttribute('data-turn-id'),
+    container?.getAttribute('data-row-key'),
     container?.getAttribute('data-response-id'),
     container?.getAttribute('data-message-id'),
   ];

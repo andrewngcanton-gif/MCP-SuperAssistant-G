@@ -8,12 +8,12 @@ import type { AdapterConfig } from './types';
 export const GEMINI_DEFAULT_CONFIG: AdapterConfig = {
   selectors: {
     // Core selectors - essential for basic functionality
-    chatInput: 'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]',
+    chatInput: 'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, app-composer-input [contenteditable="true"][role="textbox"], app-composer-input [contenteditable="true"], div[contenteditable="true"]',
     submitButton: 'button.send-button, button.mat-mdc-icon-button.send-button, button[aria-label*="Send"], button[data-test-id="send-button"], button[data-testid="send-button"]',
     fileUploadButton: 'button[aria-label="Add files"], button[aria-label*="attach"]',
     fileInput: 'input[type="file"]',
     mainPanel: '.chat-web, .main-content, .conversation-container',
-    dropZone: 'div[xapfileselectordropzone], div[data-test-id="prompt-input"][data-lexical-editor="true"], [data-lexical-editor="true"], .text-input-field, .input-area, .ql-editor, .chat-input-container',
+    dropZone: 'div[xapfileselectordropzone], div[data-test-id="prompt-input"][data-lexical-editor="true"], [data-lexical-editor="true"], .text-input-field, .input-area, .ql-editor, .chat-input-container, app-composer, app-composer-input',
     filePreview: '.file-preview, .xap-filed-upload-preview, .attachment-preview, uploader-file-preview, [data-test-id*="file-preview"], [data-testid*="file-preview"], [data-test-id*="attachment-preview"], [data-testid*="attachment-preview"]',
     buttonInsertionContainer: '.leading-actions-wrapper, .input-area .actions, .chat-input-actions',
     fallbackInsertion: '.input-area, .chat-input-container, .conversation-input',

@@ -412,7 +412,7 @@ ${stderrBuf.join('')}`,
 }
 
 const suites = process.argv.slice(2);
-const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'gemini-capsule-compat.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts', 'available-tools.test.tsx', 'instruction-manager.test.tsx', 'hybrid-closed-loop.test.ts', 'mcp-image-attachments.test.ts'];
+const targets = suites.length > 0 ? suites : ['aistudio.test.ts', 'aistudio-apps.test.ts', 'gemini.test.ts', 'gemini-navigation.test.ts', 'gemini-capsule-compat.test.ts', 'gemini-enterprise.test.ts', 'chatgpt.test.ts', 'mcp-error-propagation.test.ts', 'available-tools.test.tsx', 'instruction-manager.test.tsx', 'hybrid-closed-loop.test.ts', 'mcp-image-attachments.test.ts'];
 const chromePath = findChromeBinary();
 console.log(`Using Chrome binary: ${chromePath}`);
 
