@@ -91,6 +91,7 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | v0.3.5（Issue #19）· AI Studio 按钮注入第三方扩展隔离、双层自愈与多账号路径 | 插入点与 `findChatInputElement()` 严格限定在可见 AI Studio composer 根白名单（兼容 `display: contents` 自定义元素与 `/apps/<id>` `ms-code-assistant-chat .buttons-row`，移除任意 `<form>` / 裸 `textarea` 兜底）；主 `childList` + 祖先链属性双层 observer 合并 reconcile 支持 fallback→primary 迁移、临时隐藏保留恢复、旧容器隐藏后迁至新可见容器、React Root `unmount` + `popoverRenderSeq` 竞态防护及 `sidebarRestoreTimer` 清理；`isSupported()` 支持 `/u/<n>/` 多账号前缀归一化。 | [Playground DOM] 中的 9 项 `Issue #19:` 用例（`aistudio.test.ts` 共 32 项） |
 | v0.3.6（Issue #9）· 自定义指令多预设保存与切换 | 后台串行语义操作（`set-enabled` / `select-preset` / `create-preset` / `update-preset` / `delete-preset` / `import-presets`，移除旧同步 `edit` 写入桥）、全版本排序（含 `revision: 0 < 1` 拒收）、分层容量守卫（仅增容操作校验，512 KiB 纯文本 / 单套 JSON 可导出上限 / 4 MiB 整包，v1 历史长正文无损升级）、`useUIStore` 只读投影与 `localStorage` 零泄漏；侧栏支持最多 50 套预设内联增删改切、删除激活项回退 `remaining[0]` 且保留总开关、编辑草稿跨标签防丢及另存恢复、单套（v1 兼容）与全量（v2 合并/覆盖）导入导出。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测]、[自定义指令管理 DOM]（7 项）、`packages/shared/tests/i18n.test.ts` |
 | v0.3.6 · WebCodex 图片附件配额提示规则 | `buildWebCodexFileEditGuidance()` 仅在 `call_runtime_tool` 启用时动态注入 `<=4 imgs/result`、`<=8 imgs & 12MiB/turn; split across turns` 与 `>4MiB` 先经 `run_shell` 裁剪/缩放规则，覆盖 `run_shell` × `read_files` 4 种组合（动态工具名、无硬编码前缀、非 WebCodex 不受影响）；Gemini Compact 预算精确上调 +74 字符（`< 3,150`，v0.5.0 60s `< 3,260`，默认宿主维持 `< 3,070`）。 | [提示词单测] 中的 `buildWebCodexFileEditGuidance emits dynamic image inspection and quota rule`、`3150 char budget` |
+| v0.3.7 · 多 MCP 服务器配置、Bearer Token / 自定义请求头与隔离存储 | 扩展设置页管理多套 `Streamable HTTP` / `SSE` / `WebSocket` 配置，凭据存入扩展源独占 IndexedDB（`chrome.storage.local` 仅镜像非敏感旧键并清理旧明文 V2），`assertTrustedSender()` 阻断内容脚本读写完整配置/凭据；`McpClient` 与三款传输插件按 `profileId:revision` 隔离请求头，支持 `Bearer ` 前缀归一化、保留/冲突头拦截、非本机明文 HTTP 警告、401/403 脱敏锁存与 SW 重启持久化、非回环源 `chrome.permissions` 门控、`inflightToolCalls` 禁切/禁改及过期 `activeRevision` 拒收；侧栏 `ServerStatus` 改为脱敏下拉切换与深链接，并更新 `linux-extension-test` 精准点击 `Save & Reconnect`；同时扩充 `InstructionManager` 导入/导出 DOM 回归（7 → 11 项）。 | [MCP 多配置单测]（18 项）、[ChatGPT DOM] 中的切服修订号门控用例（12/12）、[自定义指令管理 DOM]（11/11）、`packages/shared/tests/i18n.test.ts` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
@@ -133,10 +134,24 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 [图片批次状态单测]: ../pages/content/src/services/imageAttachmentBatch.test.ts
 [图片气泡守卫单测]: ../pages/content/src/render_prescript/src/renderer/functionResultAttachmentGuard.test.ts
 [拖拽桥接单测]: ../chrome-extension/public/dragDropListener.test.ts
+[MCP 多配置单测]: ../chrome-extension/src/background/mcp-profiles.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.7（2026-12-27）
+
+- 隔离 worktree：`D:\winProjects\.webcodex-worktrees\mcp-superassistant-g-mcp-server-config`（分支 `feat/mcp-server-config`，已 rebase 至 `origin/custom` `ba75ce9` / `v0.3.6`，合入多 MCP 服务器配置与鉴权管理、Codex 补充的 `InstructionManager` 导入/导出 DOM 回归用例，以及适配新版设置页的 `scripts/linux-extension-test/run.mjs` 按钮定位修复）。
+- 本机构建与自动化回归验证（Windows 11，版本 `0.3.7` / `v0.3.7`）：
+  - 构建与类型检查：`pnpm build` **13/13** 通过（`dist/manifest.json` 版本 `0.3.7`、`version_name` 为 `v0.3.7`，`dist/THIRD_PARTY_NOTICES.txt` 覆盖 22 个运行时依赖包并包含 `tree/v0.3.7` 链接）；`pnpm type-check` **11/11** 通过。
+  - 单元测试：`pnpm test:unit` **264 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例），完整覆盖新增 `chrome-extension/src/background/mcp-profiles.test.ts`（18 项）、`i18n.test.ts` 与 `generate-third-party-notices.test.ts`。
+  - 无头 Chrome DOM 集成测试：`pnpm test:dom` 11 个套件共 **291 / 291 全部通过**（`aistudio.test.ts` 32/32、`aistudio-apps.test.ts` 18/18、`gemini.test.ts` 104/104、`gemini-navigation.test.ts` 2/2、`gemini-capsule-compat.test.ts` 59/59、`chatgpt.test.ts` 12/12、`mcp-error-propagation.test.ts` 11/11、`available-tools.test.tsx` 10/10、`instruction-manager.test.tsx` 11/11、`hybrid-closed-loop.test.ts` 1/1、`mcp-image-attachments.test.ts` 31/31）。
+- 实机 Chrome 网页验证（Windows 11 Chrome + 本地 WebCodex + 本地 CORS Streamable HTTP 鉴权 Mock 服务，加载本次构建 `dist/`）：
+  - **老配置迁移与双配置切换**：原有 WebCodex（`http://localhost:3006/sse`）自动无感迁为 `Default`；新建带 `Bearer secret-123`（含 `Bearer ` 前缀自动去除）与 `X-Env: staging` 的 Streamable HTTP 配置，验证 `401` 锁存与侧栏「前往设置修复」深链接、连接成功并执行 `demo_whoami` 闭环返回正确请求头，随后在侧栏下拉框切回 WebCodex 回归正常。
+  - **表单校验与提示**：验证 `http://example.com/mcp` + Token 实时显示明文 HTTP 风险提示、切换 `WebSocket` 隐藏 Token 与自定义请求头并显示不支持提示；浏览器工具按设置页开关正常展示（只读 5 项 / 开启控制 10 项）。
+- 尚未实测范围：
+  - 推送后的云端 CI（`macos-verify`、`ubuntu-verify` 含打包 `.zip` 加载验收、`windows-launcher-verify` 与 `publish-release` 将随 `v0.3.7` 标签自动执行）及 Firefox（暂不支持）。
 
 ### v0.3.6（2026-12-24）
 

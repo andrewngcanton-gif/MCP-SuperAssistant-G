@@ -8,7 +8,7 @@
   <a href="README.zh-CN.md">返回 README</a> &bull; <a href="WEBCODEX_WINDOWS.md">Windows 指南</a> &bull; <a href="WEBCODEX_LINUX.md">Linux 指南</a>
 </p>
 
-**通用前置与连接方式**：先安装并登录 **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)**（macOS 实测 **[v0.5.1 Apple Silicon DMG](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**；`0.5.0` 以下如 `0.4.6` 不支持 `cli` 精简工具面），添加至少一个本地项目目录，并确认本机已安装 Node.js。以下任一方式将 `3006` 端口代理拉起后，打开网页侧栏连接设置选 **SSE**、**Server URI** 填 `http://localhost:3006/sse` 点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用即可使用。
+**通用前置与连接方式**：先安装并登录 **[WebCodex Desktop](https://github.com/yyjeqhc/webcodex)**（macOS 实测 **[v0.5.1 Apple Silicon DMG](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1)**；`0.5.0` 以下如 `0.4.6` 不支持 `cli` 精简工具面），添加至少一个本地项目目录，并确认本机已安装 Node.js。以下任一方式将 `3006` 端口代理拉起后，扩展默认配置（`Default`）已指向 **SSE** `http://localhost:3006/sse`（如需修改端口可点网页侧栏齿轮 `⚙` → **在设置中管理**），点击 **重连（Reconnect）** 并在 **Tools** 标签页确认 WebCodex 工具已启用即可使用。
 
 > **关于 WebCodex `v0.5.1` 工具数量说明**：在 `v0.5.1` 上带上 `"X-WebCodex-MCP-Surface": "cli"` 会返回 9 个核心工具（`list_projects`、`run_shell`、`observe_jobs`、`stop_job`、`search_project_texts`、`read_files`、`edit_project_files`、`read_tool_manifest`、`call_runtime_tool`），其余专用工具可通过 `read_tool_manifest` 与 `call_runtime_tool` 按需发现调用；`get_tool_schema` 与 `tool_lookup` 为本扩展前端内置元工具，不会出现在服务端 Tools 列表中。
 

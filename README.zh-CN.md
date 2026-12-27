@@ -95,16 +95,52 @@ Antigravity 是 Google 面向开发者的本地 IDE/agent。MCP SuperAssistant G
 
 ### 3. 连接 MCP 服务器
 
-如果已经有扩展可访问的 MCP 服务地址，直接在侧栏配置相应的连接类型和地址。有本地 `stdio` 工具，或希望把多个服务汇总成一个地址时，可以使用原版 MCP SuperAssistant Proxy。
+> [!TIP]
+> **只使用 WebCodex 的用户可直接跳过本节**，直接看下方 **[与 WebCodex 配合使用](#与-webcodex-配合使用)**（一键脚本会自动配置好本地 Proxy，扩展默认配置 `Default` 开箱即连，无需额外设置）。
 
-1. 准备自己的 `mcp-config.json`，在 `mcpServers` 中填入工具提供方给出的服务器配置。
-2. 在该配置文件所在目录打开终端，运行下面的命令并保持代理运行。
+如果不使用 WebCodex，或希望把 WebCodex 与其他 MCP 服务一起使用，请按场景选择：
 
-   ```bash
-   npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config ./mcp-config.json --outputTransport sse --port 3006
-   ```
+**a. 只连接单个网络 MCP 服务（或多个网络 MCP 服务轮流切换使用）**
 
-3. 打开扩展侧栏的连接设置，连接类型选 **SSE**，**Server URI** 填 `http://localhost:3006/sse`，然后点击 **Connect**。显示 **Connected** 后，到 **Tools** 确认所需工具可见且已启用。
+如果你的 MCP 服务提供 `Streamable HTTP` / `SSE` / `WebSocket` 地址（含需要 **Bearer Token** 或 **自定义 HTTP 请求头** 的远程服务），**无需启动 Proxy**，直接用扩展内置的多配置功能即可：
+
+- 在聊天页侧栏点击齿轮 `⚙` → **在设置中管理**（或右键浏览器扩展图标 → **选项**）。
+- 编辑默认 `Default` 或点 **+ 新建配置**，填写传输方式、服务器地址与可选鉴权信息后点 **保存并重连**。
+- 如配了多个网络服务，日常在侧栏 `⚙` 的 **服务器配置** 下拉框一键切换即可，工具列表会自动刷新。
+
+<details>
+<summary>展开查看：多配置、鉴权排错与老用户升级说明</summary>
+
+**老用户升级说明**（原有配置自动迁为默认激活的 `Default`，无需重配）：
+
+- **原本连接本机 MCP（`localhost` / `127.0.0.1` / `[::1]`，如 WebCodex 或本地 Proxy）**：**什么都不用改**，加载新版本后自动迁移为 `Default` 并直接连接。
+- **原本连接非本机 HTTP/HTTPS MCP（局域网 IP 或公网域名）**：同样自动迁移为 `Default`；若扩展此前未获得该域名的主机权限，首次连接会提示授权，点侧栏 **「前往设置修复」→「授权并重连」** 确认一次即可（`ws://` / `wss://` 不受此限制）。
+
+> **交互与安全提示**：出于凭据安全隔离，所有 Bearer Token（误带 `Bearer ` 前缀会自动去除）与自定义 HTTP 请求头仅保存在扩展隔离存储中、不会暴露给网页；侧栏 `⚙` 只保留配置下拉切换与「重连」，修改 `Default` 地址或协议请点 **「在设置中管理」**。`WebSocket` 不支持 Token / 自定义请求头；非本机地址建议使用 `https://`；若遇 `401` / `403` 鉴权失败，错误会锁存提示，点 **「前往设置修复」** 更新凭据后 **「保存并重连」** 即可恢复。
+
+**直连配置 vs. 仍需 Proxy 速查**（扩展同一时间只激活连接 1 个端点，且无法直接启动本地 `stdio` 进程）：
+
+| 使用场景 | 接入方式 | 说明 |
+| --- | --- | --- |
+| **单个**网络 MCP 服务（`Streamable HTTP` / `SSE` / `WebSocket`，含鉴权） | **直接配置** | 在扩展设置页直接填写地址与鉴权，无需 Proxy |
+| **多个**网络 MCP 服务，**轮流切换使用**（每次只连其中一个） | **直接配置（多 Profile）** | 在设置页新建多个配置，日常在侧栏下拉框一键切换 |
+| **多个** MCP 服务，要在**同一对话中同时启用**（聚合工具，含 WebCodex + 其他 MCP） | **仍需 Proxy** | 用 `mcp-superassistant-proxy` 聚合成 1 个地址再连 |
+| 本地 **`stdio`** MCP 服务（哪怕只有 1 个） | **仍需 Proxy** | 需经 Proxy 将 `stdio` 进程转为 `SSE` / `Streamable HTTP` / `WebSocket` |
+
+</details>
+
+**b. 同时聚合多个 MCP 服务（包括 `stdio` / 非 `stdio` / WebCodex 混用），或使用本地 `stdio` MCP**
+
+浏览器扩展无法直接拉起本地 `stdio` 进程，且同一时间只激活连接 1 个端点。需要接入本地 `stdio` 工具，或在同一个对话里**同时使用多个 MCP 服务**时，请使用原版 MCP SuperAssistant Proxy 聚合成 1 个本地地址：
+
+- 准备自己的 `mcp-config.json`，在 `mcpServers` 中填入各工具提供方给出的服务器配置。
+- 在该配置文件所在目录打开终端，运行下面的命令并保持代理运行：
+
+  ```bash
+  npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config ./mcp-config.json --outputTransport sse --port 3006
+  ```
+
+- 扩展默认配置 `Default` 已指向 **SSE** `http://localhost:3006/sse`（如需修改端口请点侧栏齿轮 `⚙` → **在设置中管理**），点击 **重连（Reconnect）** 显示 **已连接** 后，到 **Tools** 确认所需工具可见且已启用。
 
 如果需要代理的服务器配置示例或其它传输方式，可参照 [原版代理连接指南](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3#connecting-to-local-proxy-server)。
 
@@ -125,7 +161,7 @@ Antigravity 是 Google 面向开发者的本地 IDE/agent。MCP SuperAssistant G
 - **[Linux 接入指南（WEBCODEX_LINUX.md）](WEBCODEX_LINUX.md)** — 面向 Linux 的独立 `systemd --user` 启动脚本（`start-mcp-webcodex-linux.mjs`）；官方 `v0.5.1` 提供 Linux 运行时归档，暂未发布 Linux Desktop 安装包。
 - **[RTK 输出压缩配置指南（RTK_GUIDE.md）](RTK_GUIDE.md)** — 3 步完成 Windows / macOS / Linux RTK 安装、开启扩展开关与查看省流统计（兼容 `v0.5.0` / `v0.5.1`，可与本机 Codex CLI 共用统计库）。
 
-Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填 `http://localhost:3006/sse` 点击 **Connect**，并在 **Tools** 标签页确认 WebCodex 工具已启用即可开始使用。
+Proxy 启动后，确认默认配置为 **SSE**、`http://localhost:3006/sse`（如需修改可点侧栏齿轮 `⚙` → **在设置中管理**），点击 **重连** 并在 **Tools** 标签页确认 WebCodex 工具已启用即可开始使用。
 
 ### 4. 试跑并更新
 
@@ -141,6 +177,7 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 新功能与改进
 
+- **多 MCP 服务器配置、Bearer Token 与自定义 HTTP 请求头。** 扩展设置页支持管理多套 `Streamable HTTP` / `SSE` / `WebSocket` MCP 服务器配置并配置 Bearer Token（自动去除误带 `Bearer ` 前缀）与自定义 HTTP 请求头；凭据隔离保存在扩展本地 IndexedDB 存储中、绝不暴露给网页，侧栏 `⚙` 支持安全一键切换配置，并支持旧配置无感迁为 `Default`、`401`/`403` 鉴权错误锁存与按修订号防串服调用（见 [多配置与升级指南](CUSTOMIZATIONS.md#mcp-server-profiles-guide)）。
 - **支持 Gemini 与 AI Studio 的 MCP 图片结果自动附带。** MCP 工具返回 PNG / JPEG / WebP 图片时，自动校验并在卡片预览缩略图、挂入原生输入框附件区（支持失败重试，不塞入 base64 也不破坏原生图片气泡）；单图 ≤ 4 MiB、单次 ≤ 4 张、单次/单批 ≤ 12 MiB 且单批 ≤ 8 张（仅限 Gemini / AI Studio 自动附带，不影响手动上传）。
 - **WebCodex 深度适配、RTK 省流开关与多平台启动脚本。** 内置 WebCodex（`v0.5.0` / `v0.5.1`）文件搜索、读取、编辑与多行脚本规则；侧栏可选开启 **Instructions → Use RTK with WebCodex**，按需压缩搜索、测试、构建等冗长命令输出以减少上下文占用（见 [RTK_GUIDE.md](RTK_GUIDE.md)）；提供 Windows / macOS 共享启动脚本、Linux 独立 `systemd --user` 脚本与分系统接入指南。
 - **支持 Google AI Studio Build / Apps。** 新增 `/app/apps` 与 `/apps/<id>` 工作区支持，可在左侧对话栏完成多轮自动工具闭环与结果折叠，不影响右侧代码编辑器。
@@ -167,15 +204,15 @@ Proxy 启动后，在扩展侧栏连接设置中选 **SSE**、**Server URI** 填
 
 ## 更新记录
 
+### v0.3.7（2026-12-27）
+
+- **新增多 MCP 服务器配置管理、Bearer Token 与自定义 HTTP 请求头支持。** 扩展设置页支持新建、编辑、删除与切换多套 `Streamable HTTP` / `SSE` / `WebSocket` 服务器配置，所有凭据隔离保存在扩展专属存储中、绝不暴露给网页，侧栏 `⚙` 提供安全的配置下拉切换；老用户本地配置自动无感迁为 `Default`，并支持 `401`/`403` 鉴权错误锁存、按源权限校验与切服防串台保护。
+- **补充自定义指令管理（InstructionManager）导入/导出回归测试。** 扩充读取失败、缺字段、同文件重复导入与真实 Blob 导出再导入等 DOM 集成覆盖。
+
 ### v0.3.6（2026-12-24）
 
 - **自定义指令支持多套预设保存与一键切换（#9）。** 侧栏支持新建、重命名、删除与快速切换多套自定义指令预设（最多 50 套），跨标签页实时同步且无损兼容旧配置，支持单套导出（兼容旧版）与全量合并 / 覆盖导入。
 - **补充 WebCodex 图片附件配额提示规则。** 首轮提示词明确告知模型单次 ≤ 4 张、单轮 ≤ 8 张且 ≤ 12 MiB 需分轮查看，以及 > 4 MiB 图片先经 `run_shell` 裁剪/缩放再查看，减少超限报错。
-
-### v0.3.5（2026-12-23）
-
-- **新增 Gemini 与 AI Studio 的 MCP 图片附件自动附带。** MCP 工具返回图片时，扩展会在卡片内预览缩略图并自动挂入原生输入框附件区（支持失败重试与跨会话隔离，不再把 base64 塞进文本框）。**限制**：仅支持 Gemini / AI Studio 自动附带；仅限 PNG / JPEG / WebP（校验真实文件头）；单图 ≤ 4 MiB、单次结果 ≤ 4 张、单次/单批总计 ≤ 12 MiB 且单批 ≤ 8 张（不影响手动上传）。
-- **修复 AI Studio 与第三方扩展（如 Gemini Voyager）共存时 MCP 按钮消失的问题（#19）。** 按钮注入改按可见 AI Studio 输入区精准定位并支持隐藏后自动自愈迁移，同时补齐 `/u/<n>/` 多账号路径支持。
 
 > 更早版本的更新说明见 [完整更新记录（CHANGELOG.md）](CHANGELOG.md)，深度定制说明见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)。
 

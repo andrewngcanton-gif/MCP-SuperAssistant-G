@@ -99,16 +99,52 @@ If you want to track the latest commits or build locally, see **[Build from Sour
 
 ### 3. Connect an MCP server
 
-If you already have an MCP endpoint that the extension can reach, enter its transport type and URL in the sidebar. For local `stdio` tools or to expose multiple servers through one endpoint, use the upstream MCP SuperAssistant Proxy.
+> [!TIP]
+> **Using WebCodex only? You can skip this section** and jump straight to **[Connect WebCodex](#connect-webcodex)** below (the launcher script configures the local proxy automatically, and the extension's `Default` profile connects out of the box).
 
-1. Prepare your own `mcp-config.json` with the server entries supplied by your tools in `mcpServers`.
-2. In a terminal in the same directory as that config, run this command and leave the proxy running.
+If you are not using WebCodex—or want to combine WebCodex with other MCP servers—choose the option that fits your setup:
 
-   ```bash
-   npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config ./mcp-config.json --outputTransport sse --port 3006
-   ```
+**a. Connecting to a single network MCP server (or switching between multiple network servers one at a time)**
 
-3. Open the extension sidebar's connection settings. Choose **SSE**, enter `http://localhost:3006/sse` as **Server URI**, and click **Connect**. Once it says **Connected**, check the **Tools** tab to see that the tools you need are enabled.
+If your MCP server exposes a `Streamable HTTP`, `SSE`, or `WebSocket` endpoint (including remote servers requiring a **Bearer Token** or **Custom HTTP Headers**), **no proxy is needed**—configure it directly in the extension:
+
+- Click the sidebar gear icon `⚙` → **Manage in Settings** (or right-click the extension icon → **Options**).
+- Edit `Default` or click **+ New Profile**, enter the transport type, server URL, and optional auth settings, then click **Save & Reconnect**.
+- If you add multiple network profiles, switch between them anytime from the **Server Profile** dropdown under the sidebar gear `⚙`; tools refresh automatically.
+
+<details>
+<summary>Expand: multi-profile auth details, troubleshooting, and existing-user upgrade notes</summary>
+
+**Upgrading from an older version (existing users)** — your legacy URL and transport migrate automatically into the active **`Default`** profile:
+
+- **Local loopback MCP (`localhost` / `127.0.0.1` / `[::1]`, e.g., WebCodex or local proxy):** **No action needed.** Your existing setup becomes `Default` and connects automatically.
+- **Non-local HTTP/HTTPS MCP (LAN IP or remote domain):** Also migrates to `Default`. If the extension does not yet hold host permission for that origin, click **Fix in Settings → Grant Permission & Reconnect** once (`ws://` / `wss://` does not require HTTP host permission).
+
+> **Security & UI note:** For credential isolation, Bearer tokens (an accidental `Bearer ` prefix is stripped automatically) and custom HTTP headers stay in extension-isolated storage and are never exposed to web pages. The sidebar gear `⚙` keeps only profile switching and **Reconnect**—use **Manage in Settings** to edit `Default`. `WebSocket` does not support tokens or custom headers; prefer `https://` for non-local hosts; `401` / `403` auth errors latch clearly until fixed via **Fix in Settings → Save & Reconnect**.
+
+**Direct configuration vs. Proxy (quick reference)** — the extension connects to **one active MCP endpoint at a time** and cannot spawn local `stdio` subprocesses:
+
+| Scenario | Recommended setup | Notes |
+| --- | --- | --- |
+| **Single** network MCP server (`Streamable HTTP` / `SSE` / `WebSocket`, with or without auth) | **Configure directly** | Set URL and auth directly in Extension Settings—no proxy needed |
+| **Multiple** network MCP servers used **one at a time** | **Multiple profiles** | Create profiles in Extension Settings and switch from the sidebar dropdown |
+| **Multiple** MCP servers needed **simultaneously in the same chat** (including WebCodex + others) | **Use a proxy** | Aggregate them behind `mcp-superassistant-proxy` into one local URL |
+| Local **`stdio`** MCP servers (even a single one) | **Use a proxy** | Bridge local `stdio` processes to `SSE` / `Streamable HTTP` / `WebSocket` via a proxy |
+
+</details>
+
+**b. Aggregating multiple MCP servers (`stdio`, non-`stdio`, or WebCodex + others), or using local `stdio` MCP**
+
+Browser extensions cannot launch local `stdio` processes and connect to one active MCP endpoint at a time. To run local `stdio` tools or expose **multiple MCP servers simultaneously in the same chat**, aggregate them with the upstream MCP SuperAssistant Proxy:
+
+- Prepare your own `mcp-config.json` with the server entries supplied by your tools in `mcpServers`.
+- In a terminal in the same directory as that config, run this command and leave the proxy running:
+
+  ```bash
+  npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config ./mcp-config.json --outputTransport sse --port 3006
+  ```
+
+- The extension's `Default` profile already targets **SSE** at `http://localhost:3006/sse` (click the sidebar gear `⚙` → **Manage in Settings** if you changed the port), then click **Reconnect**. Once it says **Connected**, check the **Tools** tab to see that the tools you need are enabled.
 
 See the [upstream proxy guide](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3#connecting-to-local-proxy-server) for example server configurations and other transports.
 
@@ -129,7 +165,7 @@ Web AI (Gemini / AI Studio) ←→ Browser Extension ←→ Local Proxy (SSE) �
 - **[Linux Guide (WEBCODEX_LINUX.en.md)](WEBCODEX_LINUX.en.md)** — standalone `systemd --user` launcher (`start-mcp-webcodex-linux.mjs`) for Linux; WebCodex `v0.5.1` ships an official Linux runtime archive with no official Linux Desktop installer yet.
 - **[RTK Output Compression Guide (RTK_GUIDE.en.md)](RTK_GUIDE.en.md)** — 3-step setup for Windows, macOS, and Linux, sidebar toggle walkthrough, and savings verification (`v0.5.0` / `v0.5.1`, shares stats with Codex CLI).
 
-Once the proxy is running, choose **SSE** in the extension sidebar's connection settings, enter `http://localhost:3006/sse` as **Server URI**, click **Connect**, and verify the WebCodex tools in the **Tools** tab.
+Once the proxy is running, verify that the default profile uses **SSE** at `http://localhost:3006/sse` (click the sidebar gear `⚙` → **Manage in Settings** if needed), click **Reconnect**, and check the WebCodex tools in the **Tools** tab.
 
 ### 4. Test and update
 
@@ -145,6 +181,7 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## New features and improvements
 
+- **Multi-profile MCP server configuration, Bearer Token & custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` MCP profiles in Extension Settings with Bearer Token normalization and validated custom HTTP headers; credentials stay in extension-isolated IndexedDB storage and are never exposed to web pages, the sidebar gear menu `⚙` switches profiles safely, legacy configs migrate losslessly to `Default`, and `401`/`403` error latching plus revision guards prevent cross-profile drift (see [MCP server profiles guide](CUSTOMIZATIONS.en.md#mcp-server-profiles-guide)).
 - **Automatic MCP image attachments on Gemini & AI Studio.** Previews PNG / JPEG / WebP image results on tool cards and attaches them straight into the native composer with targeted retry—no base64 dumps and no broken image bubbles (Gemini & AI Studio only; verified image headers; ≤ 4 MiB/image, ≤ 4/result, ≤ 12 MiB & ≤ 8 images/batch; manual uploads unaffected).
 - **Deep WebCodex integration, RTK output compression & multi-OS launchers.** Built-in guidance for WebCodex (`v0.5.0` / `v0.5.1`) search, batched range reads, edits, and multiline scripts; an optional **Instructions → Use RTK with WebCodex** sidebar toggle trims verbose CLI output on noisy commands such as search, tests, and builds (see [RTK_GUIDE.en.md](RTK_GUIDE.en.md)); and shared Windows/macOS plus standalone Linux `systemd --user` launcher scripts with dedicated setup guides.
 - **Support for Google AI Studio Build / Apps.** Added `/app/apps` and `/apps/<id>` workspace support with multi-turn automatic tool loops and collapsible result bubbles in the left chat pane without touching the code editor.
@@ -171,15 +208,15 @@ Once the proxy is running, choose **SSE** in the extension sidebar's connection 
 
 ## Changelog
 
+### v0.3.7 (2026-12-27)
+
+- **Added multi-profile MCP server configuration with Bearer Token and custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` server profiles in Extension Settings with extension-isolated credential storage (never exposed to web pages) and safe profile switching from the sidebar gear menu `⚙`; existing local configs migrate automatically into `Default`, with `401`/`403` error latching, per-origin permission checks, and revision-gated tool execution.
+- **Expanded InstructionManager import/export DOM regression tests.** Added headless Chrome tests for file read failures, missing fields, repeated same-file imports, and real Blob export/re-import round-trips.
+
 ### v0.3.6 (2026-12-24)
 
 - **Added multi-preset Custom Instructions with one-click switching (#9).** Create, rename, delete, and switch up to 50 saved presets directly in the sidebar with live cross-tab sync, lossless upgrade from existing configs, v1-compatible single-preset export, and full-bundle merge or replace import.
 - **Added WebCodex image attachment quota guidance to initial prompts.** Guides the model to keep image inspection within ≤ 4 images per result and ≤ 8 images / 12 MiB per turn (splitting across turns), and to crop/resize > 4 MiB images via `run_shell` first.
-
-### v0.3.5 (2026-12-23)
-
-- **Added automatic MCP image attachments on Gemini and AI Studio.** When an MCP tool returns images, the extension previews thumbnails on the card and attaches them directly to the native composer (with targeted retry and cross-chat isolation, without pasting base64 text). **Limits:** Gemini & AI Studio only; PNG / JPEG / WebP only (verified by file header); ≤ 4 MiB per image, ≤ 4 images per tool result, ≤ 12 MiB per result/batch, and ≤ 8 images per batch (manual uploads are unaffected).
-- **Fixed the AI Studio MCP button disappearing alongside third-party extensions such as Gemini Voyager (#19).** Button injection now targets visible AI Studio composers with automatic self-healing relocation, and multi-account `/u/<n>/` URLs are now supported.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

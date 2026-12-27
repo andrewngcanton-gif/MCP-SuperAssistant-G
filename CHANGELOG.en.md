@@ -10,6 +10,12 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.7 (2026-12-27)
+
+- **Added multi-profile MCP server configuration with Bearer Token and custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` server profiles in Extension Settings with Bearer Token support (stripping accidental `Bearer ` prefixes automatically), validated custom HTTP headers, and non-local plaintext HTTP warnings. Credentials stay in extension-isolated storage (IndexedDB) and are never exposed to web pages, while the sidebar gear menu `⚙` switches profiles safely without inline secrets.
+- **Added lossless upgrade migration, 401/403 error latching, and profile-switch guards.** Existing users' local MCP settings migrate automatically into an active `Default` profile with zero reconfiguration; `401`/`403` auth errors and missing remote host permissions latch cleanly with one-click **Fix in Settings** links; and in-flight tool calls plus monotonic `activeRevision` checks prevent stale tool execution across profile switches.
+- **Expanded InstructionManager import/export DOM regression tests.** Added headless Chrome tests covering file read errors, missing fields, repeated same-file imports, and real Blob export/re-import round-trips.
+
 ### v0.3.6 (2026-12-24)
 
 - **Added multi-preset Custom Instructions with one-click switching (#9).** Create, rename, delete, and switch up to 50 saved presets directly in the sidebar with live cross-tab sync, lossless upgrade from existing configs, v1-compatible single-preset export, and full-bundle merge or replace import.

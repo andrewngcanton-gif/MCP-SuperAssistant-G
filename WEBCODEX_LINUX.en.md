@@ -8,7 +8,7 @@
   <a href="README.md">Back to README</a> &bull; <a href="WEBCODEX_WINDOWS.en.md">Windows guide</a> &bull; <a href="WEBCODEX_MACOS.en.md">macOS guide</a>
 </p>
 
-This guide covers Linux using the dedicated launcher `scripts/webcodex/start-mcp-webcodex-linux.mjs` (Windows and macOS continue to use the shared `scripts/webcodex/start-mcp-webcodex.mjs`, with no cross-platform coupling). Once the local Proxy is running via any method below, open the extension sidebar's connection settings, choose **SSE**, enter `http://localhost:3006/sse` as **Server URI** (or your custom Proxy port), click **Connect**, and confirm the WebCodex tools are enabled in the **Tools** tab.
+This guide covers Linux using the dedicated launcher `scripts/webcodex/start-mcp-webcodex-linux.mjs` (Windows and macOS continue to use the shared `scripts/webcodex/start-mcp-webcodex.mjs`, with no cross-platform coupling). Once the local Proxy is running via any method below, the extension's `Default` profile already targets **SSE** at `http://localhost:3006/sse` (if you changed the Proxy port, click the sidebar gear `⚙` → **Manage in Settings** to update it), click **Reconnect**, and confirm the WebCodex tools are enabled in the **Tools** tab.
 
 > **Official Linux support status**: [WebCodex v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1) ships an official **Linux x64 runtime archive** (`webcodex`, `webcodex-server`, and `webcodex-runner`) and **does not yet provide an official Linux Desktop installer**. Native Linux Desktop is currently available only as a source preview build; this guide targets the official CLI and runtime archive.
 >

@@ -49,9 +49,52 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 After changing the toggle, re-run the generator and restart the proxy; the running process does not reload its config. Local `mcp-servers.json` and generated files are gitignored — keep real entrypoint paths, headers, and tokens out of tracked files and out of shared output.
 
+<a id="mcp-server-profiles-guide"></a>
+## MCP server profiles, auth, and upgrade guide
+
+<details>
+<summary>Expand: existing-user upgrade notes, direct vs. proxy matrix, and setup steps</summary>
+
+### Upgrading from an older version (existing users)
+
+Legacy `mcpServerUrl` and `mcpConnectionType` settings migrate idempotently into an active **`Default`** profile—no manual setup required:
+
+1. **Local loopback MCP (`localhost` / `127.0.0.1` / `[::1]`, e.g., WebCodex or local proxy):** **No action needed.** After loading the new build, your existing setup becomes `Default` and connects automatically.
+2. **Non-local HTTP/HTTPS MCP (LAN IP or remote domain):** Also migrates automatically to `Default`. If the extension does not yet hold host permission for that origin, the first connection prompts you to click **Fix in Settings → Grant Permission & Reconnect** once (`ws://` / `wss://` is unaffected).
+
+> For credential isolation, the sidebar gear menu `⚙` keeps only profile switching and **Reconnect** instead of inline URL/token fields; to change `Default`'s URL or transport later, click **Manage in Settings**.
+
+### Direct configuration vs. Proxy
+
+The extension keeps **one active MCP endpoint connected at a time**, and browser extensions cannot spawn local `stdio` processes:
+
+| Scenario | Recommended setup | Notes |
+| --- | --- | --- |
+| **Single** `Streamable HTTP` / `SSE` / `WebSocket` MCP server (including Bearer Token / custom headers) | **Configure directly** | Set URL and auth directly in Extension Settings—no proxy required |
+| **Multiple** network MCP servers used **one at a time** | **Multiple profiles** | Create multiple profiles in Settings and switch from the sidebar dropdown |
+| **Multiple** MCP servers needed **simultaneously in the same chat** (aggregated tools) | **Use a proxy** | Aggregate them via `mcp-superassistant-proxy` into one URL and connect the extension to it |
+| Local **`stdio`** MCP servers (CLI subprocesses) | **Use a proxy** | Browsers cannot launch `stdio` processes directly; bridge to `SSE` / `Streamable HTTP` / `WebSocket` via a proxy |
+
+### Setting up profiles and auth (3 steps)
+
+1. **Open Settings:** Click the sidebar gear `⚙` → **Manage in Settings** (or right-click the extension icon → **Options**).
+2. **Create or edit a profile:** Click **+ New Profile** (or edit `Default`), enter the name, transport, and URL, and optionally add a **Bearer Token** (leading `Bearer ` is stripped automatically) and **Custom HTTP Headers** (`WebSocket` does not support tokens or custom headers; prefer `https://` for non-local hosts). Click **Create Profile** or **Save & Reconnect** (non-local HTTP(S) origins prompt once for Chrome host permission).
+3. **Switch and recover:** Switch profiles from the **Server Profile** dropdown under the sidebar gear `⚙` to refresh tools automatically. `401` / `403` auth errors latch instead of being overwritten—click **Fix in Settings**, update credentials, and click **Save & Reconnect**. All credentials stay in extension-isolated storage (IndexedDB) and are never exposed to web pages.
+
+</details>
+
 ## Technical changelog
 
 Detailed implementation-level notes for each release and fix. User-facing summaries live in [README.md](README.md) and [CHANGELOG.en.md](CHANGELOG.en.md).
+
+### v0.3.7 (2026-12-27)
+
+- **Multi-profile MCP server configuration, Bearer Token / custom HTTP headers & isolated storage architecture:**
+  - **Shared contract & validation (`packages/shared/lib/mcpProfiles.ts`, `packages/shared/index.mts`, `en.ts` / `zh-CN.ts`):** Defined `McpProfilesStorageV2` (`schemaVersion: 2`, `activeProfileId`, monotonic `activeRevision`, `profiles[]`, `latchedError`) and redacted projections (`RedactedMcpServerProfile` / `McpProfilesSummary`), plus pure validators `normalizeBearerToken()`, `buildEffectiveHeaders()` (returning `undefined` on the fast path with no credentials; rejecting CR/LF, duplicates, reserved/forbidden headers, and `Authorization` conflicts with Bearer Token), `normalizeOriginPattern()`, `validateProfileConfig()`, and `isNonLoopbackHttpWithCredentials()`.
+  - **Extension-isolated storage, connection manager & sender gating (`chrome-extension/src/background/mcp-{profile-store,connection-manager,message-router,error-classifier,sender-gate}.ts`, `background/index.ts`, `chrome-extension/src/mcpclient/**`):** Stores full V2 profiles with credentials in extension-origin IndexedDB (`mcp-superassistant-profiles-secure`), idempotently migrating legacy `mcpServerUrl` / `mcpConnectionType` into `Default` while mirroring only non-secret legacy keys in `chrome.storage.local` and removing legacy plaintext V2 records. Enforces `assertTrustedSender()` so content scripts can never read full secrets or call profile/legacy config mutations. Extends `McpClient` and `SSEPlugin` / `StreamableHttpPlugin` / `WebSocketPlugin` with per-connection `connectionKey` (`profileId:revision`) header isolation, sanitized `401`/`403` auth error latching (blocking periodic overwrite and surviving SW restarts), per-origin `chrome.permissions` gating, in-flight tool-call mutation locks, and stale `activeRevision` rejection.
+  - **Options UI & redacted sidebar switching (`pages/options/src/McpProfilesCard.tsx`, `Options.tsx`, `mcp.ts`, `ServerStatus.tsx`, `connection.store.ts`, `mcp-client.ts`, `functionBlock.ts`, `components.ts`):** Added the multi-profile card in Extension Settings (CRUD/switch, masked Bearer Token & sensitive header reveal, non-local plaintext HTTP warning, WebSocket header-unsupported note, sync user-gesture host permission requests, and local host-permission fallback button). Replaced inline URL inputs in sidebar `ServerStatus` with a redacted profile dropdown, **Reconnect**, and deep links to **Fix in Settings / Manage in Settings**; bound auto-execution cards to `expectedProfileId` / `expectedRevision`. Updated `scripts/linux-extension-test/run.mjs` to target the new Options `Save & Reconnect` button (`data-testid="mcp-save-reconnect"`).
+- **Test coverage & documentation alignment:**
+  - Added `chrome-extension/src/background/mcp-profiles.test.ts` (18 unit tests wired into `package.json` `test:unit`) and a revision-guard DOM test in `scripts/dom-tests/chatgpt.test.ts`; expanded `scripts/dom-tests/instruction-manager.test.tsx` (7 → 11 tests covering read failures, missing fields, repeated same-file imports, and real Blob export/re-import round-trips); aligned `README*.md`, `CUSTOMIZATIONS*.md`, and all six `WEBCODEX_*.md` guides.
 
 ### v0.3.6 (2026-12-24)
 

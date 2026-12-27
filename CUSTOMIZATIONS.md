@@ -49,9 +49,52 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 修改开关后，重新执行生成脚本并重启代理即可生效（运行中的代理不会热重载配置）。本地 `mcp-servers.json` 与生成结果文件均已加入 `.gitignore`，请勿将真实路径、请求头与 token 提交到仓库或公开输出中。
 
+<a id="mcp-server-profiles-guide"></a>
+## MCP 服务器多配置、鉴权与升级指南
+
+<details>
+<summary>展开查看：老用户升级说明、直连 vs. Proxy 对照与多配置上手步骤</summary>
+
+### 老用户升级后需要做什么？
+
+升级后，原有 `mcpServerUrl` 与 `mcpConnectionType` 会自动幂等迁移为激活配置 **`Default`**，无需重新配置：
+
+1. **原本连接本机 MCP（`localhost` / `127.0.0.1` / `[::1]`，如 WebCodex 或本地 Proxy）**：**什么都不用改**，加载新版本后自动迁移为 `Default` 并直接连接。
+2. **原本连接非本机 HTTP/HTTPS MCP（局域网 IP 或公网域名）**：同样自动迁移为 `Default`；若扩展此前未获得该源的主机权限，首次连接会提示「前往设置修复 → 授权并重连」，确认一次即可（`ws://` / `wss://` 不受此限制）。
+
+> 出于凭据安全隔离，侧栏 `⚙` 只保留「服务器配置」下拉切换与「重连」，不再在网页内联编辑地址或凭据；后续如需修改 `Default` 的地址或协议，点侧栏 `⚙` → **「在设置中管理」** 即可。
+
+### 直连配置 vs. 仍需 Proxy
+
+扩展同一时间只激活连接 **1 个** MCP 端点，且浏览器扩展无法直接启动本地 `stdio` 进程：
+
+| 使用场景 | 接入方式 | 说明 |
+| --- | --- | --- |
+| **单个**支持 `Streamable HTTP` / `SSE` / `WebSocket` 的 MCP 服务（含 Bearer Token / 自定义请求头） | **直接配置** | 在扩展设置页直接填写地址与鉴权，无需 Proxy |
+| **多个**网络 MCP 服务，**轮流切换使用**（每次只连其中一个） | **直接配置（多 Profile）** | 在设置页新建多个配置，日常在侧栏下拉框一键切换 |
+| **多个** MCP 服务，要在**同一对话中同时启用**（聚合工具） | **仍需 Proxy** | 用 `mcp-superassistant-proxy` 聚合成 1 个地址，扩展连该 Proxy 地址 |
+| 本地 **`stdio`** MCP 服务（命令行进程类工具） | **仍需 Proxy** | 浏览器不能直接拉起 `stdio` 进程，需经 Proxy 转为 `SSE` / `Streamable HTTP` / `WebSocket` 后再连 |
+
+### 多配置与鉴权上手（3 步）
+
+1. **打开设置页**：侧栏点齿轮 `⚙` → **「在设置中管理」**（或右键浏览器扩展图标 → **选项**）。
+2. **新建或编辑配置**：点 **「+ 新建配置」**（或编辑 `Default`），填写名称、传输方式与地址，按需填写 **Bearer Token**（误带 `Bearer ` 前缀会自动去除）与 **自定义 HTTP 请求头**（`WebSocket` 不支持 Token / 自定义请求头；非本机地址建议使用 `https://`），点 **「创建配置」** 或 **「保存并重连」**（首次连非本机 HTTP/HTTPS 域名需按弹窗确认一次主机权限）。
+3. **日常切换与排错**：在侧栏 `⚙` 的 **「服务器配置」** 下拉框一键切换即可自动刷新工具列表；遇 `401` / `403` 鉴权失败会锁存报错，点 **「前往设置修复」** 更新凭据后 **「保存并重连」** 恢复。凭据仅保存在扩展隔离存储（IndexedDB）中，不会暴露给网页脚本。
+
+</details>
+
 ## 技术更新日志
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+
+### v0.3.7（2026-12-27）
+
+- **多 MCP 服务器配置管理、Bearer Token / 自定义请求头与隔离存储架构：**
+  - **共享契约与校验（`packages/shared/lib/mcpProfiles.ts`、`packages/shared/index.mts`、`en.ts` / `zh-CN.ts`）：** 定义 `McpProfilesStorageV2`（`schemaVersion: 2`、`activeProfileId`、单调递增 `activeRevision`、`profiles[]`、`latchedError`）与脱敏视图 `RedactedMcpServerProfile` / `McpProfilesSummary`；实现纯函数 `normalizeBearerToken()`（剥离误带 `Bearer ` 前缀）、`buildEffectiveHeaders()`（Fast Path 无凭据时返回 `undefined`、校验并拒收 CR/LF、重复头、保留/禁止请求头及与 Bearer Token 冲突的 `Authorization`）、`normalizeOriginPattern()`、`validateProfileConfig()` 与 `isNonLoopbackHttpWithCredentials()`。
+  - **扩展源隔离存储、连接管理与消息安全门控（`chrome-extension/src/background/mcp-{profile-store,connection-manager,message-router,error-classifier,sender-gate}.ts`、`background/index.ts`、`chrome-extension/src/mcpclient/**`）：** 将含凭据的 V2 配置存入扩展源独占 IndexedDB（`mcp-superassistant-profiles-secure`），首次加载幂等迁移 V1 `mcpServerUrl` / `mcpConnectionType` 为 `Default` 且仅在 `chrome.storage.local` 镜像非敏感旧键（清理旧明文 V2）；通过 `assertTrustedSender()` 严格限制完整配置读取与变更（含旧 `mcp:update-server-config`）仅允许扩展设置页调用；`McpClient` 与 `SSEPlugin` / `StreamableHttpPlugin` / `WebSocketPlugin` 支持按 `connectionKey`（`profileId:revision`）严格隔离每次连接的请求头、401/403 脱敏分类与锁存（阻断心跳覆盖并跨 SW 重启持久化）、非回环源 `chrome.permissions` 校验、`inflightToolCalls` 期间禁切/禁改及 `activeRevision` 过期工具调用拒收。
+  - **设置页与脱敏侧栏 UI（`pages/options/src/McpProfilesCard.tsx`、`Options.tsx`、`mcp.ts`、`ServerStatus.tsx`、`connection.store.ts`、`mcp-client.ts`、`functionBlock.ts`、`components.ts`）：** 扩展设置页新增多配置管理卡片（增删改切、Bearer Token 与敏感请求头显隐、非本机明文 HTTP 警告、WebSocket 禁用头提示、同步用户手势请求主机权限与本地主机权限兜底按钮）；侧栏 `ServerStatus` 移除内联地址/凭据输入，仅保留脱敏下拉切换、重连及「前往设置修复 / 在设置中管理」深链接，自动执行队列绑定 `expectedProfileId` / `expectedRevision` 防切服串台；同步更新 `scripts/linux-extension-test/run.mjs` 以精准点击新版设置页的 `Save & Reconnect`（`data-testid="mcp-save-reconnect"`）。
+- **测试覆盖与文档同步：**
+  - 新增后台单测 `chrome-extension/src/background/mcp-profiles.test.ts`（18 项，接入 `package.json` `test:unit`）与 `scripts/dom-tests/chatgpt.test.ts` 切服修订号门控用例；扩充 `scripts/dom-tests/instruction-manager.test.tsx`（7 → 11 项，覆盖文件读取失败、缺字段、同文件重复导入与真实 Blob 导出再导入闭环）；同步更新 `README*.md`、`CUSTOMIZATIONS*.md` 与 6 份 `WEBCODEX_*.md`。
 
 ### v0.3.6（2026-12-24）
 

@@ -8,7 +8,7 @@
   <a href="README.zh-CN.md">返回 README</a> &bull; <a href="WEBCODEX_WINDOWS.md">Windows 指南</a> &bull; <a href="WEBCODEX_MACOS.md">macOS 指南</a>
 </p>
 
-本指南适用于 Linux 环境，使用独立的启动脚本 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（Windows 与 macOS 继续共用 `scripts/webcodex/start-mcp-webcodex.mjs`，两者互不依赖）。通过下文任一方式启动本地 Proxy 后，打开扩展侧栏连接设置，选择 **SSE**，将 **Server URI** 填写为 `http://localhost:3006/sse`（如修改过代理端口请填实际端口）并点击 **Connect**，在 **Tools** 标签页确认 WebCodex 工具已启用即可使用。
+本指南适用于 Linux 环境，使用独立的启动脚本 `scripts/webcodex/start-mcp-webcodex-linux.mjs`（Windows 与 macOS 继续共用 `scripts/webcodex/start-mcp-webcodex.mjs`，两者互不依赖）。通过下文任一方式启动本地 Proxy 后，扩展默认配置（`Default`）已指向 **SSE** `http://localhost:3006/sse`（如修改过代理端口，请点扩展侧栏齿轮 `⚙` → **在设置中管理** 改为实际端口），点击 **重连（Reconnect）** 并在 **Tools** 标签页确认 WebCodex 工具已启用即可使用。
 
 > **关于官方 Linux 支持现状**：[WebCodex v0.5.1](https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.1) 官方提供的是 **Linux x64 运行时归档**（包含 `webcodex`、`webcodex-server` 与 `webcodex-runner`），**暂未发布 Linux Desktop 安装包**。原生 Linux Desktop 目前仅提供源码预览构建方式，因此本指南以官方 CLI 与运行时归档为准。
 >
