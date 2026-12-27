@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * Gemini shorthand-call recovery.
+ * Gemini shorthand / drift / malformed-protocol recovery.
  *
- * Gemini sometimes answers a follow-up after a real tool result with a standalone
- * {"tool": "...", "args": {...}} code block. The extension never executes that JSON; this module
- * only surfaces one recovery affordance for the current assistant reply and, only under the full
- * automatic setup, asks the existing adapter to send a short format reminder.
+ * Gemini sometimes answers a follow-up after a real tool result with a drifted JSON block
+ * (bare shorthand, inline tool_call/function_call, pseudo-JSONL, or malformed JSONL protocol).
+ * The extension never executes drifted/malformed JSON; this module surfaces one recovery
+ * affordance for the current assistant reply and, only under the full automatic setup and
+ * all existing safety gates, asks the existing adapter to send a short format reminder.
  */
 
 import { createLogger } from '@extension/shared/lib/logger';
@@ -17,8 +18,10 @@ import {
   hasVisibleGeminiStopControl,
   isGeminiHost,
   isGeminiResponseHistorical,
+  onGeminiTurnIdleOnce,
 } from '../provenance/geminiTurnGate';
 import {
+  GEMINI_MODEL_RESPONSE_TURN_ID_ATTR,
   GEMINI_USER_PROMPT_BUBBLE_SELECTOR,
   GEMINI_USER_QUERY_SELECTOR,
   closestGeminiModelResponse,
@@ -29,7 +32,29 @@ import { getKnownAdvertisedToolNames } from '../utils/metaToolNames';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 import { canAutoRecover, consumeAutoRecovery } from './geminiRecoveryBudget';
 import { requestGeminiRecovery } from './geminiRecoveryBridge';
-import { readJsonObjectRecords, type JsonRecordEntry } from '../parser/jsonRecordReader';
+import {
+  classifyGeminiDrift,
+  mightBeGeminiDriftText,
+  mightBeGeminiShorthandText,
+  parseGeminiShorthand,
+  parseGeminiShorthandBlock,
+  resolveDriftToolMatch,
+  type DriftClassification,
+  type DriftKind,
+  type GeminiShorthandCall,
+} from './driftClassifier';
+
+export {
+  classifyGeminiDrift,
+  mightBeGeminiDriftText,
+  mightBeGeminiShorthandText,
+  parseGeminiShorthand,
+  parseGeminiShorthandBlock,
+  resolveDriftToolMatch,
+  type DriftClassification,
+  type DriftKind,
+  type GeminiShorthandCall,
+};
 
 const logger = createLogger('GeminiShorthandRecovery');
 
@@ -38,19 +63,13 @@ export const GEMINI_MANUAL_RECOVERY_ATTR = 'data-mcp-recovery-manual';
 const HINT_STATE_SENDING = 'sending';
 const HINT_STATE_FAILED = 'failed';
 
-export interface GeminiShorthandCall {
-  tool: string;
-  args: Record<string, unknown>;
-  kind: 'bare' | 'tool_call' | 'function_call';
-  id?: string | number;
-  /** Only used when kind === 'function_call': true if followed by parameter / description / function_call_end */
-  hasProtocolFollowUp?: boolean;
-}
-
 export interface GeminiShorthandMatch {
   pre: HTMLPreElement;
   response: Element;
   calls: GeminiShorthandCall[];
+  driftKind: DriftKind;
+  /** Optional incomplete card anchoring the hint when the source <pre> is hidden */
+  anchorCard?: HTMLElement | null;
   /** 兼容保留：首条调用的工具名与参数 */
   tool: string;
   args: Record<string, unknown>;
@@ -59,248 +78,62 @@ export interface GeminiShorthandMatch {
 let handledResponses = new WeakSet<Element>();
 let autoAttemptToken: number | null = null;
 let autoInFlight = false;
-let idleRescanTimer: number | null = null;
+let idleWakeupUnsub: (() => void) | null = null;
 const hintOrigins = new WeakMap<HTMLElement, { href: string; sessionId: number | null }>();
 const manualOrigins = new WeakMap<HTMLElement, { href: string; sessionId: number | null }>();
-let idleRescanDeadline = 0;
 
 const stopIdleRescan = (): void => {
-  if (idleRescanTimer !== null) {
-    window.clearInterval(idleRescanTimer);
-    idleRescanTimer = null;
+  if (idleWakeupUnsub !== null) {
+    idleWakeupUnsub();
+    idleWakeupUnsub = null;
   }
 };
 
-function scanAllShorthandPres(): void {
-  document.querySelectorAll<HTMLElement>('pre').forEach(pre => scanGeminiShorthandRecovery(pre));
+const isCompletedFunctionCard = (card: Element): boolean =>
+  !card.classList.contains('function-loading') &&
+  !card.classList.contains('function-stalled') &&
+  !card.querySelector('.stalled-indicator');
+
+const isIncompleteFunctionCard = (card: Element): boolean =>
+  !isCompletedFunctionCard(card) &&
+  (card.classList.contains('function-loading') || card.classList.contains('function-stalled'));
+
+const findCardsForSource = (response: Element, pre: HTMLPreElement): HTMLElement[] => {
+  const blockId = pre.getAttribute('data-block-id');
+  return Array.from(response.querySelectorAll<HTMLElement>('.function-block')).filter(card => {
+    if ((card as HTMLElement & { _mcpSource?: HTMLElement })._mcpSource === pre) return true;
+    if (!blockId) return false;
+    const cid = card.getAttribute('data-block-id');
+    return cid === blockId || Boolean(cid && cid.startsWith(`${blockId}-s`));
+  });
+};
+
+function scanAllRecoveryCandidates(): void {
+  const candidates = new Set<HTMLElement>();
+  document.querySelectorAll<HTMLElement>('pre').forEach(pre => candidates.add(pre));
+  document
+    .querySelectorAll<HTMLElement>('.function-block.function-loading, .function-block.function-stalled')
+    .forEach(card => {
+      const src = (card as HTMLElement & { _mcpSource?: HTMLElement })._mcpSource;
+      if (src && src.isConnected) {
+        candidates.add(src);
+      }
+    });
+  candidates.forEach(pre => scanGeminiShorthandRecovery(pre));
 }
 
-/** The block may complete while Gemini still shows Stop; rescan once the turn is idle. */
+/**
+ * The block may complete while Gemini still shows Stop; subscribe once to the
+ * turn gate's existing DOM observer so long turns (>30s) still wake up cleanly.
+ */
+const handleTurnIdleWakeup = (): void => {
+  idleWakeupUnsub = null;
+  scanAllRecoveryCandidates();
+};
+
 const scheduleIdleRescan = (): void => {
-  if (idleRescanTimer !== null || typeof window === 'undefined') return;
-  idleRescanDeadline = Date.now() + 30000;
-  idleRescanTimer = window.setInterval(() => {
-    if (!hasVisibleGeminiStopControl()) {
-      stopIdleRescan();
-      scanAllShorthandPres();
-      return;
-    }
-    if (Date.now() > idleRescanDeadline) stopIdleRescan();
-  }, 400);
-};
-
-/**
- * Parse exactly one complete shorthand object. The tool name must be a non-empty string and the
- * payload field (`args`, `arguments`, `params`, or `parameters` for `tool`; `args` or `arguments`
- * for `name`) a plain object; extra top-level fields are rejected so a normal response containing
- * same-named fields never matches. JSONL call streams fail JSON.parse and stay on the normal path.
- */
-const TOOL_ARGS_KEYS = ['args', 'arguments', 'params', 'parameters'] as const;
-const NAME_ARGS_KEYS = ['args', 'arguments'] as const;
-
-/** Cheap pre-filter shared with mutationObserver so candidate blocks stay in sync with the parser. */
-export const mightBeGeminiShorthandText = (text: string): boolean => {
-  if (text.includes('"tool"')) {
-    if (text.includes('"type"') && text.includes('"function_call"')) return true;
-    return TOOL_ARGS_KEYS.some(k => text.includes(`"${k}"`));
-  }
-  if (text.includes('"name"')) {
-    if (text.includes('"type"')) {
-      if (text.includes('"function_call"')) return true;
-      return TOOL_ARGS_KEYS.some(k => text.includes(`"${k}"`));
-    }
-    return NAME_ARGS_KEYS.some(k => text.includes(`"${k}"`));
-  }
-  return false;
-};
-
-const parseSingleShorthandRecord = (parsed: unknown): GeminiShorthandCall | null => {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const record = parsed as Record<string, unknown>;
-  const keys = Object.keys(record);
-
-  const isPlainArgs = (v: unknown): v is Record<string, unknown> =>
-    !!v && typeof v === 'object' && !Array.isArray(v);
-
-  const extractArgs = (allowedKeys: readonly string[]): Record<string, unknown> | null => {
-    const matched = allowedKeys.filter(k => keys.includes(k));
-    if (matched.length !== 1) return null;
-    const val = record[matched[0]];
-    return isPlainArgs(val) ? val : null;
-  };
-
-  if (keys.length === 2) {
-    if (keys.includes('tool')) {
-      if (typeof record.tool !== 'string' || record.tool.trim().length === 0) return null;
-      const args = extractArgs(TOOL_ARGS_KEYS);
-      if (!args) return null;
-      return { tool: record.tool.trim(), args, kind: 'bare' };
-    }
-    if (keys.includes('name')) {
-      if (typeof record.name !== 'string' || record.name.trim().length === 0) return null;
-      const args = extractArgs(NAME_ARGS_KEYS);
-      if (!args) return null;
-      return { tool: record.name.trim(), args, kind: 'bare' };
-    }
-  }
-
-  const hasType = keys.includes('type');
-  const toolKey = keys.includes('tool') ? 'tool' : keys.includes('name') ? 'name' : null;
-  if (hasType && toolKey && !(keys.includes('tool') && keys.includes('name'))) {
-    const args = extractArgs(TOOL_ARGS_KEYS);
-    const hasId = keys.includes('id');
-    const isThreeKeyToolCall = keys.length === 3 && !hasId && !!args;
-    const isFourKeyToolCall = keys.length === 4 && hasId && !!args;
-    if (isThreeKeyToolCall || isFourKeyToolCall) {
-      if (record.type !== 'tool_call') return null;
-      const rawTool = record[toolKey];
-      if (typeof rawTool !== 'string' || rawTool.trim().length === 0) return null;
-      if (isFourKeyToolCall) {
-        const id = record.id;
-        const validId =
-          typeof id === 'string'
-            ? id.trim().length > 0
-            : typeof id === 'number' && Number.isFinite(id);
-        if (!validId) return null;
-        return {
-          tool: rawTool.trim(),
-          args,
-          kind: 'tool_call',
-          id: typeof id === 'string' ? id.trim() : (id as number),
-        };
-      }
-      return { tool: rawTool.trim(), args, kind: 'tool_call' };
-    }
-  }
-
-  return null;
-};
-
-const isValidDriftId = (id: unknown): id is string | number =>
-  (typeof id === 'string' && id.trim().length > 0) || (typeof id === 'number' && Number.isFinite(id));
-
-const normalizeDriftId = (id: string | number): string | number => (typeof id === 'string' ? id.trim() : id);
-
-/**
- * Parse pseudo-JSONL drift blocks using `type: "function_call"` + `parameter`/`description`/`function_call_end`.
- * Rejects any block containing `function_call_start`, unknown types, or extra keys (such as `args`).
- */
-const parsePseudoJsonlDrift = (records: readonly JsonRecordEntry[]): GeminiShorthandCall[] | null => {
-  if (records.length === 0) return null;
-  if (records.some(r => r.parsed?.type === 'function_call_start')) return null;
-  if (records[0].parsed?.type !== 'function_call') return null;
-
-  const calls: GeminiShorthandCall[] = [];
-  let current: GeminiShorthandCall | null = null;
-
-  for (const entry of records) {
-    const rec = entry.parsed;
-    if (!rec) return null;
-    const keys = Object.keys(rec);
-    const type = rec.type;
-
-    if (type === 'function_call') {
-      const hasName = keys.includes('name');
-      const hasTool = keys.includes('tool');
-      if (hasName === hasTool) return null;
-      const toolKey = hasName ? 'name' : 'tool';
-      const rawTool = rec[toolKey];
-      if (typeof rawTool !== 'string' || rawTool.trim().length === 0) return null;
-
-      const hasCallId = keys.includes('call_id');
-      const hasId = keys.includes('id');
-      if (hasCallId && hasId) return null;
-      const idKey = hasCallId ? 'call_id' : hasId ? 'id' : null;
-      let id: string | number | undefined;
-      if (idKey) {
-        if (!isValidDriftId(rec[idKey])) return null;
-        id = normalizeDriftId(rec[idKey] as string | number);
-      }
-
-      const expectedKeyCount = 2 + (idKey ? 1 : 0);
-      if (keys.length !== expectedKeyCount) return null;
-
-      current = {
-        tool: rawTool.trim(),
-        args: {},
-        kind: 'function_call',
-        hasProtocolFollowUp: false,
-        ...(id !== undefined ? { id } : {}),
-      };
-      calls.push(current);
-      continue;
-    }
-
-    if (!current) return null;
-
-    if (type === 'description') {
-      if (typeof rec.text !== 'string') return null;
-      const hasCallId = keys.includes('call_id');
-      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
-      if (keys.length !== (hasCallId ? 3 : 2)) return null;
-      current.hasProtocolFollowUp = true;
-      continue;
-    }
-
-    if (type === 'parameter') {
-      if (typeof rec.key !== 'string' || rec.key.trim().length === 0) return null;
-      if (!Object.prototype.hasOwnProperty.call(rec, 'value')) return null;
-      const hasCallId = keys.includes('call_id');
-      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
-      if (keys.length !== (hasCallId ? 4 : 3)) return null;
-      current.args[rec.key] = rec.value;
-      current.hasProtocolFollowUp = true;
-      continue;
-    }
-
-    if (type === 'function_call_end') {
-      const hasCallId = keys.includes('call_id');
-      if (hasCallId && !isValidDriftId(rec.call_id)) return null;
-      if (keys.length !== (hasCallId ? 2 : 1)) return null;
-      current.hasProtocolFollowUp = true;
-      current = null;
-      continue;
-    }
-
-    return null;
-  }
-
-  return calls.length >= 1 ? calls : null;
-};
-
-/**
- * Strict whole-block parser for Gemini shorthand / tool_call / pseudo-JSONL function_call drift blocks.
- * Consumes Layer 1 readJsonObjectRecords and rejects any unexpected text, trailing unclosed fragment, or parse error.
- */
-export const parseGeminiShorthandBlock = (text: string): GeminiShorthandCall[] | null => {
-  const read = readJsonObjectRecords(text);
-  if (
-    read.records.length === 0 ||
-    read.hasUnexpectedText ||
-    read.trailingFragment !== null ||
-    read.records.some(r => !r.parsed || r.error !== null)
-  ) {
-    return null;
-  }
-
-  if (read.records[0].parsed?.type === 'function_call') {
-    return parsePseudoJsonlDrift(read.records);
-  }
-
-  const calls: GeminiShorthandCall[] = [];
-  for (const entry of read.records) {
-    const call = parseSingleShorthandRecord(entry.parsed);
-    if (!call) return null;
-    calls.push(call);
-  }
-
-  return calls.length >= 1 ? calls : null;
-};
-
-export const parseGeminiShorthand = (text: string): { tool: string; args: Record<string, unknown> } | null => {
-  const calls = parseGeminiShorthandBlock(text);
-  if (!calls || calls.length !== 1 || calls[0].kind !== 'bare') return null;
-  return { tool: calls[0].tool, args: calls[0].args };
+  if (typeof window === 'undefined') return;
+  idleWakeupUnsub = onGeminiTurnIdleOnce(handleTurnIdleWakeup);
 };
 
 const advertisedTools = (): string[] => {
@@ -317,37 +150,6 @@ const enabledTools = (): string[] => {
   return Array.isArray(enabled) ? enabled : [];
 };
 
-const NAMESPACE_SEPARATORS = ['.', ':', '/', '__'] as const;
-
-/**
- * Resolve a drift call's tool name against advertised & enabled tools.
- * Exact match always wins. Bare-name suffix inference is restricted to strong protocol drift
- * (`tool_call` or `function_call` with protocol follow-up records) and requires a unique enabled match
- * on a namespace separator boundary.
- */
-export const resolveDriftToolMatch = (
-  call: Pick<GeminiShorthandCall, 'tool' | 'kind' | 'hasProtocolFollowUp'>,
-  advertised: readonly string[],
-  enabled: readonly string[],
-): { matchedTool: string; isEnabled: boolean } | null => {
-  if (advertised.includes(call.tool) || enabled.includes(call.tool)) {
-    return { matchedTool: call.tool, isEnabled: enabled.includes(call.tool) };
-  }
-
-  const allowBareInference =
-    call.kind === 'tool_call' || (call.kind === 'function_call' && call.hasProtocolFollowUp === true);
-  if (!allowBareInference) return null;
-
-  if (NAMESPACE_SEPARATORS.some(sep => call.tool.includes(sep))) return null;
-
-  const matches = enabled.filter(fullName =>
-    NAMESPACE_SEPARATORS.some(sep => fullName.endsWith(`${sep}${call.tool}`)),
-  );
-  if (matches.length !== 1) return null;
-
-  return { matchedTool: matches[0], isEnabled: true };
-};
-
 const lastModelResponse = (): Element | null => {
   const responses = queryGeminiModelResponses();
   return responses.length > 0 ? responses[responses.length - 1] : null;
@@ -357,28 +159,69 @@ const isInsideRecoveryUi = (el: Element): boolean =>
   !!el.closest(`.function-block, #mcp-input-chips-host, [${SHORTHAND_HINT_ATTR}]`);
 
 const countTopLevelPres = (root: Element): HTMLPreElement[] =>
-  Array.from(root.querySelectorAll<HTMLPreElement>('pre')).filter(pre => !pre.parentElement?.closest('pre'));
+  Array.from(root.querySelectorAll<HTMLPreElement>('pre')).filter(
+    pre => !isInsideRecoveryUi(pre) && !pre.parentElement?.closest('pre'),
+  );
+
+/**
+ * Scope body prose checks to the actual message body container (Legacy `message-content`,
+ * Capsule `[data-model-response-turn-id]`) when it contains all top-level source `<pre>` nodes.
+ * Falls back to `response` root for minimal test DOMs.
+ */
+const resolveResponseBodyRoot = (response: Element, pres: readonly HTMLPreElement[]): Element => {
+  const legacyBody = response.querySelector('message-content');
+  if (legacyBody && pres.every(p => legacyBody.contains(p))) {
+    return legacyBody;
+  }
+  const capsuleBody = response.querySelector(`[${GEMINI_MODEL_RESPONSE_TURN_ID_ATTR}]`);
+  if (capsuleBody && pres.every(p => capsuleBody.contains(p))) {
+    return capsuleBody;
+  }
+  return response;
+};
+
+const cardBelongsToPres = (card: Element, pres: readonly HTMLPreElement[]): boolean => {
+  const src = (card as HTMLElement & { _mcpSource?: HTMLElement })._mcpSource;
+  if (src && pres.includes(src as HTMLPreElement)) return true;
+  const cid = card.getAttribute('data-block-id');
+  if (!cid) return false;
+  return pres.some(p => {
+    const bid = p.getAttribute('data-block-id');
+    return Boolean(bid && (cid === bid || cid.startsWith(`${bid}-s`)));
+  });
+};
 
 /**
  * Automatic recovery is stricter than the manual hint: the reply may contain one or more
- * shorthand blocks but no prose, examples, normal tool cards, thinking or UI labels.
+ * drift/malformed blocks (and their unexecuted loading/stalled cards), but no completed
+ * tool cards (mixed-call stays manual-only), no prose, and no unrelated content.
  */
 export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreElement): boolean => {
-  if (response.querySelector('.function-block')) return false;
   const pres = countTopLevelPres(response);
   if (pres.length === 0 || !pres.includes(pre)) return false;
+
+  const cards = Array.from(response.querySelectorAll('.function-block'));
+  // Mixed-call guard: if any card in this response already completed, keep recovery manual-only.
+  if (cards.some(isCompletedFunctionCard)) return false;
+  // Allow only incomplete loading/stalled cards belonging to the candidate source <pre>s.
+  if (cards.some(card => !isIncompleteFunctionCard(card) || !cardBelongsToPres(card, pres))) {
+    return false;
+  }
+
   const advertised = advertisedTools();
   const enabled = enabledTools();
   for (const candidate of pres) {
-    const calls = parseGeminiShorthandBlock(candidate.textContent || '');
-    if (!calls || calls.length === 0) return false;
-    if (!calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return false;
+    const classification = classifyGeminiDrift(candidate.textContent || '');
+    if (!classification || classification.calls.length === 0) return false;
+    if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return false;
   }
 
-  const clone = response.cloneNode(true) as Element;
+  const bodyRoot = resolveResponseBodyRoot(response, pres);
+  const clone = bodyRoot.cloneNode(true) as Element;
   clone
     .querySelectorAll(
       [
+        '.function-block',
         'pre',
         'code',
         'code-block',
@@ -399,6 +242,14 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
         '[class*="footer" i]',
         '[data-test-id="status-footer"]',
         '[data-test-id="status-container"][role="status"]',
+        '[role="status"]',
+        '[role="alert"]',
+        '[class*="notice" i]',
+        '[class*="banner" i]',
+        '[data-test-id*="notice" i]',
+        '[data-test-id*="banner" i]',
+        '[data-testid*="notice" i]',
+        '[data-testid*="banner" i]',
         '[class*="label" i]',
         '[aria-hidden="true"]',
         '.cdk-visually-hidden',
@@ -443,12 +294,29 @@ const findMatch = (element: HTMLElement): GeminiShorthandMatch | null => {
   if (response !== lastModelResponse()) return null;
   if (isGeminiResponseHistorical(element)) return null;
 
-  const calls = parseGeminiShorthandBlock(element.textContent || '');
-  if (!calls || calls.length === 0) return null;
+  const sourceCards = findCardsForSource(response, element);
+  if (sourceCards.length > 0 && sourceCards.every(isCompletedFunctionCard)) {
+    return null;
+  }
+
+  const classification = classifyGeminiDrift(element.textContent || '');
+  if (!classification || classification.calls.length === 0) return null;
   const advertised = advertisedTools();
   const enabled = enabledTools();
-  if (!calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return null;
-  return { pre: element, response, calls, tool: calls[0].tool, args: calls[0].args };
+  if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return null;
+
+  const incompleteCards = sourceCards.filter(isIncompleteFunctionCard);
+  const anchorCard = incompleteCards.length > 0 ? incompleteCards[incompleteCards.length - 1] : null;
+
+  return {
+    pre: element,
+    response,
+    calls: classification.calls,
+    driftKind: classification.driftKind,
+    anchorCard,
+    tool: classification.calls[0].tool,
+    args: classification.calls[0].args,
+  };
 };
 
 const setHintState = (hint: HTMLElement, state: string | null): void => {
@@ -463,7 +331,7 @@ const setHintState = (hint: HTMLElement, state: string | null): void => {
 };
 
 const createHint = (match: GeminiShorthandMatch): HTMLElement => {
-  const { pre } = match;
+  const { pre, anchorCard } = match;
   const hint = document.createElement('div');
   hint.setAttribute(SHORTHAND_HINT_ATTR, '1');
   hint.setAttribute('role', 'note');
@@ -507,7 +375,10 @@ const createHint = (match: GeminiShorthandMatch): HTMLElement => {
   });
 
   hint.append(label, button);
-  const anchor = pre.closest('code-block, .code-block, [data-testid="code-block"]') ?? pre;
+  const anchor =
+    (anchorCard && anchorCard.isConnected ? anchorCard : null) ??
+    pre.closest('code-block, .code-block, [data-testid="code-block"]') ??
+    pre;
   anchor.parentNode?.insertBefore(hint, anchor.nextSibling);
   hintOrigins.set(hint, {
     href: typeof location !== 'undefined' ? window.location.href : '',
@@ -561,9 +432,9 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
   if (!isGeminiShorthandOnlyResponse(match.response, match.pre)) return;
   const allCalls: GeminiShorthandCall[] = [];
   for (const candidate of countTopLevelPres(match.response)) {
-    const parsed = parseGeminiShorthandBlock(candidate.textContent || '');
-    if (!parsed || parsed.length === 0) return;
-    allCalls.push(...parsed);
+    const classified = classifyGeminiDrift(candidate.textContent || '');
+    if (!classified || classified.calls.length === 0) return;
+    allCalls.push(...classified.calls);
   }
   const advertised = advertisedTools();
   const enabled = enabledTools();
@@ -578,17 +449,29 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
   autoAttemptToken = sent.token;
   autoInFlight = true;
   consumeAutoRecovery(sessionId);
-  logger.debug('Automatic Gemini shorthand recovery requested', { tool: match.tool, token: sent.token });
+  logger.debug('Automatic Gemini shorthand recovery requested', {
+    tool: match.tool,
+    driftKind: match.driftKind,
+    token: sent.token,
+  });
   requestRetry(match, hint, false);
 };
 
 /**
- * Called from the real detection entry for every non-tool target block. Cheap and idempotent.
+ * Called from the real detection entry for every non-tool target block and incomplete
+ * loading/stalled card source. Cheap and idempotent.
  */
 export const scanGeminiShorthandRecovery = (element: HTMLElement): void => {
   if (!isGeminiHost()) return;
   if (hasVisibleGeminiStopControl()) {
-    if (parseGeminiShorthandBlock(element.textContent || '')) scheduleIdleRescan();
+    const response = closestGeminiModelResponse(element);
+    const hasIncomplete =
+      element instanceof HTMLPreElement && response
+        ? findCardsForSource(response, element).some(isIncompleteFunctionCard)
+        : false;
+    if (hasIncomplete || classifyGeminiDrift(element.textContent || '')) {
+      scheduleIdleRescan();
+    }
     return;
   }
   const match = findMatch(element);
@@ -615,6 +498,18 @@ if (typeof document !== 'undefined' && !(document as any).__mcpGeminiShorthandRe
     if (!hint) return;
     if (detail?.ok) hint.remove();
     else setHintState(hint, HINT_STATE_FAILED);
+  });
+}
+
+if (typeof document !== 'undefined' && !(document as any).__mcpGeminiAbruptStreamRecoveryListenerBound) {
+  (document as any).__mcpGeminiAbruptStreamRecoveryListenerBound = true;
+  document.addEventListener('stream-abruptly-ended', (event: Event) => {
+    if (!isGeminiHost()) return;
+    const card = (event as CustomEvent<{ element?: HTMLElement }>).detail?.element;
+    const source = (card as (HTMLElement & { _mcpSource?: HTMLElement }) | undefined)?._mcpSource;
+    if (source && source.isConnected) {
+      scanGeminiShorthandRecovery(source);
+    }
   });
 }
 

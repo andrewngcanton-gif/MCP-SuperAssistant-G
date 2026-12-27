@@ -8192,6 +8192,254 @@ async function main() {
     }
   });
 
+
+  // --- Issue #22 / HLD Group 3: Observer split-node discovery, detached card liveness, non-Gemini baseline ---
+  await runTest('Observer discovers split-node childList/characterData chunks inside unmonitored <pre> (Case 6/7 path 2)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/hld-split-node-discovery');
+
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    pre.appendChild(code);
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+    await sleep(60);
+
+    // Stream tokens as separate small childList spans & characterData edits (no single node matches hasCallPattern)
+    const chunks = [
+      '{"type": ',
+      '"function_call_start", ',
+      '"name": "webcodex.run_shell", ',
+      '"call_id": 2}\n',
+      '{"type": "parameter", "key": "command", "value": "echo split-ok"}\n',
+      '{"type": "function_call_end", "call_id": 2}',
+    ];
+    const firstText = document.createTextNode('');
+    const firstSpan = document.createElement('span');
+    firstSpan.appendChild(firstText);
+    code.appendChild(firstSpan);
+    firstText.data = chunks[0];
+    for (let i = 1; i < chunks.length; i++) {
+      const span = document.createElement('span');
+      span.textContent = chunks[i];
+      code.appendChild(span);
+      await sleep(15);
+    }
+
+    await waitFor(() => resp.querySelector('.function-block.function-complete') !== null, 4000, 'split-node JSONL must be discovered and completed');
+    await waitFor(() => calls.length >= 2, 4000, 'discovered split-node call must execute once');
+    assert(calls.length === 2, `expected 2 total tool calls, got ${calls.length}`);
+    assert(page.sentMessages.length >= 1, 'seed + discovered call should succeed');
+  });
+
+  await runTest('Detached card liveness repair re-renders removed .function-block without re-executing (Case 6/7 path 3)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { calls } = await setupTrustedToolTurn('/app/hld-detached-card-liveness');
+
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 9 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'liveness-once' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 9 }),
+    ].join('\n');
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+
+    await waitFor(() => resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 4000, 'initial card must complete');
+    const originalBlockId = pre.getAttribute('data-block-id');
+    assert(Boolean(originalBlockId), 'source <pre> must have data-block-id');
+
+    // Phase A (P1-2 + P1-3): Host removes .function-block BEFORE autoExecuteDelay fires.
+    // Observer must auto-recover WITHOUT manual checkForUnprocessedFunctionCalls(), and the pending
+    // auto-execute timer must still fire once on the re-rendered card (not silently killed).
+    assert(calls.length === 1, 'tool must not have executed yet before autoExecuteDelay');
+    resp.querySelectorAll('.function-block').forEach(c => c.remove());
+    assert(resp.querySelector('.function-block') === null, 'card must be removed before observer liveness check');
+    await waitFor(() => resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 2000, 'detached card must auto re-render via MutationObserver before auto-exec');
+    assert(pre.getAttribute('data-block-id') === originalBlockId, 're-rendered card must preserve data-block-id');
+    await waitFor(() => calls.length === 2, 4000, 'pending auto-execute must still fire once after pre-exec liveness repair');
+
+    // Phase B: Host removes .function-block AFTER execution -> auto re-renders via observer without re-executing.
+    resp.querySelectorAll('.function-block').forEach(c => c.remove());
+    await waitFor(() => resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 2000, 'detached card must auto re-render via MutationObserver after exec');
+    assert(pre.getAttribute('data-block-id') === originalBlockId, 'post-exec re-rendered card must preserve data-block-id');
+    await sleep(400);
+    assert(calls.length === 2, `liveness repair must NEVER re-execute tool, got ${calls.length} calls`);
+  });
+
+  await runTest('Non-Gemini baseline: split-node discovery and detached card liveness work cleanly off Gemini host', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/non-gemini-baseline');
+    try {
+      document.body.innerHTML = '';
+      startDirectMonitoring();
+      const container = document.createElement('div');
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      pre.appendChild(code);
+      container.appendChild(pre);
+      document.body.appendChild(container);
+      await sleep(50);
+
+      const s1 = document.createElement('span');
+      s1.textContent = '{"type": ';
+      const s2 = document.createElement('span');
+      s2.textContent = '"function_call_start", "name": "webcodex.run_shell", "call_id": 1}\n{"type": "function_call_end", "call_id": 1}';
+      code.append(s1, s2);
+
+      await waitFor(() => container.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 3000, 'non-Gemini split-node block must render');
+      container.querySelectorAll('.function-block').forEach(c => c.remove());
+      await waitFor(() => container.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 2000, 'non-Gemini detached card must auto re-render via MutationObserver');
+      assert(container.querySelector('[data-mcp-shorthand-hint]') === null, 'non-Gemini host must never mount Gemini recovery hint');
+    } finally {
+      window.__setMockHost('gemini.google.com');
+    }
+  });
+
+  // --- Issue #22 / HLD Group 4: Case 5 notice card, >30s Stop->idle wakeup, unified malformed_protocol, mixed-call manual-only ---
+  await runTest('Case 5 Legacy: peak-load notice card outside message-content does not block auto-recovery, while body prose still blocks', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page } = await setupTrustedToolTurn('/app/hld-case5-notice-card');
+
+    const resp = document.createElement('model-response');
+    const body = document.createElement('message-content');
+    const pre = document.createElement('pre');
+    pre.textContent = '{"id":"1","tool":"webcodex.run_shell","args":{"project":"~p8","command":"pwd"}}';
+    body.appendChild(pre);
+    const noticeCard = document.createElement('div');
+    noticeCard.className = 'model-notice-card';
+    noticeCard.textContent = 'Neon目前处于用量高峰期，响应可能较慢';
+    resp.append(body, noticeCard);
+    document.body.appendChild(resp);
+
+    checkForUnprocessedFunctionCalls();
+    await waitFor(() => page.sentMessages.length >= 2, 6000, 'notice card outside message-content must not block auto-recovery');
+    assert(page.sentMessages.length === 2, `expected 1 auto-recovery send, got ${page.sentMessages.length - 1}`);
+
+    // Control: prose inside message-content must still block auto-recovery
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page: page2 } = await setupTrustedToolTurn('/app/hld-case5-prose-blocks');
+    const resp2 = document.createElement('model-response');
+    const body2 = document.createElement('message-content');
+    const prose = document.createElement('p');
+    prose.textContent = 'Here is the command I would run:';
+    const pre2 = document.createElement('pre');
+    pre2.textContent = '{"id":"1","tool":"webcodex.run_shell","args":{"project":"~p8","command":"pwd"}}';
+    body2.append(prose, pre2);
+    resp2.appendChild(body2);
+    document.body.appendChild(resp2);
+
+    checkForUnprocessedFunctionCalls();
+    await waitFor(() => resp2.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'manual hint should appear with prose');
+    await sleep(600);
+    assert(page2.sentMessages.length === 1, 'body prose must still block auto-recovery');
+  });
+
+  await runTest('Stop disappearing after >30s still wakes up recovery via observer without 30s timeout blind spot', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page } = await setupTrustedToolTurn('/app/hld-stop-over-30s-wakeup');
+
+    page.setStop(true);
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = '{"type":"function_call","call_id":"1","name":"webcodex.run_shell","arguments":{"project":"~p8","command":"pwd"}}';
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+
+    // Simulate Date.now advancing > 35s while Stop is still visible
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      checkForUnprocessedFunctionCalls();
+      await sleep(150);
+      assert(resp.querySelector('[data-mcp-shorthand-hint]') === null, 'hint must wait while Stop is visible');
+      offset = 35000;
+      await sleep(150);
+      assert(resp.querySelector('[data-mcp-shorthand-hint]') === null, 'still waiting while Stop is visible past 30s');
+
+      // Now Stop disappears after >30s
+      page.setStop(false);
+      await waitFor(() => page.sentMessages.length >= 2, 6000, 'Stop->idle observer wakeup must trigger recovery even after >30s');
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  await runTest('Unified malformed_protocol recovery handles loading/stalled broken JSONL card without executing it', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/hld-malformed-stalled-recovery');
+
+    page.setStop(true);
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "project", "value": "~p8"}',
+      '{"type": "parameter", "key": "command", "value": "echo "ok""}',
+      '{"type": "function_call_end", "call_id": 2}',
+    ].join('\n');
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+
+    await waitFor(
+      () => resp.querySelector('.function-block.function-loading pre') !== null,
+      3000,
+      'broken JSONL with valid project param must render loading card with parameter preview <pre>',
+    );
+    assert(calls.length === 1, 'broken JSONL card must NEVER execute');
+
+    page.setStop(false);
+    await waitFor(
+      () => page.sentMessages.length >= 2,
+      6000,
+      'unified recovery must auto-recover malformed_protocol loading card even when parameter preview <pre> exists',
+    );
+    await sleep(400);
+    assert(page.sentMessages.length === 2, `expected exactly 1 auto-recovery send, got ${page.sentMessages.length - 1}`);
+    assert(calls.length === 1, 'broken JSONL card must still have 0 executions after recovery');
+  });
+
+  await runTest('Mixed-call response (completed card + broken loading card) shows manual hint only, no auto-resend, no rollback', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/hld-mixed-call-manual-only');
+
+    const resp = document.createElement('model-response');
+    const goodPre = document.createElement('pre');
+    goodPre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo good"}',
+      '{"type": "function_call_end", "call_id": 2}',
+    ].join('\n');
+    const badPre = document.createElement('pre');
+    badPre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+      '{"type": "parameter", "key": "command", "value": "echo "broken""}',
+      '{"type": "function_call_end", "call_id": 3}',
+    ].join('\n');
+    resp.append(goodPre, badPre);
+    document.body.appendChild(resp);
+
+    await waitFor(() => resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 4000, 'good card must complete');
+    await waitFor(() => resp.querySelector('.function-block.function-loading') !== null, 4000, 'bad card must stay loading');
+    await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 4000, 'manual hint must appear for broken sibling card');
+    await sleep(600);
+
+    // Completed card must stay intact and not rolled back; no auto-recovery full-instructions message sent
+    assert(resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 'completed card must NOT be rolled back');
+    assert(!page.sentMessages.some(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT)), 'mixed-call response must NOT auto-resend recovery instructions');
+    assert(calls.length >= 2, 'good card execution must remain intact');
+  });
   window.__testResults = results;
   window.__testsDone = true;
 }

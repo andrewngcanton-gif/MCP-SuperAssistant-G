@@ -19,7 +19,7 @@ import {
 } from './streamObserver';
 import { streamingContentLengths } from '../parser/index';
 import { isGeminiHost } from '../provenance/geminiTurnGate';
-import { mightBeGeminiShorthandText, scanGeminiShorthandRecovery } from '../recovery/geminiShorthandRecovery';
+import { mightBeGeminiDriftText, scanGeminiShorthandRecovery } from '../recovery/geminiShorthandRecovery';
 import {
   preExistingIncompleteBlocks,
   stalledStreams,
@@ -140,8 +140,18 @@ export const processFunctionCalls = (): number => {
 // element -> textContent at which renderFunctionCall last declined it (not a tool call).
 const nonToolText = new WeakMap<Element, string>();
 
-const isGeminiShorthandText = (text: string): boolean =>
-  isGeminiHost() && mightBeGeminiShorthandText(text);
+const isGeminiDriftText = (text: string): boolean =>
+  isGeminiHost() && mightBeGeminiDriftText(text);
+
+const hasConnectedRenderedCard = (blockId: string | null): boolean => {
+  if (!blockId) return false;
+  const cached = renderedFunctionBlocks.get(blockId);
+  if (cached && cached.isConnected) return true;
+  const domCard = document.querySelector<HTMLElement>(
+    `.function-block[data-block-id="${blockId}"], .function-block[data-block-id^="${blockId}-s"]`,
+  );
+  return Boolean(domCard && domCard.isConnected);
+};
 
 /**
  * Check for unprocessed function calls in the document
@@ -173,11 +183,43 @@ export const checkForUnprocessedFunctionCalls = (): number => {
   // Process each target element
   const elements = getTargetElements();
   for (const element of elements) {
+    if (processedElements.has(element) && !element.closest('.function-block')) {
+      const existingBlockId = element.getAttribute('data-block-id');
+      if (!hasConnectedRenderedCard(existingBlockId)) {
+        // Host repaint removed the .function-block while keeping the source <pre>.
+        // Recycle UI & stream monitoring refs and re-render, NEVER clearing executionTracker,
+        // turn claims, or recovery budget (keep data-block-id so dedup stays intact).
+        if (existingBlockId) {
+          cleanupStreamMonitoring(existingBlockId);
+          const matchesBlock = (id: string): boolean =>
+            id === existingBlockId || id.startsWith(`${existingBlockId}-s`);
+          Array.from(renderedFunctionBlocks.keys())
+            .filter(matchesBlock)
+            .forEach(id => renderedFunctionBlocks.delete(id));
+          Array.from(stalledStreams)
+            .filter(matchesBlock)
+            .forEach(id => stalledStreams.delete(id));
+          if (window._stalledStreams) {
+            Array.from(window._stalledStreams)
+              .filter(matchesBlock)
+              .forEach(id => window._stalledStreams!.delete(id));
+          }
+          Array.from(streamingContentLengths.keys())
+            .filter(key => key.startsWith(`${existingBlockId}-`))
+            .forEach(key => streamingContentLengths.delete(key));
+        }
+        element.removeAttribute('data-monitored-node');
+        processedElements.delete(element);
+        nonToolText.delete(element);
+        element.style.display = '';
+      }
+    }
+
     if (!processedElements.has(element) && !element.closest('.function-block')) {
       // Ordinary code blocks never enter processedElements; skip re-parsing them until their text changes.
       const text = element.textContent ?? '';
-      const mayBeShorthand = isGeminiShorthandText(text);
-      if (nonToolText.get(element) === text && !mayBeShorthand) continue;
+      const mayBeDrift = isGeminiDriftText(text);
+      if (nonToolText.get(element) === text && !mayBeDrift) continue;
 
       const blockId =
         element.getAttribute('data-block-id') || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
@@ -187,10 +229,22 @@ export const checkForUnprocessedFunctionCalls = (): number => {
         processedCount++;
         const actualBlockId = element.getAttribute('data-block-id') || blockId;
         monitorNode(element, actualBlockId);
+        if (isGeminiHost()) {
+          const hasIncompleteCard = Array.from(
+            document.querySelectorAll<HTMLElement>(
+              `.function-block[data-block-id="${actualBlockId}"], .function-block[data-block-id^="${actualBlockId}-s"]`,
+            ),
+          ).some(
+            card =>
+              !card.classList.contains('function-complete') &&
+              (card.classList.contains('function-loading') || card.classList.contains('function-stalled')),
+          );
+          if (hasIncompleteCard) scanGeminiShorthandRecovery(element);
+        }
       } else if (!processedElements.has(element)) {
-        // Gemini-only: a bare {"tool","args"} block is never a tool call, but the current reply
-        // may need one recovery affordance. The scan itself is a no-op on every other host.
-        if (mayBeShorthand) scanGeminiShorthandRecovery(element);
+        // Gemini-only: shorthand / inline / pseudo-JSONL / malformed protocol blocks are never
+        // executed directly, but the current reply may need one recovery affordance.
+        if (mayBeDrift) scanGeminiShorthandRecovery(element);
         nonToolText.set(element, text);
       }
     }
@@ -205,7 +259,7 @@ const hasCallPattern = (text: string, allowArray = false): boolean =>
   text.includes('<function_calls>') ||
   text.includes('<invoke') ||
   (text.includes('"type"') && (text.includes('function_call') || text.includes('parameter'))) ||
-  isGeminiShorthandText(text) ||
+  isGeminiDriftText(text) ||
   (text.length < 50 && (allowArray ? /^\s*[{[]/ : /^\s*\{/).test(text));
 
 /**
@@ -241,6 +295,7 @@ export const startDirectMonitoring = (): void => {
     const streamSelJoined = streamSel.join(',');
     let shouldProcess = false;
     let potentialFunctionCall = false;
+    const checkedEnclosingTargets = new Set<Element>();
 
     for (const mutation of mutations) {
       // Per-block observers own already-monitored subtrees; the doc observer only needs
@@ -278,6 +333,40 @@ export const startDirectMonitoring = (): void => {
       } else if (mutation.type === 'characterData' && hasCallPattern(mutation.target.textContent || '', true)) {
         potentialFunctionCall = true;
         shouldProcess = true;
+      }
+
+      if (!shouldProcess && mutation.type === 'childList' && mutation.removedNodes.length > 0) {
+        const hasDetachedLiveSource = (card: Element): boolean => {
+          const src = (card as HTMLElement & { _mcpSource?: HTMLElement })._mcpSource;
+          return !!src && src.isConnected && src.hasAttribute('data-block-id');
+        };
+        for (const node of Array.from(mutation.removedNodes)) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          const removedEl = node as Element;
+          if (removedEl.classList.contains('function-block')) {
+            if (hasDetachedLiveSource(removedEl)) {
+              shouldProcess = true;
+              break;
+            }
+          } else if (
+            removedEl.querySelector('.function-block') &&
+            Array.from(removedEl.querySelectorAll('.function-block')).some(hasDetachedLiveSource)
+          ) {
+            shouldProcess = true;
+            break;
+          }
+        }
+      }
+
+      if (!shouldProcess && el && (mutation.type === 'childList' || mutation.type === 'characterData')) {
+        const enclosingTarget = el.closest(targetSelJoined);
+        if (enclosingTarget && !checkedEnclosingTargets.has(enclosingTarget)) {
+          checkedEnclosingTargets.add(enclosingTarget);
+          if (hasCallPattern(enclosingTarget.textContent || '', true)) {
+            potentialFunctionCall = true;
+            shouldProcess = true;
+          }
+        }
       }
 
       if (shouldProcess) break;

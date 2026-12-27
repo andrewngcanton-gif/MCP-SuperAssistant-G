@@ -6,6 +6,14 @@ import {
   readJsonObjectRecords,
   stripTrailingCommasOutsideStrings,
 } from './jsonRecordReader';
+import {
+  parseProtocolRecord,
+  stripLanguageTags,
+  stripLocalizedPartialPrefix,
+  stripProtocolBlockWrappers,
+} from './protocolText';
+
+export { stripLanguageTags, stripProtocolBlockWrappers };
 
 /**
  * JSON function call line types
@@ -62,38 +70,6 @@ const parseJSONLine = (line: string): JSONFunctionLine | null => {
   }
 
   return parsed as unknown as JSONFunctionLine;
-};
-
-/**
- * Strip Language tags and prefixes from a line
- * Handles various formats:
- * - Language identifiers: json, jsonl, javascript, typescript, python, etc.
- * - Copy code buttons: "Copy code", "copy", etc.
- * - Combined formats: "jsonCopy code", "javascriptcopy", etc.
- * - Markdown code fence indicators: ```json, ```javascript, etc.
- * - Multiple spaces and case variations
- */
-export const stripLanguageTags = (line: string): string => {
-  const trimmed = line.trim();
-
-  // First, strip markdown code fence markers (```)
-  let cleaned = trimmed.replace(
-    /^```\s*(javascript|typescript|markdown|csharp|kotlin|python|jsonl|bash|rust|java|scala|swift|shell|json|text|perl|yaml|toml|html|ruby|cpp|php|lua|css|sql|yml|ini|xml|ts|js|py|sh|md|cs|go|rb|c|r)?\s*/i,
-    '',
-  );
-
-  // Then strip language tags with optional "copy" or "copy code" suffix
-  // Supports: json, jsonCopy, json Copy, json copy code, jsonCopycode, jsonlCopy code, etc.
-  // IMPORTANT: Order matters! Longer language names must come first (e.g., jsonl before json)
-  cleaned = cleaned.replace(
-    /^(javascript|typescript|markdown|csharp|kotlin|python|jsonl|bash|rust|java|scala|swift|shell|json|text|perl|yaml|toml|html|ruby|cpp|php|lua|css|sql|yml|ini|xml|ts|js|py|sh|md|cs|go|rb|c|r)(\s*copy(\s*code)?)?\s*/i,
-    '',
-  );
-
-  // Strip standalone "copy" or "copy code" buttons that might remain
-  cleaned = cleaned.replace(/^[cC]opy(\s+code)?\s*/i, '');
-
-  return cleaned;
 };
 
 /**
@@ -240,13 +216,25 @@ export const analyzeJSONSegment = (
   segment: string,
 ): { functionName: string | null; callId: string | null; description: string | null; isComplete: boolean } => {
   const info = extractJSONFunctionInfo(segment);
-  let isComplete = false;
-  for (const record of readJsonObjectRecords(segment).records) {
-    if (record.parsed?.type === 'function_call_end') {
-      isComplete = true;
-      break;
+  const read = readJsonObjectRecords(segment);
+  let hasStart = false;
+  let hasEnd = false;
+  let hasInvalidRecord = read.hasUnexpectedText || read.trailingFragment !== null;
+  for (const record of read.records) {
+    const { parsed } = parseProtocolRecord(record);
+    if (!parsed || typeof parsed.type !== 'string') {
+      hasInvalidRecord = true;
+      continue;
+    }
+    if (parsed.type === 'function_call_start') {
+      hasStart = true;
+    } else if (parsed.type === 'function_call_end') {
+      hasEnd = true;
+    } else if (parsed.type !== 'parameter' && parsed.type !== 'description') {
+      hasInvalidRecord = true;
     }
   }
+  const isComplete = hasStart && hasEnd && !hasInvalidRecord;
   return { functionName: info.functionName, callId: info.callId, description: info.description, isComplete };
 };
 
@@ -334,33 +322,6 @@ const skipTopLevelJsonValue = (s: string, start: number): number => {
     i++;
   }
   return i;
-};
-
-const stripLocalizedPartialPrefix = (line: string): string => {
-  let cleaned = stripLanguageTags(line.trim());
-  if (cleaned && !cleaned.startsWith('{')) {
-    const braceIdx = cleaned.indexOf('{');
-    if (braceIdx > 0) {
-      const prefix = cleaned.slice(0, braceIdx).trim();
-      if (prefix.length <= 24 && !/[;=()\[\]"\',`]/.test(prefix)) {
-        cleaned = cleaned.slice(braceIdx);
-      }
-    }
-  }
-  return cleaned;
-};
-
-/**
- * Strip only bounded protocol block wrappers:
- * - leading known language tag / Markdown opening fence / short localized copy prefix
- * - trailing optional Markdown closing fence (```)
- * Leaves code statements, JS/TS wrappers, JSON arrays, and prose intact so
- * readJsonObjectRecords reports hasUnexpectedText = true.
- */
-export const stripProtocolBlockWrappers = (raw: string): string => {
-  let cleaned = stripLocalizedPartialPrefix(raw.trim());
-  cleaned = cleaned.replace(/\s*```\s*$/, '').trim();
-  return cleaned;
 };
 
 const classifyPartialJSONLine = (cleaned: string): 'confirmed_mcp' | 'pending' | 'not_mcp' => {
@@ -523,13 +484,16 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
   let hasConfirmedPartialStart = false;
   let hasPendingPartial = false;
 
-  // Count starts vs ends so multi-group blocks report completion correctly.
+  // Count starts vs ends and track structurally invalid records so single/multi-group
+  // blocks enforce the same completeness gate.
   let startCount = 0;
   let endCount = 0;
+  let hasInvalidRecord = false;
 
   for (const record of read.records) {
-    const parsed = record.parsed;
+    const { parsed } = parseProtocolRecord(record);
     if (!parsed || typeof parsed.type !== 'string') {
+      hasInvalidRecord = true;
       continue;
     }
 
@@ -565,6 +529,11 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
         endCount++;
         break;
       }
+
+      default: {
+        hasInvalidRecord = true;
+        break;
+      }
     }
   }
 
@@ -591,8 +560,14 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
     result.hasInvoke = state.hasFunctionStart;
     result.hasParameters = state.parameterCount > 0;
     result.hasClosingTags = state.hasFunctionEnd;
-    // Multi-group aware: complete only once every started group has been closed and no new start is streaming.
-    result.isComplete = startCount > 0 && endCount >= startCount && !hasConfirmedPartialStart;
+    // Multi-group aware: complete only once every started group has been closed,
+    // no record failed parsing after limited backslash repair, and no fragment is streaming.
+    result.isComplete =
+      startCount > 0 &&
+      endCount >= startCount &&
+      !hasConfirmedPartialStart &&
+      !hasInvalidRecord &&
+      read.trailingFragment === null;
     result.invokeName = state.functionName || undefined;
     result.textContent = state.description || undefined;
     result.partialTagDetected = hasPartialJSON;
@@ -729,14 +704,15 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
     return parameters;
   }
 
-  const read = readJsonObjectRecords(content);
+  const read = readJsonObjectRecords(stripProtocolBlockWrappers(content));
   const fallbackChunks: string[] = [];
 
-  // Pass 1: Extract from complete, parseable JSON records (including multi-line arrays/objects and bounded trailing commas)
+  // Pass 1: Extract from complete, parseable JSON records (including multi-line arrays/objects,
+  // bounded trailing commas, and limited non-standard backslash escape repair in strings).
+  // Structurally corrupted complete records are intentionally skipped so Pass 2 remains streaming-preview only.
   for (const record of read.records) {
-    const parsed = record.parsed;
+    const { parsed } = parseProtocolRecord(record);
     if (!parsed) {
-      fallbackChunks.push(record.raw);
       continue;
     }
 

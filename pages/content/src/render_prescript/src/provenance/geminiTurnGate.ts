@@ -97,6 +97,7 @@ let activeTurnCompletedSources = new Set<HTMLElement>();
 let activeTurnSawStopClear = false;
 let liveCompletedSources = new Set<HTMLElement>();
 let geminiGateDomObserver: MutationObserver | null = null;
+const idleTurnWakeupListeners = new Set<() => void>();
 let pendingRegenPreObserver: MutationObserver | null = null;
 const deferredTurnListeners = new Set<() => void>();
 let baselineUserQueryCount = 0;
@@ -572,6 +573,7 @@ const invalidateMigratedTurn = (preserveLiveStreaming = false): void => {
   submissionBaselineResponses = new WeakSet<Element>();
   clearPendingSubmissionTracking();
   autoClaims.clear();
+  idleTurnWakeupListeners.clear();
   sessionGeneration++;
   snapshotExistingDomAsHistorical(preserveLiveStreaming, prevBaseline);
 };
@@ -606,6 +608,7 @@ const syncGeminiUrl = (): void => {
       submissionBaselineResponses = new WeakSet<Element>();
       clearPendingSubmissionTracking();
       autoClaims.clear();
+      idleTurnWakeupListeners.clear();
       landingOrigin = null;
       migratedTurnOrigin = null;
       currentPath = rawNext;
@@ -655,6 +658,7 @@ const syncGeminiUrl = (): void => {
   submissionBaselineResponses = new WeakSet<Element>();
   clearPendingSubmissionTracking();
   autoClaims.clear();
+  idleTurnWakeupListeners.clear();
   landingOrigin = null;
   migratedTurnOrigin = null;
   snapshotExistingDomAsHistorical(isLandingToConcrete && !userInitiated, prevBaseline);
@@ -674,6 +678,17 @@ const ensureGeminiGateDomObserver = (): void => {
     if (!isGeminiHost()) return;
     if (armed && activeSubmissionObserved && !activeTurnSawStopClear) {
       syncActiveTurnStopCleared();
+    }
+    if (idleTurnWakeupListeners.size > 0 && !hasVisibleGeminiStopControl()) {
+      const pending = Array.from(idleTurnWakeupListeners);
+      idleTurnWakeupListeners.clear();
+      for (const listener of pending) {
+        try {
+          listener();
+        } catch {
+          // Keep observer healthy if a listener throws.
+        }
+      }
     }
     if (deferredTurnListeners.size > 0 && armed) {
       const relevant = mutations.some(
@@ -1189,6 +1204,30 @@ export const onGeminiDeferredTurnStateChange = (listener: () => void): (() => vo
   };
 };
 
+/**
+ * Subscribe to a one-shot notification when Gemini's visible Stop control disappears.
+ * Reuses the existing geminiGateDomObserver to avoid fixed polling timeouts on long turns.
+ */
+export const onGeminiTurnIdleOnce = (listener: () => void): (() => void) => {
+  if (!isBrowser() || !isGeminiHost()) return () => {};
+  ensureGeminiGateDomObserver();
+  idleTurnWakeupListeners.add(listener);
+  if (!hasVisibleGeminiStopControl()) {
+    queueMicrotask(() => {
+      if (!idleTurnWakeupListeners.has(listener) || hasVisibleGeminiStopControl()) return;
+      idleTurnWakeupListeners.delete(listener);
+      try {
+        listener();
+      } catch {
+        // Keep microtask isolated if a listener throws.
+      }
+    });
+  }
+  return () => {
+    idleTurnWakeupListeners.delete(listener);
+  };
+};
+
 export const canGeminiAutoExecute = (element: HTMLElement | null): boolean => {
   if (!isGeminiHost()) return true;
   return getGeminiTurnIdentity(element) !== null;
@@ -1286,6 +1325,7 @@ export const resetGeminiTurnGateForTests = (): void => {
   responseTurnIds = new WeakMap<Element, string>();
   blockTurnIds = new WeakMap<Element, string>();
   autoClaims.clear();
+  idleTurnWakeupListeners.clear();
   resetSpaNavigationForTests();
   lastToolResultSent = null;
   toolResultSentSequence = 0;

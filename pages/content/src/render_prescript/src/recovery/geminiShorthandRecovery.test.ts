@@ -121,7 +121,7 @@ test('parseGeminiShorthandBlock rejects prose, commas, arrays, unknown keys, non
     '{"tool": "a", "arguments": []}',
     '{"type": "tool_call", "tool": "a", "args": []}',
     '{"type": "tool_call", "tool": "a", "args": "str"}',
-    '{"type": "function_call", "tool": "a", "args": {}}',
+    '{"type": "unknown_call", "tool": "a", "args": {}}',
     '{"type": "tool_call", "id": "", "tool": "a", "args": {}}',
     '{"type": "tool_call", "id": "1", "tool": "a", "args": {}',
   ];
@@ -200,8 +200,8 @@ test('parseGeminiShorthandBlock strictly rejects invalid pseudo-JSONL drift bloc
     '{"type": "function_call", "name": "read_files"}\n{"type": "parameter", "key": "items", "value": [{"path": "a.ts"',
     // Unexpected prose
     'Calling tool:\n{"type": "function_call", "name": "read_files"}\n{"type": "parameter", "key": "project", "value": "~p1"}',
-    // Extra keys on function_call (including args)
-    '{"type": "function_call", "tool": "a", "args": {}}',
+    // Extra unknown keys on function_call
+    '{"type": "function_call", "tool": "a", "args": {}, "extra": 1}',
     '{"type": "function_call", "name": "read_files", "tool": "read_files"}',
     '{"type": "function_call", "name": "read_files", "id": "1", "call_id": "1"}',
   ];

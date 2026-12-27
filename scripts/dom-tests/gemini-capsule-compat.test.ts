@@ -3164,6 +3164,59 @@ const countOccurrences = (haystack: string, needle: string): number => {
         `[${variant}] Shorthand reply followed by a newer user-query must NOT auto-send recovery, got sent=${page.sentMessages.length}`,
       );
     });
+
+    await runTest(`[${variant}] Case 5: host peak-load notice card outside body container does not block auto-recovery, while body prose still blocks`, async () => {
+      window.__setMockPath(`/app/shorthand-case5-notice-${variant}`);
+      const page = mountVariant(variant);
+      setupGeminiAdapter();
+      initializeGeminiTurnGate();
+      await automationService.initialize();
+      await automationService.updateAutomationStateOnWindow();
+      initializeGeminiShorthandRecovery();
+      instructionsState.instructions =
+        "[SuperAssistant tools — provided by the user's browser extension]\n<system>You have real tools via MCP SuperAssistant.</system>";
+      (window as any).__mcpToolEnablement = ['webcodex.list_projects', 'webcodex.read_files'];
+
+      page.triggerUserSendViaButton('Inspect workspace');
+      page.appendUserBubble('Inspect workspace', { id: 'u_case5_0' });
+      markGeminiToolResultSent({});
+      page.appendUserBubble('<function_result call_id="1">ok</function_result>', { id: 'u_case5_1' });
+
+      const shortReply = page.appendShorthandModelResponse({
+        turnId: 'm_case5_1',
+        toolName: 'webcodex.list_projects',
+        args: {},
+      });
+      // Append a peak-load notice card inside modelResponse outside message-content / [data-model-response-turn-id].
+      // For capsule, intentionally omit role/notice/banner markers to prove [data-model-response-turn-id] scoping works orthogonally.
+      const notice = document.createElement('div');
+      if (variant !== 'capsule') {
+        notice.setAttribute('role', 'status');
+        notice.className = 'peak-load-notice-banner';
+      }
+      notice.textContent = 'Neon目前处于用量高峰期';
+      shortReply.modelResponse.appendChild(notice);
+
+      assert(
+        isGeminiShorthandOnlyResponse(shortReply.modelResponse, shortReply.pre) === true,
+        `[${variant}] Peak-load notice card must not block shorthand-only detection`,
+      );
+      scanGeminiShorthandRecovery(shortReply.pre);
+      await waitFor(
+        () => page.sentMessages.length === 2,
+        4000,
+        `[${variant}] Auto-recovery must succeed despite peak-load notice card`,
+      );
+
+      // Control: body prose inside the body container must still block auto-recovery
+      const prose = document.createElement('p');
+      prose.textContent = 'Explanation text inside body';
+      const codeBlockHost = shortReply.pre.closest('code-block, .code-block, [data-testid="code-block"]') ?? shortReply.pre; codeBlockHost.parentElement?.insertBefore(prose, codeBlockHost);
+      assert(
+        isGeminiShorthandOnlyResponse(shortReply.modelResponse, shortReply.pre) === false,
+        `[${variant}] Body prose must still block shorthand-only detection`,
+      );
+    });
   }
 
   window.__testResults = results;
