@@ -8307,6 +8307,113 @@ async function main() {
     assert(calls.length === 2, `liveness repair must NEVER re-execute tool, got ${calls.length} calls`);
   });
 
+  await runTest('Multi-card partial removal re-attaches missing base or -s1 card in segment order without re-executing (P2-1)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { calls } = await setupTrustedToolTurn('/app/hld-multi-card-partial-removal');
+
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'part-1' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 3 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'part-2' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 3 }),
+    ].join('\n');
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+
+    await waitFor(() => resp.querySelectorAll('.function-block:not(.function-loading):not(.function-stalled)').length === 2, 4000, 'both sibling cards must render');
+    await waitFor(() => calls.length === 3, 5000, 'both multi-call tools must execute once');
+    const baseId = pre.getAttribute('data-block-id')!;
+    const seg1Id = `${baseId}-s1`;
+
+    // Remove only -s1 while base card stays connected
+    const seg1Card = resp.querySelector<HTMLElement>(`.function-block[data-block-id="${seg1Id}"]`)!;
+    seg1Card.remove();
+    await waitFor(() => resp.querySelectorAll('.function-block').length === 2, 2000, 'observer must re-attach removed -s1 card');
+    const orderAfterSeg1 = Array.from(resp.querySelectorAll<HTMLElement>('.function-block')).map(c => c.getAttribute('data-block-id'));
+    assert(orderAfterSeg1[0] === baseId && orderAfterSeg1[1] === seg1Id, `expected [${baseId}, ${seg1Id}], got ${JSON.stringify(orderAfterSeg1)}`);
+
+    // Remove only base card while -s1 stays connected
+    const baseCard = resp.querySelector<HTMLElement>(`.function-block[data-block-id="${baseId}"]`)!;
+    baseCard.remove();
+    await waitFor(() => resp.querySelectorAll('.function-block').length === 2, 2000, 'observer must re-attach removed base card');
+    const orderAfterBase = Array.from(resp.querySelectorAll<HTMLElement>('.function-block')).map(c => c.getAttribute('data-block-id'));
+    assert(orderAfterBase[0] === baseId && orderAfterBase[1] === seg1Id, `expected [${baseId}, ${seg1Id}], got ${JSON.stringify(orderAfterBase)}`);
+    await sleep(300);
+    assert(calls.length === 3, `partial re-attach must NEVER re-execute tools, got ${calls.length} total calls`);
+  });
+
+  await runTest('In-flight RPC card repaint re-attaches cached card so result panel renders visibly and settles once (P2-2)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/hld-inflight-rpc-reattach');
+
+    let resolveInflight: ((value: string) => void) | null = null;
+    const token = 'INFLIGHT_REATTACH_RESULT_TOKEN';
+    const prevClient = (window as any).mcpClient;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: (name: string, args: any) => {
+        calls.push({ name, args });
+        return new Promise<string>(resolve => {
+          resolveInflight = resolve;
+        });
+      },
+    };
+
+    try {
+      const resp = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: 'inflight-test' }),
+        JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+      ].join('\n');
+      resp.appendChild(pre);
+      document.body.appendChild(resp);
+
+      await waitFor(() => calls.length === 2 && resolveInflight !== null, 5000, 'deferred RPC must start once');
+      const originalBlockId = pre.getAttribute('data-block-id')!;
+      const card = resp.querySelector<HTMLElement>(`.function-block[data-block-id="${originalBlockId}"]`)!;
+      card.remove();
+
+      await waitFor(
+        () => {
+          const restored = resp.querySelector<HTMLElement>(`.function-block[data-block-id="${originalBlockId}"]`);
+          return Boolean(restored && restored.isConnected);
+        },
+        2000,
+        'observer must restore in-flight card before RPC resolves',
+      );
+
+      resolveInflight!(token);
+
+      await waitFor(
+        () => {
+          const liveCard = resp.querySelector<HTMLElement>(`.function-block[data-block-id="${originalBlockId}"]`);
+          return Boolean(liveCard && (liveCard.querySelector('.function-result-success')?.textContent || '').includes(token));
+        },
+        4000,
+        'resolved RPC result must render visibly inside the connected restored card',
+      );
+      await waitFor(() => page.sentMessages.length >= 2, 6000, 'auto-return must settle once after in-flight re-attach');
+      await sleep(300);
+      assert(page.sentMessages.length === 2, `expected 1 auto-return send, got ${page.sentMessages.length - 1}`);
+      assert(calls.length === 2, `expected no duplicate RPC, got ${calls.length} total calls`);
+      assert(((window as any).__mcpExecPending || 0) === 0, 'exec pending queue must drain to 0');
+      assert(((window as any).__mcpAutoExecScheduled || 0) === 0, 'auto-exec scheduled count must drain to 0');
+    } finally {
+      (window as any).mcpClient = prevClient;
+    }
+  });
+
   await runTest('Non-Gemini baseline: split-node discovery and detached card liveness work cleanly off Gemini host', async () => {
     window.__setMockHost('chatgpt.com');
     window.__setMockPath('/c/non-gemini-baseline');

@@ -153,6 +153,94 @@ const hasConnectedRenderedCard = (blockId: string | null): boolean => {
   return Boolean(domCard && domCard.isConnected);
 };
 
+interface CachedCardEntry {
+  id: string;
+  card: HTMLDivElement;
+}
+
+const parseSegmentIndex = (id: string, baseBlockId: string): number | null => {
+  if (id === baseBlockId) return 0;
+  if (!id.startsWith(`${baseBlockId}-s`)) return null;
+  const suffix = id.slice(baseBlockId.length + 2);
+  if (!/^\d+$/.test(suffix)) return null;
+  return Number(suffix);
+};
+
+/**
+ * Single linear pass over renderedFunctionBlocks.
+ * Zero allocations on the common hot path when every cached card is connected;
+ * only groups cached cards by `_mcpSource` when at least one card is detached.
+ */
+const buildDetachedCardGroups = (): Map<HTMLElement, CachedCardEntry[]> | null => {
+  let detachedSources: Set<HTMLElement> | null = null;
+  for (const card of renderedFunctionBlocks.values()) {
+    if (!card.isConnected) {
+      const src = card._mcpSource;
+      if (src && src.isConnected) {
+        if (!detachedSources) detachedSources = new Set<HTMLElement>();
+        detachedSources.add(src);
+      }
+    }
+  }
+  if (!detachedSources) return null;
+
+  const groups = new Map<HTMLElement, CachedCardEntry[]>();
+  for (const [id, card] of renderedFunctionBlocks.entries()) {
+    const src = card._mcpSource;
+    if (!src || !detachedSources.has(src)) continue;
+    let list = groups.get(src);
+    if (!list) {
+      list = [];
+      groups.set(src, list);
+    }
+    list.push({ id, card });
+  }
+  return groups;
+};
+
+/**
+ * Re-attach detached cached `.function-block` card(s) belonging to `element` in segment order
+ * without disturbing connected sibling cards, in-flight RPC result panels, or execution dedup state.
+ */
+const reattachDetachedCachedCards = (
+  element: HTMLElement,
+  baseBlockId: string,
+  entries: readonly CachedCardEntry[],
+): boolean => {
+  const parent = element.parentNode;
+  if (!element.isConnected || !parent) return false;
+
+  const matching: Array<{ index: number; card: HTMLDivElement }> = [];
+  let hasDetached = false;
+  for (const entry of entries) {
+    if (entry.card._mcpSource !== element) continue;
+    const index = parseSegmentIndex(entry.id, baseBlockId);
+    if (index === null) continue;
+    matching.push({ index, card: entry.card });
+    if (!entry.card.isConnected) hasDetached = true;
+  }
+  if (!hasDetached || matching.length === 0) return false;
+
+  matching.sort((a, b) => a.index - b.index);
+  let anchor: Node = element;
+  let reattached = false;
+  for (let i = matching.length - 1; i >= 0; i--) {
+    const { card } = matching[i];
+    if (card.isConnected && card.parentNode === parent) {
+      anchor = card;
+    } else if (!card.isConnected) {
+      parent.insertBefore(card, anchor);
+      anchor = card;
+      reattached = true;
+    }
+  }
+
+  if (reattached) {
+    element.style.display = 'none';
+  }
+  return reattached;
+};
+
 /**
  * Check for unprocessed function calls in the document
  */
@@ -180,14 +268,21 @@ export const checkForUnprocessedFunctionCalls = (): number => {
     return elements;
   };
 
+  // Single-pass cache grouping only when a cached card is actually detached.
+  const detachedCardGroups = buildDetachedCardGroups();
+
   // Process each target element
   const elements = getTargetElements();
   for (const element of elements) {
     if (processedElements.has(element) && !element.closest('.function-block')) {
       const existingBlockId = element.getAttribute('data-block-id');
+      const detachedEntries = existingBlockId ? detachedCardGroups?.get(element) : undefined;
+      if (existingBlockId && detachedEntries && reattachDetachedCachedCards(element, existingBlockId, detachedEntries)) {
+        processedCount++;
+      }
       if (!hasConnectedRenderedCard(existingBlockId)) {
-        // Host repaint removed the .function-block while keeping the source <pre>.
-        // Recycle UI & stream monitoring refs and re-render, NEVER clearing executionTracker,
+        // Fallback when no cached card could be re-attached and no card is connected in DOM:
+        // recycle UI & stream monitoring refs and re-render, NEVER clearing executionTracker,
         // turn claims, or recovery budget (keep data-block-id so dedup stays intact).
         if (existingBlockId) {
           cleanupStreamMonitoring(existingBlockId);
