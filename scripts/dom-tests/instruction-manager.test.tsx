@@ -202,16 +202,64 @@ function makeFile(content: string, name: string, type = 'text/plain'): File {
   return new File([content], name, { type });
 }
 
-async function importFile(input: HTMLInputElement, file: File): Promise<void> {
+async function importFile(input: HTMLInputElement, file: File): Promise<string> {
   const dt = new DataTransfer();
   dt.items.add(file);
   input.files = dt.files;
+  const nativeValue = input.value;
+  assert(input.files !== null && input.files.length === 1, 'real FileList assigned before change');
+  assert(nativeValue === `C:\\fakepath\\${file.name}`, `native fakepath before change, got "${nativeValue}"`);
   input.dispatchEvent(new Event('change', { bubbles: true }));
+  assert(input.value === '', `file input value cleared after change, got "${input.value}"`);
+  assert(input.files !== null && input.files.length === 0, 'file input FileList cleared after change');
+  return nativeValue;
 }
 
 function mainInstructions(container: HTMLElement): string {
   const pres = [...container.querySelectorAll('pre')];
   return pres.map(p => p.textContent || '').join('\n');
+}
+
+function storedRecord(): CustomInstructionsRecord {
+  const record = chromeEnv.data[CUSTOM_INSTRUCTIONS_STORAGE_KEY] as CustomInstructionsRecord | undefined;
+  assert(record !== undefined, 'authoritative storage record exists');
+  return record!;
+}
+
+function snapshotStoredRecord(): CustomInstructionsRecord {
+  return JSON.parse(JSON.stringify(storedRecord())) as CustomInstructionsRecord;
+}
+
+interface PreservedInstructionState {
+  record: CustomInstructionsRecord;
+  broadcast: string;
+  customInstructions: string;
+  enabled: boolean;
+  activePresetId: string;
+  presets: CustomInstructionsRecord['presets'];
+}
+
+function assertPreservedInstructionState(expected: PreservedInstructionState, label: string): void {
+  const state = useUIStore.getState();
+  assert(
+    JSON.stringify(storedRecord()) === JSON.stringify(expected.record),
+    `${label}: authoritative storage record (revision/presets/enabled/active) unchanged`,
+  );
+  assert(
+    JSON.stringify(state.customInstructionPresets) === JSON.stringify(expected.presets),
+    `${label}: complete preset set unchanged`,
+  );
+  assert(state.activeCustomInstructionPresetId === expected.activePresetId, `${label}: active preset id unchanged`);
+  assert(state.preferences.customInstructions === expected.customInstructions, `${label}: active content unchanged`);
+  assert(state.preferences.customInstructionsEnabled === expected.enabled, `${label}: enabled unchanged`);
+  assert(instructionsState.instructions === expected.broadcast, `${label}: broadcast prompt unchanged`);
+}
+
+function customInstructionsToggle(container: HTMLElement): HTMLInputElement {
+  const toggles = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  const toggle = toggles.find(input => input.getAttribute('aria-label') === null);
+  assert(toggle, 'custom instructions enable checkbox exists');
+  return toggle!;
 }
 
 async function runTest(name: string, fn: () => Promise<void>): Promise<void> {
@@ -377,6 +425,151 @@ async function main(): Promise<void> {
     }
   });
 
+  await runTest('import read failure and missing body/preset fields show UI errors and preserve full authoritative state and broadcast', async () => {
+    const baselineRecord: CustomInstructionsRecord = {
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: 'p2',
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: OLD_CONTENT, updatedAt: 1 },
+        { id: 'p2', name: 'Second', content: ROUND_TRIP_CONTENT, updatedAt: 2 },
+      ],
+      revision: 7,
+      updatedAt: 70,
+    };
+    const unreadable = makeFile('would be readable', 'unreadable.md', 'text/markdown');
+    Object.defineProperty(unreadable, 'text', {
+      value: () => Promise.reject(new Error('simulated read failure')),
+    });
+    const cases = [
+      { file: unreadable, message: 'Import failed: could not read the file', label: 'read failure' },
+      {
+        file: makeFile(
+          JSON.stringify({ schemaVersion: 1, type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE, customInstructionsEnabled: false }),
+          'missing-body.json',
+          'application/json',
+        ),
+        message: 'Import failed: no custom instructions found in file',
+        label: 'missing customInstructions body',
+      },
+      {
+        file: makeFile(
+          JSON.stringify({
+            schemaVersion: 2,
+            type: CUSTOM_INSTRUCTIONS_EXPORT_TYPE,
+            customInstructionsEnabled: true,
+            presets: [{ id: 'inc', name: 'Incomplete preset' }],
+          }),
+          'missing-preset-content.json',
+          'application/json',
+        ),
+        message: 'Import failed: no custom instructions found in file',
+        label: 'missing preset content field',
+      },
+    ];
+    for (const item of cases) {
+      await resetStores(baselineRecord);
+      const mounted = await mountManager();
+      try {
+        await waitFor(() => instructionsState.instructions.includes(ROUND_TRIP_CONTENT), 3000, 'baseline broadcast');
+        const expected: PreservedInstructionState = {
+          record: baselineRecord,
+          broadcast: instructionsState.instructions,
+          customInstructions: ROUND_TRIP_CONTENT,
+          enabled: true,
+          activePresetId: 'p2',
+          presets: baselineRecord.presets,
+        };
+        // Each error must appear on a fresh component, rather than match feedback from the previous import.
+        assert(!textOf(mounted.container).includes('Import failed'), `${item.label}: no stale error before import`);
+        await importFile(mounted.input, item.file);
+        await waitFor(() => textOf(mounted.container).includes(item.message), 3000, `${item.label}: UI error`);
+        assertPreservedInstructionState(expected, item.label);
+      } finally {
+        await mounted.unmount();
+      }
+    }
+  });
+
+  await runTest('same File imported twice is processed twice with native fakepath/cleared input, and empty cancel is a no-op', async () => {
+    await resetStores();
+    const mounted = await mountManager();
+    try {
+      const file = makeFile('REPEAT\n重复内容', 'repeat.md', 'text/markdown');
+
+      const firstNativeValue = await importFile(mounted.input, file);
+      assert(firstNativeValue === 'C:\\fakepath\\repeat.md', `native fakepath first selection "${firstNativeValue}"`);
+      assert(mounted.input.value === '', 'input.value cleared after first change');
+      assert(mounted.input.files !== null && mounted.input.files.length === 0, 'FileList cleared after first change');
+      await waitFor(
+        () =>
+          useUIStore.getState().preferences.customInstructions === 'REPEAT\n重复内容' &&
+          useUIStore.getState().customInstructionPresets.length === 1,
+        3000,
+        'first import replaced initial empty default in place',
+      );
+      assert(
+        useUIStore.getState().customInstructionPresets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        'first import kept default id in place',
+      );
+      assert(useUIStore.getState().customInstructionPresets[0].name === 'repeat', 'first import derived name repeat');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === true, 'first import enabled');
+      await waitFor(() => textOf(mounted.container).includes('Imported'), 2000, 'first import feedback');
+
+      const secondNativeValue = await importFile(mounted.input, file);
+      assert(secondNativeValue === 'C:\\fakepath\\repeat.md', `native fakepath second selection "${secondNativeValue}"`);
+      assert(mounted.input.value === '', 'input.value cleared after second change');
+      assert(mounted.input.files !== null && mounted.input.files.length === 0, 'FileList cleared after second change');
+      await waitFor(
+        () => useUIStore.getState().customInstructionPresets.length === 2,
+        3000,
+        'second same-File import appended preset',
+      );
+      const presets = useUIStore.getState().customInstructionPresets;
+      assert(
+        presets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          presets[0].name === 'repeat' &&
+          presets[0].content === 'REPEAT\n重复内容',
+        'first preset retained after append',
+      );
+      assert(
+        presets[1].name === 'repeat (2)' && presets[1].content === 'REPEAT\n重复内容',
+        'second import appended disambiguated repeat (2)',
+      );
+      assert(presets[1].id !== DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, 'appended preset got a new id');
+      const activeId = useUIStore.getState().activeCustomInstructionPresetId;
+      assert(activeId === presets[1].id, 'second import activated appended preset');
+      assert(useUIStore.getState().preferences.customInstructionsEnabled === true, 'enabled remains true');
+      await waitFor(() => instructionsState.instructions.includes('REPEAT\n重复内容'), 3000, 'broadcast after two imports');
+
+      const storedAfterSecond = snapshotStoredRecord();
+      assert(storedAfterSecond.revision === 2, `two real writes reached authoritative storage, revision ${storedAfterSecond.revision}`);
+      const expected: PreservedInstructionState = {
+        record: storedAfterSecond,
+        broadcast: instructionsState.instructions,
+        customInstructions: 'REPEAT\n重复内容',
+        enabled: true,
+        activePresetId: activeId,
+        presets: JSON.parse(JSON.stringify(presets)) as CustomInstructionsRecord['presets'],
+      };
+
+      mounted.input.value = '';
+      mounted.input.files = new DataTransfer().files;
+      assert(mounted.input.files !== null && mounted.input.files.length === 0, 'empty FileList simulates cancelled picker');
+      const select = mounted.container.querySelector('select') as HTMLSelectElement;
+      assert(select.value === activeId, 'select points to active appended preset before cancel');
+      mounted.input.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(250);
+
+      assertPreservedInstructionState(expected, 'empty cancel');
+      assert(select.value === activeId, 'selection control unchanged after cancel');
+      assert(customInstructionsToggle(mounted.container).checked === true, 'enabled switch unchanged after cancel');
+      assert(!textOf(mounted.container).includes('Import failed'), 'cancelled picker shows no failure feedback');
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
   await runTest('Export Current, Export All, and v2 Bundle inline Merge vs Replace All', async () => {
     await resetStores({
       schemaVersion: 2,
@@ -396,8 +589,15 @@ async function main(): Promise<void> {
     try {
       let lastBlob: Blob | null = null;
       let lastDownload = '';
-      URL.createObjectURL = (value: Blob | MediaSource) => { lastBlob = value as Blob; return 'blob:test'; };
-      URL.revokeObjectURL = () => {};
+      const createdUrls: string[] = [];
+      const revokedUrls: string[] = [];
+      URL.createObjectURL = (value: Blob | MediaSource) => {
+        lastBlob = value as Blob;
+        const url = `blob:test-export-${createdUrls.length + 1}`;
+        createdUrls.push(url);
+        return url;
+      };
+      URL.revokeObjectURL = (url: string) => { revokedUrls.push(url); };
       HTMLAnchorElement.prototype.click = function () { lastDownload = this.download; };
 
       // Export Current (v1 compatible)
@@ -442,6 +642,331 @@ async function main(): Promise<void> {
       await waitFor(() => useUIStore.getState().customInstructionPresets.length === 2, 3000, 'replaced with 2 presets');
       assert(useUIStore.getState().preferences.customInstructions === 'INC_1', 'replace activated inc-1');
       assert(useUIStore.getState().preferences.customInstructionsEnabled === false, 'replace restored enabled=false');
+
+      await waitFor(() => revokedUrls.length === 2, 3000, 'both production export URLs revoked');
+      assert(createdUrls.length === 2 && createdUrls[0] !== createdUrls[1], 'two unique export object URLs created');
+      assert(revokedUrls.filter(url => url === createdUrls[0]).length === 1, 'first export URL revoked exactly once');
+      assert(revokedUrls.filter(url => url === createdUrls[1]).length === 1, 'second export URL revoked exactly once');
+      await sleep(250);
+      assert(revokedUrls.length === 2, 'no extra export URL revocations');
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      HTMLAnchorElement.prototype.click = originalClick;
+      await mounted.unmount();
+    }
+  });
+
+  await runTest('Export Current real Blob revokes URL once and v1 re-import appends with add-single semantics', async () => {
+    const initialRecord: CustomInstructionsRecord = {
+      schemaVersion: 2,
+      customInstructionsEnabled: true,
+      activePresetId: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: '中文预设', content: ROUND_TRIP_CONTENT, updatedAt: 1 },
+      ],
+      revision: 4,
+      updatedAt: 4,
+    };
+    await resetStores(initialRecord);
+    const mounted = await mountManager();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalClick = HTMLAnchorElement.prototype.click;
+    try {
+      await waitFor(() => instructionsState.instructions.includes(ROUND_TRIP_CONTENT), 3000, 'baseline broadcast');
+
+      let capturedBlob: Blob | null = null;
+      const createdUrls: string[] = [];
+      const revokedUrls: string[] = [];
+      let downloadName = '';
+      let downloadHref = '';
+      URL.createObjectURL = (value: Blob | MediaSource) => {
+        capturedBlob = value as Blob;
+        const url = 'blob:instruction-current-export';
+        createdUrls.push(url);
+        return url;
+      };
+      URL.revokeObjectURL = (url: string) => { revokedUrls.push(url); };
+      HTMLAnchorElement.prototype.click = function () {
+        downloadName = this.download;
+        downloadHref = this.getAttribute('href') || '';
+      };
+
+      const exportStartedAt = Date.now();
+      buttonByText(mounted.container, 'Export Current').click();
+      await waitFor(() => capturedBlob !== null, 2000, 'real Export Current Blob');
+      const exportFinishedAt = Date.now();
+      assert(downloadName === CUSTOM_INSTRUCTIONS_EXPORT_FILE_NAME, `single filename ${downloadName}`);
+      assert(downloadHref === 'blob:instruction-current-export', `anchor href ${downloadHref}`);
+      assert(createdUrls.length === 1 && createdUrls[0] === downloadHref, 'one created URL matches anchor href');
+      assert(capturedBlob!.type === 'application/json', `Blob type ${capturedBlob!.type}`);
+      assert(capturedBlob!.size > 0, 'captured real Blob has bytes');
+
+      const exported = JSON.parse(await capturedBlob!.text());
+      assert(exported.schemaVersion === 1, 'v1 schemaVersion');
+      assert(exported.type === CUSTOM_INSTRUCTIONS_EXPORT_TYPE, 'v1 export type marker');
+      assert(exported.name === '中文预设', `exported name ${exported.name}`);
+      assert(exported.customInstructions === ROUND_TRIP_CONTENT, 'exact CJK/newline/quote content in export');
+      assert(exported.customInstructionsEnabled === true, 'enabled exported as true');
+      const exportedAtMs = Date.parse(exported.exportedAt);
+      assert(typeof exported.exportedAt === 'string' && !Number.isNaN(exportedAtMs), 'exportedAt is valid ISO time');
+      assert(new Date(exportedAtMs).toISOString() === exported.exportedAt, 'exportedAt round-trips as ISO string');
+      assert(exportedAtMs >= exportStartedAt - 1000 && exportedAtMs <= exportFinishedAt + 1000, 'exportedAt near export time');
+      await waitFor(() => textOf(mounted.container).includes('Exported'), 2000, 'export feedback');
+
+      await waitFor(() => revokedUrls.length === 1, 3000, 'production timer revokes Export Current URL');
+      assert(revokedUrls[0] === 'blob:instruction-current-export', 'same created URL revoked');
+      await sleep(250);
+      assert(createdUrls.length === 1 && revokedUrls.length === 1, 'Export Current URL revoked exactly once');
+
+      const toggle = customInstructionsToggle(mounted.container);
+      assert(toggle.checked === true, 'enabled switch starts checked');
+      toggle.click();
+      await waitFor(
+        () => useUIStore.getState().preferences.customInstructionsEnabled === false,
+        3000,
+        'disabled before v1 re-import',
+      );
+      await waitFor(
+        () => !instructionsState.instructions.includes(ROUND_TRIP_CONTENT),
+        3000,
+        'disabled content leaves broadcast',
+      );
+
+      const roundTripFile = new File([capturedBlob!], 'round-trip-v1.json', { type: capturedBlob!.type });
+      await importFile(mounted.input, roundTripFile);
+      await waitFor(
+        () => useUIStore.getState().customInstructionPresets.length === 2,
+        3000,
+        'v1 export re-import appended via add-single',
+      );
+      const afterImport = useUIStore.getState();
+      assert(afterImport.customInstructionPresets.length === 2, 'non-empty state appended instead of replaced');
+      assert(
+        afterImport.customInstructionPresets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          afterImport.customInstructionPresets[0].name === '中文预设' &&
+          afterImport.customInstructionPresets[0].content === ROUND_TRIP_CONTENT,
+        'original preset retained',
+      );
+      const appended = afterImport.customInstructionPresets[1];
+      assert(appended.id !== DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, 'appended preset got new id');
+      assert(appended.name === '中文预设 (2)', `disambiguated appended name ${appended.name}`);
+      assert(appended.content === ROUND_TRIP_CONTENT, 're-imported content matches exact exported text');
+      assert(afterImport.activeCustomInstructionPresetId === appended.id, 'appended preset became active');
+      assert(afterImport.preferences.customInstructions === ROUND_TRIP_CONTENT, 'active prompt is exact content');
+      assert(afterImport.preferences.customInstructionsEnabled === true, 'v1 enabled=true restored global enabled');
+      await waitFor(
+        () => instructionsState.instructions.includes(ROUND_TRIP_CONTENT),
+        3000,
+        're-imported content reaches broadcast',
+      );
+
+      const stored = storedRecord();
+      assert(stored.revision === 6, `authoritative revision advanced through toggle and import, got ${stored.revision}`);
+      assert(stored.activePresetId === appended.id, 'authoritative activePresetId is appended preset');
+      assert(stored.customInstructionsEnabled === true, 'authoritative enabled is true');
+      assert(stored.presets.length === 2 && stored.presets[1].content === ROUND_TRIP_CONTENT, 'authoritative storage has both presets');
+      assert(stored.presets[0].content === ROUND_TRIP_CONTENT, 'authoritative storage retained first preset content');
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      HTMLAnchorElement.prototype.click = originalClick;
+      await mounted.unmount();
+    }
+  });
+
+  await runTest('Export All real v2 Blob round-trips through Merge and Replace All restoring presets, active selection and enabled switch', async () => {
+    const originalRecord: CustomInstructionsRecord = {
+      schemaVersion: 2,
+      customInstructionsEnabled: false,
+      activePresetId: 'p2',
+      presets: [
+        { id: DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID, name: 'Default', content: ROUND_TRIP_CONTENT, updatedAt: 1 },
+        { id: 'p2', name: 'Second', content: OLD_CONTENT, updatedAt: 2 },
+      ],
+      revision: 3,
+      updatedAt: 3,
+    };
+    await resetStores(originalRecord);
+    const mounted = await mountManager();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalClick = HTMLAnchorElement.prototype.click;
+    try {
+      await waitFor(
+        () => useUIStore.getState().preferences.customInstructions === OLD_CONTENT,
+        3000,
+        'initial active p2 content loaded',
+      );
+
+      let capturedBundleBlob: Blob | null = null;
+      const createdUrls: string[] = [];
+      const revokedUrls: string[] = [];
+      let downloadName = '';
+      let downloadHref = '';
+      URL.createObjectURL = (value: Blob | MediaSource) => {
+        capturedBundleBlob = value as Blob;
+        const url = 'blob:instruction-bundle-export';
+        createdUrls.push(url);
+        return url;
+      };
+      URL.revokeObjectURL = (url: string) => { revokedUrls.push(url); };
+      HTMLAnchorElement.prototype.click = function () {
+        downloadName = this.download;
+        downloadHref = this.getAttribute('href') || '';
+      };
+
+      buttonByText(mounted.container, 'Export All').click();
+      await waitFor(() => capturedBundleBlob !== null, 2000, 'real Export All Blob');
+      assert(downloadName === CUSTOM_INSTRUCTIONS_BUNDLE_EXPORT_FILE_NAME, `bundle filename ${downloadName}`);
+      assert(downloadHref === 'blob:instruction-bundle-export', `bundle anchor href ${downloadHref}`);
+      assert(createdUrls.length === 1 && createdUrls[0] === downloadHref, 'one created bundle URL matches anchor href');
+      assert(capturedBundleBlob!.type === 'application/json', `bundle Blob type ${capturedBundleBlob!.type}`);
+      assert(capturedBundleBlob!.size > 0, 'captured real bundle Blob has bytes');
+
+      const parsedBundle = JSON.parse(await capturedBundleBlob!.text());
+      assert(parsedBundle.schemaVersion === 2, 'v2 bundle schemaVersion');
+      assert(parsedBundle.type === CUSTOM_INSTRUCTIONS_EXPORT_TYPE, 'v2 bundle export type marker');
+      assert(parsedBundle.customInstructionsEnabled === false, 'bundle captured enabled=false');
+      assert(parsedBundle.activePresetId === 'p2', `bundle captured active p2, got ${parsedBundle.activePresetId}`);
+      assert(Array.isArray(parsedBundle.presets) && parsedBundle.presets.length === 2, 'bundle captured two presets');
+      assert(
+        parsedBundle.presets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          parsedBundle.presets[0].name === 'Default' &&
+          parsedBundle.presets[0].content === ROUND_TRIP_CONTENT &&
+          parsedBundle.presets[0].updatedAt === 1,
+        'bundle captured Default preset exactly',
+      );
+      assert(
+        parsedBundle.presets[1].id === 'p2' &&
+          parsedBundle.presets[1].name === 'Second' &&
+          parsedBundle.presets[1].content === OLD_CONTENT &&
+          parsedBundle.presets[1].updatedAt === 2,
+        'bundle captured Second preset exactly',
+      );
+      const bundleExportedAt = Date.parse(parsedBundle.exportedAt);
+      assert(typeof parsedBundle.exportedAt === 'string' && !Number.isNaN(bundleExportedAt), 'bundle exportedAt valid');
+
+      await waitFor(() => revokedUrls.length === 1, 3000, 'production timer revokes Export All URL');
+      assert(revokedUrls[0] === downloadHref, 'same created bundle URL revoked');
+      await sleep(250);
+      assert(createdUrls.length === 1 && revokedUrls.length === 1, 'Export All URL revoked exactly once');
+
+      // Mutate local state via real UI: delete active p2, then switch enabled on.
+      buttonByAria(mounted.container, 'Delete preset').click();
+      await waitFor(() => textOf(mounted.container).includes('Delete "Second"?'), 2000, 'delete Second confirm');
+      buttonByText(mounted.container, 'Delete').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.length === 1, 3000, 'Second deleted');
+      assert(
+        useUIStore.getState().activeCustomInstructionPresetId === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        'local active fell back to Default',
+      );
+      assert(useUIStore.getState().preferences.customInstructions === ROUND_TRIP_CONTENT, 'local active content is Default');
+      const toggle = customInstructionsToggle(mounted.container);
+      assert(toggle.checked === false, 'enabled switch starts unchecked from original false');
+      toggle.click();
+      await waitFor(
+        () => useUIStore.getState().preferences.customInstructionsEnabled === true,
+        3000,
+        'local enabled switched on',
+      );
+      await waitFor(() => instructionsState.instructions.includes(ROUND_TRIP_CONTENT), 3000, 'local Default broadcast');
+
+      const makeBundleFile = () => new File([capturedBundleBlob!], downloadName, { type: capturedBundleBlob!.type });
+
+      // Merge the actual exported v2 Blob: single remaining local Default is an exact duplicate; Second is appended.
+      await importFile(mounted.input, makeBundleFile());
+      await waitFor(() => textOf(mounted.container).includes('Found 2 presets:'), 2000, 'bundle confirm bar for Merge');
+      buttonByText(mounted.container, 'Merge').click();
+      await waitFor(() => useUIStore.getState().customInstructionPresets.length === 2, 3000, 'Merge restored missing Second');
+      const merged = useUIStore.getState();
+      assert(
+        merged.customInstructionPresets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          merged.customInstructionPresets[0].name === 'Default' &&
+          merged.customInstructionPresets[0].content === ROUND_TRIP_CONTENT,
+        'Merge kept local Default preset',
+      );
+      assert(
+        merged.customInstructionPresets[1].name === 'Second' && merged.customInstructionPresets[1].content === OLD_CONTENT,
+        'Merge appended Second from exported bundle',
+      );
+      assert(
+        merged.activeCustomInstructionPresetId === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID,
+        'Merge kept local active Default',
+      );
+      assert(merged.preferences.customInstructions === ROUND_TRIP_CONTENT, 'Merge kept local active content');
+      assert(merged.preferences.customInstructionsEnabled === true, 'Merge kept local enabled=true');
+      await waitFor(
+        () =>
+          instructionsState.instructions.includes(ROUND_TRIP_CONTENT) &&
+          !instructionsState.instructions.includes(OLD_CONTENT),
+        3000,
+        'Merge broadcast follows kept active Default only',
+      );
+
+      // Replace All with the same real exported v2 Blob restores the complete original snapshot.
+      await importFile(mounted.input, makeBundleFile());
+      await waitFor(() => textOf(mounted.container).includes('Found 2 presets:'), 2000, 'bundle confirm bar for Replace All');
+      buttonByText(mounted.container, 'Replace All').click();
+      await waitFor(
+        () => useUIStore.getState().activeCustomInstructionPresetId === 'p2' &&
+          useUIStore.getState().customInstructionPresets.length === 2,
+        3000,
+        'Replace All restored active p2',
+      );
+      const restored = useUIStore.getState();
+      const restoredPresets = restored.customInstructionPresets;
+      assert(restoredPresets.length === 2, 'Replace All restored exactly two presets');
+      assert(
+        restoredPresets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          restoredPresets[0].name === 'Default' &&
+          restoredPresets[0].content === ROUND_TRIP_CONTENT &&
+          restoredPresets[0].updatedAt === 1,
+        'Replace All restored Default preset id/name/content/updatedAt',
+      );
+      assert(
+        restoredPresets[1].id === 'p2' &&
+          restoredPresets[1].name === 'Second' &&
+          restoredPresets[1].content === OLD_CONTENT &&
+          restoredPresets[1].updatedAt === 2,
+        'Replace All restored Second preset id/name/content/updatedAt',
+      );
+      assert(restored.activeCustomInstructionPresetId === 'p2', 'Replace All restored active selection p2');
+      assert(restored.preferences.customInstructions === OLD_CONTENT, 'Replace All restored active content OLD_CONTENT');
+      assert(restored.preferences.customInstructionsEnabled === false, 'Replace All restored enabled=false');
+      assert(
+        (mounted.container.querySelector('select') as HTMLSelectElement).value === 'p2',
+        'select control shows restored active p2',
+      );
+      assert(customInstructionsToggle(mounted.container).checked === false, 'enabled switch shows restored false');
+      await waitFor(
+        () =>
+          !instructionsState.instructions.includes(OLD_CONTENT) &&
+          !instructionsState.instructions.includes(ROUND_TRIP_CONTENT),
+        3000,
+        'disabled restored presets stay out of broadcast',
+      );
+
+      const stored = storedRecord();
+      assert(stored.activePresetId === 'p2', 'authoritative activePresetId restored to p2');
+      assert(stored.customInstructionsEnabled === false, 'authoritative enabled restored to false');
+      assert(stored.presets.length === 2, 'authoritative storage restored two presets');
+      assert(
+        stored.presets[0].id === DEFAULT_CUSTOM_INSTRUCTION_PRESET_ID &&
+          stored.presets[0].name === 'Default' &&
+          stored.presets[0].content === ROUND_TRIP_CONTENT &&
+          stored.presets[0].updatedAt === 1,
+        'authoritative storage restored Default preset',
+      );
+      assert(
+        stored.presets[1].id === 'p2' &&
+          stored.presets[1].name === 'Second' &&
+          stored.presets[1].content === OLD_CONTENT &&
+          stored.presets[1].updatedAt === 2,
+        'authoritative storage restored Second preset',
+      );
+      assert(stored.revision > originalRecord.revision, 'authoritative revision advanced across local edits and imports');
     } finally {
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;
