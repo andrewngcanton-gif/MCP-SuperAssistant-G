@@ -603,6 +603,124 @@ async function main() {
     }
   });
 
+  await runTest('ChatGPT: P1-C auto-execute aborts on profile/revision switch and forwards expected identity', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/p1c-identity-chatgpt');
+    const page = mountChatGptPage();
+    resetChatGptTurnGateForTests();
+    initializeChatGptTurnGate();
+
+    const adapter = new ChatGPTAdapter();
+    const noop = () => {};
+    (adapter as any).context = {
+      logger: { debug: noop, info: noop, warn: noop, error: noop },
+      eventBus: { emit: noop, on: noop, off: noop },
+      stores: { ui: useUIStore.getState(), tool: useToolStore.getState() },
+    };
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0.25,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+      catalogListVerified: true,
+      enablementLoadedOk: true,
+      isRefreshingCatalog: false,
+      isLoadingEnablement: false,
+    }));
+    useAdapterStore.setState(state => ({
+      ...state,
+      activeAdapterName: adapter.name,
+      lastAdapterError: null,
+      getActiveAdapter: () => ({ plugin: adapter, instance: adapter, status: 'active' }),
+    }) as any);
+    await automationService.initialize();
+
+    const origCallTool = mcpClient.callTool.bind(mcpClient);
+    const calls: Array<{ name: string; args: any; options: any }> = [];
+    (mcpClient as any).callTool = async (name: string, args: any, options?: any) => {
+      calls.push({ name, args, options });
+      return { content: [{ type: 'text', text: 'ok' }] };
+    };
+    (window as any).mcpClient = mcpClient;
+    try {
+      // Scenario 1: profile switches during autoExecuteDelay -> abort (0 calls, 0 auto-send)
+      useConnectionStore.setState(state => ({
+        ...state,
+        status: 'connected',
+        activeProfileId: 'prof-a',
+        activeRevision: 1,
+      }));
+      const preSwitch = document.createElement('pre');
+      preSwitch.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 9911 }),
+        JSON.stringify({ type: 'parameter', key: 'cmd', value: 'echo a' }),
+        JSON.stringify({ type: 'function_call_end', call_id: 9911 }),
+      ].join('\n');
+      page.main.appendChild(preSwitch);
+      assert(renderFunctionCall(preSwitch, { current: false }) === true, 'Scenario 1 card must render');
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      useConnectionStore.setState(state => ({
+        ...state,
+        status: 'connected',
+        activeProfileId: 'prof-b',
+        activeRevision: 2,
+      }));
+      await waitFor(
+        () => (window as any).__mcpAutoExecScheduled === 0 && (window as any).__mcpExecPending === 0,
+        3000,
+        'Scenario 1 auto-exec timer and queue should drain',
+      );
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert(calls.length === 0, `Scenario 1 expected 0 callTool calls after switch, got ${calls.length}`);
+      assert(page.sentMessages.length === 0, `Scenario 1 expected 0 auto-send messages, got ${page.sentMessages.length}`);
+
+      // Scenario 2: no profile switch -> callTool receives expectedProfileId & expectedRevision
+      useConnectionStore.setState(state => ({
+        ...state,
+        status: 'connected',
+        activeProfileId: 'prof-c',
+        activeRevision: 3,
+      }));
+      const preSame = document.createElement('pre');
+      preSame.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 9912 }),
+        JSON.stringify({ type: 'parameter', key: 'cmd', value: 'echo b' }),
+        JSON.stringify({ type: 'function_call_end', call_id: 9912 }),
+      ].join('\n');
+      page.main.appendChild(preSame);
+      assert(renderFunctionCall(preSame, { current: false }) === true, 'Scenario 2 card must render');
+
+      await waitFor(() => calls.length === 1, 6000, 'Scenario 2 callTool should execute once');
+      assert(
+        calls[0].args?.cmd === 'echo b',
+        `Scenario 2 expected cmd "echo b", got ${JSON.stringify(calls[0].args)}`,
+      );
+      assert(
+        calls[0].options?.expectedProfileId === 'prof-c' && calls[0].options?.expectedRevision === 3,
+        `Scenario 2 expected { expectedProfileId: 'prof-c', expectedRevision: 3 }, got ${JSON.stringify(calls[0].options)}`,
+      );
+    } finally {
+      (mcpClient as any).callTool = origCallTool;
+      useConnectionStore.setState(state => ({
+        ...state,
+        activeProfileId: null,
+        activeRevision: null,
+      }));
+    }
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

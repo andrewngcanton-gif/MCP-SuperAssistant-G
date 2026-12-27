@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import { eventBus } from '../events';
 import type { ConnectionStatus, ServerConfig } from '../types/stores';
+import type { LatchedConnectionError, McpProfilesSummary, RedactedMcpServerProfile } from '@extension/shared';
 import { createLogger } from '@extension/shared/lib/logger';
 
 
@@ -14,10 +15,16 @@ export interface ConnectionState {
   connectionAttempts: number;
   error: string | null;
   isReconnecting: boolean;
+  profiles: RedactedMcpServerProfile[];
+  activeProfileId: string | null;
+  activeRevision: number | null;
+  latchedError: LatchedConnectionError | null;
 
   // Actions
   setStatus: (status: ConnectionStatus) => void;
   setServerConfig: (config: Partial<ServerConfig>) => void;
+  setProfilesSummary: (summary: McpProfilesSummary) => void;
+  setActiveIdentity: (activeProfileId?: string, activeRevision?: number, latchedError?: LatchedConnectionError | null) => void;
   setLastError: (error: string | null) => void;
   incrementAttempts: () => void;
   resetAttempts: () => void;
@@ -35,13 +42,30 @@ const defaultServerConfig: ServerConfig = {
   retryDelay: 2000, // ms
 };
 
-const initialState: Omit<ConnectionState, 'setStatus' | 'setServerConfig' | 'setLastError' | 'incrementAttempts' | 'resetAttempts' | 'setConnected' | 'setDisconnected' | 'startReconnecting' | 'stopReconnecting'> = {
+const initialState: Omit<
+  ConnectionState,
+  | 'setStatus'
+  | 'setServerConfig'
+  | 'setProfilesSummary'
+  | 'setActiveIdentity'
+  | 'setLastError'
+  | 'incrementAttempts'
+  | 'resetAttempts'
+  | 'setConnected'
+  | 'setDisconnected'
+  | 'startReconnecting'
+  | 'stopReconnecting'
+> = {
   status: 'disconnected',
   serverConfig: defaultServerConfig,
   lastConnectedAt: null,
   connectionAttempts: 0,
   error: null,
   isReconnecting: false,
+  profiles: [],
+  activeProfileId: null,
+  activeRevision: null,
+  latchedError: null,
 };
 
 export const useConnectionStore = create<ConnectionState>()(
@@ -61,6 +85,33 @@ export const useConnectionStore = create<ConnectionState>()(
           serverConfig: { ...state.serverConfig, ...config }
         }));
         logger.debug('[ConnectionStore] Server config updated:', get().serverConfig);
+      },
+
+      setProfilesSummary: (summary: McpProfilesSummary) => {
+        const active = summary.profiles.find(p => p.id === summary.activeProfileId);
+        set(state => ({
+          profiles: summary.profiles,
+          activeProfileId: summary.activeProfileId,
+          activeRevision: summary.activeRevision,
+          latchedError: summary.latchedError ?? null,
+          ...(active
+            ? {
+                serverConfig: {
+                  ...state.serverConfig,
+                  uri: active.uri,
+                  connectionType: active.transportType,
+                },
+              }
+            : {}),
+        }));
+      },
+
+      setActiveIdentity: (activeProfileId?: string, activeRevision?: number, latchedError?: LatchedConnectionError | null) => {
+        set(state => ({
+          activeProfileId: activeProfileId ?? state.activeProfileId,
+          activeRevision: activeRevision ?? state.activeRevision,
+          latchedError: latchedError !== undefined ? latchedError : state.latchedError,
+        }));
       },
 
       setLastError: (error: string | null) => {
@@ -96,13 +147,15 @@ export const useConnectionStore = create<ConnectionState>()(
       },
 
       setDisconnected: (error?: string) => {
-        set(state => ({
-          status: error ? 'error' : 'disconnected',
-          error: error || state.error, // Keep existing error if no new one provided
-          isReconnecting: false, // Ensure reconnecting is false when explicitly disconnected
-        }));
-        logger.debug(`Disconnected. ${error ? 'Error: ' + error : ''}`);
-        eventBus.emit('connection:status-changed', { status: get().status, error: error || get().error || undefined });
+        const nextStatus = error ? 'error' : 'disconnected';
+        const nextError = error ? error : null;
+        set({
+          status: nextStatus,
+          error: nextError,
+          isReconnecting: false,
+        });
+        logger.debug(`Disconnected. ${nextError ? 'Error: ' + nextError : ''}`);
+        eventBus.emit('connection:status-changed', { status: nextStatus, error: nextError ?? undefined });
       },
 
       startReconnecting: () => {

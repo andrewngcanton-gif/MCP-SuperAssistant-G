@@ -8,6 +8,7 @@ import { PluginRegistry } from './PluginRegistry.js';
 import { SSEPlugin } from '../plugins/sse/SSEPlugin.js';
 import { WebSocketPlugin } from '../plugins/websocket/WebSocketPlugin.js';
 import { StreamableHttpPlugin } from '../plugins/streamable-http/StreamableHttpPlugin.js';
+import { extractHttpStatus, sanitizeMcpLogError } from '../plugins/errorHelpers.js';
 import type { ClientConfig, ConnectionRequest } from '../types/config.js';
 import { DEFAULT_CLIENT_CONFIG } from '../types/config.js';
 import type { TransportType, ITransportPlugin, PluginConfig } from '../types/plugin.js';
@@ -25,6 +26,8 @@ export class McpClient extends EventEmitter<AllEvents> {
   private client: Client | null = null;
   private activePlugin: ITransportPlugin | null = null;
   private activeTransport: Transport | null = null;
+  private activeConnectionKey: string | null = null;
+  private activeUri: string | null = null;
   private isConnectedFlag: boolean = false;
   private connectionPromise: Promise<void> | null = null;
   private inflightToolCalls = 0;
@@ -61,7 +64,7 @@ export class McpClient extends EventEmitter<AllEvents> {
       this.emit('registry:plugins-loaded', data);
     });
 
-    logger.debug('[McpClient] Initialized with config:', this.config);
+    logger.debug('[McpClient] Initialized');
     this.emit('client:initialized', { config: this.config });
   }
 
@@ -94,33 +97,48 @@ export class McpClient extends EventEmitter<AllEvents> {
     logger.debug('[McpClient] Manual plugin registration completed');
   }
 
+  private resolveConnectionKey(request: ConnectionRequest): string {
+    return request.connectionKey ?? `${request.type}::${request.uri}`;
+  }
+
   async connect(request: ConnectionRequest): Promise<void> {
-    // If same connection type and already connected, skip
-    if (this.isConnectedFlag && this.activePlugin?.metadata.transportType === request.type) {
-      logger.debug(`Already connected via ${request.type}, skipping`);
+    const requestedKey = this.resolveConnectionKey(request);
+
+    // Skip only when already connected with the exact same transport AND connectionKey (profileId + revision)
+    if (
+      this.isConnectedFlag &&
+      this.activePlugin?.metadata.transportType === request.type &&
+      this.activeConnectionKey === requestedKey
+    ) {
+      logger.debug(`Already connected via ${request.type} (${requestedKey}), skipping`);
       return;
     }
 
-    // If there's a connection in progress, wait for it but check if it's for the same URI
+    // If there's a connection in progress, wait for it and check identity match
     if (this.connectionPromise) {
       logger.debug('[McpClient] Connection already in progress, waiting...');
       try {
         await this.connectionPromise;
-        // Check if the completed connection is what we wanted
-        if (this.isConnectedFlag && this.activePlugin?.metadata.transportType === request.type) {
+        if (
+          this.isConnectedFlag &&
+          this.activePlugin?.metadata.transportType === request.type &&
+          this.activeConnectionKey === requestedKey
+        ) {
           logger.debug('[McpClient] Existing connection matches request');
           return;
         }
       } catch (error) {
         logger.debug('[McpClient] Previous connection failed, starting new one');
-        // Clear the failed promise to allow new connection
         this.connectionPromise = null;
       }
     }
 
-    // Disconnect from current connection if switching types
-    if (this.isConnectedFlag && this.activePlugin?.metadata.transportType !== request.type) {
-      logger.debug(`Switching from ${this.activePlugin?.metadata.transportType} to ${request.type}`);
+    // Disconnect from current connection if switching transport type or connection identity
+    if (
+      this.isConnectedFlag &&
+      (this.activePlugin?.metadata.transportType !== request.type || this.activeConnectionKey !== requestedKey)
+    ) {
+      logger.debug(`Switching connection from ${this.activeConnectionKey} to ${requestedKey}`);
       await this.disconnect();
     }
 
@@ -134,7 +152,8 @@ export class McpClient extends EventEmitter<AllEvents> {
   }
 
   private async performConnection(request: ConnectionRequest): Promise<void> {
-    const { uri, type, config: pluginConfig } = request;
+    const { uri, type, headers, config: pluginConfig } = request;
+    const requestedKey = this.resolveConnectionKey(request);
 
     try {
       logger.debug(`Connecting to ${uri} via ${type}`);
@@ -158,8 +177,8 @@ export class McpClient extends EventEmitter<AllEvents> {
         throw new Error(`Plugin ${type} does not support URI: ${uri}`);
       }
 
-      // Get transport from plugin (plugin creates but doesn't connect)
-      const transport = await plugin.connect(uri);
+      // Pass per-connection headers only to plugin.connect; never cache in PluginConfig or PluginRegistry
+      const transport = await plugin.connect(uri, headers ? { headers } : undefined);
 
       // Set up disconnection callback for WebSocket plugin
       if (type === 'websocket' && 'setDisconnectionCallback' in plugin) {
@@ -217,6 +236,8 @@ export class McpClient extends EventEmitter<AllEvents> {
       // Store connection state
       this.activePlugin = plugin;
       this.activeTransport = transport;
+      this.activeConnectionKey = requestedKey;
+      this.activeUri = uri;
       this.isConnectedFlag = true;
 
       // Clear cache on new connection
@@ -230,28 +251,34 @@ export class McpClient extends EventEmitter<AllEvents> {
         error: undefined,
       });
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      logger.error(`Connection failed:`, error);
+      const httpStatus = extractHttpStatus(error);
+      const isAuthErr = httpStatus === 401 || httpStatus === 403;
+      const safeError = isAuthErr
+        ? Object.assign(new Error(`Authentication failed (HTTP ${httpStatus})`), { code: httpStatus })
+        : error instanceof Error
+          ? error
+          : new Error(String(error));
+      logger.error(`Connection failed: ${sanitizeMcpLogError(isAuthErr ? safeError : error)}`);
 
       // Clean up partial connection state
       await this.cleanup();
 
       this.emit('client:error', {
-        error: error instanceof Error ? error : new Error(errorMessage),
+        error: safeError,
         context: 'connection',
       });
       this.emit('connection:status-changed', {
         isConnected: false,
         type,
-        error: errorMessage,
+        error: safeError.message,
       });
 
-      throw error;
+      throw isAuthErr ? safeError : error;
     }
   }
 
   async disconnect(): Promise<void> {
-    if (!this.isConnectedFlag) {
+    if (!this.isConnectedFlag && !this.activePlugin && !this.activeTransport && !this.client) {
       logger.debug('[McpClient] Already disconnected');
       return;
     }
@@ -305,6 +332,8 @@ export class McpClient extends EventEmitter<AllEvents> {
     }
 
     this.activeTransport = null;
+    this.activeConnectionKey = null;
+    this.activeUri = null;
     this.isConnectedFlag = false;
     this.clearPrimitivesCache();
   }
@@ -328,12 +357,22 @@ export class McpClient extends EventEmitter<AllEvents> {
       return result;
     } catch (error) {
       const duration = Date.now() - startTime;
-      const toolError = error instanceof Error ? error : new Error(String(error));
+      const httpStatus = extractHttpStatus(error);
+      const isAuthErr = httpStatus === 401 || httpStatus === 403;
+      const toolError = isAuthErr
+        ? Object.assign(new Error(`Authentication failed (HTTP ${httpStatus})`), { code: httpStatus })
+        : error instanceof Error
+          ? error
+          : new Error(String(error));
 
       this.emit('tool:call-failed', { toolName, error: toolError, duration });
 
-      // Check if connection is still healthy after error
-      if (!(await this.isHealthy())) {
+      if (isAuthErr) {
+        // Auth failure is classified and latched by McpConnectionManager without triggering auto-reconnect drop.
+        // Clean up active transport immediately so no stale transport remains attached.
+        await this.cleanup();
+      } else if (!(await this.isHealthy())) {
+        // Check if connection is still healthy after non-auth error
         this.isConnectedFlag = false;
         this.emit('connection:status-changed', {
           isConnected: false,
@@ -390,9 +429,21 @@ export class McpClient extends EventEmitter<AllEvents> {
       );
       return response;
     } catch (error) {
-      logger.error('[McpClient] Failed to get primitives:', error);
+      const httpStatus = extractHttpStatus(error);
+      const isAuthErr = httpStatus === 401 || httpStatus === 403;
+      const safeError = isAuthErr
+        ? Object.assign(new Error(`Authentication failed (HTTP ${httpStatus})`), { code: httpStatus })
+        : error instanceof Error
+          ? error
+          : new Error(String(error));
+      logger.error(`[McpClient] Failed to get primitives: ${sanitizeMcpLogError(isAuthErr ? safeError : error)}`);
 
-      // Check if connection is still healthy after error
+      if (isAuthErr) {
+        await this.cleanup();
+        throw safeError;
+      }
+
+      // Check if connection is still healthy after non-auth error
       if (!(await this.isHealthy())) {
         this.isConnectedFlag = false;
         this.emit('connection:status-changed', {
@@ -456,7 +507,7 @@ export class McpClient extends EventEmitter<AllEvents> {
       }
       this.lastHealthFailure =
         error instanceof McpError && error.code === ErrorCode.RequestTimeout ? 'timeout' : 'unreachable';
-      logger.warn('[McpClient] Health check failed, dropping the stale connection:', error);
+      logger.warn(`[McpClient] Health check failed, dropping the stale connection: ${sanitizeMcpLogError(error)}`);
       // Drop the dead client so the next connect() builds a fresh one instead of skipping as "already connected".
       await this.cleanup();
       return false;
@@ -485,7 +536,7 @@ export class McpClient extends EventEmitter<AllEvents> {
     return {
       isConnected: this.isConnectedFlag,
       type: this.activePlugin?.metadata.transportType || null,
-      uri: null, // Could store this if needed
+      uri: this.activeUri,
       pluginInfo: this.activePlugin?.metadata || null,
     };
   }

@@ -2,11 +2,40 @@
 // handleMcpMessage envelope. Requests: { type, payload, origin, timestamp, id }.
 // Responses come back through sendResponse as { type, payload, success, error }.
 
-export type ConnectionType = 'sse' | 'websocket' | 'streamable-http';
+import type {
+  LatchedConnectionError,
+  McpProfilesFullState,
+  McpProfilesSummary,
+  McpServerProfile,
+  McpTransportType,
+  ProfileInput,
+} from '@extension/shared';
+
+export type ConnectionType = McpTransportType;
 
 export interface ServerConfig {
   uri: string;
   connectionType: ConnectionType;
+}
+
+export interface ConnectionStatusInfo {
+  status: string;
+  isConnected: boolean;
+  error?: string;
+  activeProfileId?: string;
+  activeRevision?: number;
+  latchedError?: LatchedConnectionError | null;
+  timestamp: number;
+}
+
+export interface ProfileOperationResponse {
+  success: boolean;
+  isConnected?: boolean;
+  code?: string;
+  error?: string;
+  originPattern?: string;
+  profile?: McpServerProfile;
+  state?: McpProfilesFullState | McpProfilesSummary;
 }
 
 interface McpResponse<T> {
@@ -14,6 +43,7 @@ interface McpResponse<T> {
   payload?: T;
   success: boolean;
   error?: string;
+  code?: string;
 }
 
 let counter = 0;
@@ -45,5 +75,21 @@ export const getServerConfig = () => send<ServerConfig>('mcp:get-server-config')
 export const updateServerConfig = (config: ServerConfig) =>
   send<{ success: boolean }>('mcp:update-server-config', { config });
 
-export const getConnectionStatus = () =>
-  send<{ status: string; isConnected: boolean; timestamp: number }>('mcp:get-connection-status');
+export const getConnectionStatus = () => send<ConnectionStatusInfo>('mcp:get-connection-status');
+
+export const getProfilesFull = () => send<McpProfilesFullState>('mcp:get-profiles-full');
+
+export const createProfile = (profile: ProfileInput) =>
+  send<ProfileOperationResponse>('mcp:create-profile', { profile });
+
+export const updateProfile = (id: string, patch: Partial<ProfileInput>, reconnect = true) =>
+  send<ProfileOperationResponse>('mcp:update-profile', { id, patch, reconnect });
+
+export const deleteProfile = (id: string) =>
+  send<ProfileOperationResponse>('mcp:delete-profile', { id });
+
+export const switchProfile = (profileId: string) =>
+  send<ProfileOperationResponse>('mcp:switch-profile', { profileId });
+
+export const forceReconnect = () =>
+  send<{ isConnected: boolean; message?: string; error?: string; code?: string }>('mcp:force-reconnect');

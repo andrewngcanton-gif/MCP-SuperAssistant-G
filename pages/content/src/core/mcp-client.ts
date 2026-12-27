@@ -16,6 +16,8 @@ import {
   classifyThrownToolError,
   isRecoverableToolErrorMeta,
   MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS,
+  type LatchedConnectionError,
+  type McpProfilesSummary,
   type McpToolErrorMeta,
 } from '@extension/shared';
 
@@ -118,15 +120,26 @@ class McpClient {
           const statusResponse = await this.getCurrentConnectionStatus();
           if (statusResponse) {
             logMessage(`[McpClient] Initial connection status: ${statusResponse.status} (isConnected: ${statusResponse.isConnected})`);
-            // Cast status to ConnectionStatus type since background returns a string
+            useConnectionStore
+              .getState()
+              .setActiveIdentity(statusResponse.activeProfileId, statusResponse.activeRevision, statusResponse.latchedError);
             const connectionStatus = statusResponse.status as ConnectionStatus;
-            this.handleConnectionStatusChange(connectionStatus, undefined);
+            this.handleConnectionStatusChange(connectionStatus, statusResponse.error ?? statusResponse.latchedError?.summary);
           }
         } catch (statusError) {
           logMessage(`[McpClient] Failed to get initial connection status: ${statusError instanceof Error ? statusError.message : String(statusError)}`);
-          // Don't fail the entire initialization, continue with other operations
         }
-        
+
+        // Get redacted profiles summary
+        try {
+          const summary = await this.getProfilesSummary();
+          if (summary) {
+            useConnectionStore.getState().setProfilesSummary(summary);
+          }
+        } catch (profilesError) {
+          logMessage(`[McpClient] Failed to get profiles summary: ${profilesError instanceof Error ? profilesError.message : String(profilesError)}`);
+        }
+
         // Get server config
         try {
           const config = await this.getServerConfig();
@@ -189,15 +202,13 @@ class McpClient {
     contextBridge.onMessage('connection:status-changed', message => {
       try {
         // Extract status from the payload (should now be properly structured)
-        const { status, error, isConnected } = message.payload ?? {};
-        
-        // Log the raw message for debugging
-        logMessage(`[McpClient] Received connection status message: ${JSON.stringify(message)}`);
+        const { status, error, isConnected, activeProfileId, activeRevision, latchedError } = message.payload ?? {};
+        useConnectionStore.getState().setActiveIdentity(activeProfileId, activeRevision, latchedError);
         
         // Ensure we handle the status properly
         if (status) {
           logMessage(`[McpClient] Processing status: ${status}, error: ${error}, isConnected: ${isConnected}`);
-          this.handleConnectionStatusChange(status, error);
+          this.handleConnectionStatusChange(status, error ?? latchedError?.summary);
         } else {
           logMessage(`[McpClient] Warning: No status in connection message payload. Received: ${JSON.stringify(message)}`);
         }
@@ -219,6 +230,19 @@ class McpClient {
       }
     });
 
+    // Listen for redacted profile list/active updates
+    contextBridge.onMessage('mcp:profiles-updated', message => {
+      try {
+        const summary = message.payload as McpProfilesSummary | undefined;
+        if (summary && Array.isArray(summary.profiles)) {
+          useConnectionStore.getState().setProfilesSummary(summary);
+          useToolStore.getState().invalidateUnknownCatalog();
+        }
+      } catch (error) {
+        logMessage(`[McpClient] Error processing profiles update: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+
     // Listen for server config updates
     contextBridge.onMessage('mcp:server-config-updated', message => {
       try {
@@ -237,16 +261,27 @@ class McpClient {
     // Listen for heartbeat responses
     contextBridge.onMessage('mcp:heartbeat-response', message => {
       try {
-        const { timestamp, isConnected } = message.payload ?? {};
+        const { timestamp, isConnected, activeProfileId, activeRevision, latchedError } = message.payload ?? {};
+        if (activeProfileId !== undefined) {
+          useConnectionStore.getState().setActiveIdentity(activeProfileId, activeRevision, latchedError);
+        }
         if (timestamp) {
-          // Also update connection status based on heartbeat
           if (typeof isConnected === 'boolean') {
-            const currentStatus = useConnectionStore.getState().status;
-            const expectedStatus = isConnected ? 'connected' : 'disconnected';
-            
-            if (currentStatus !== expectedStatus) {
-              logMessage(`[McpClient] Heartbeat indicates status should be ${expectedStatus}, updating from ${currentStatus}`);
-              this.handleConnectionStatusChange(expectedStatus);
+            const storeState = useConnectionStore.getState();
+            const effectiveLatched = latchedError !== undefined ? latchedError : storeState.latchedError;
+            const expectedStatus: ConnectionStatus = effectiveLatched
+              ? 'error'
+              : isConnected
+                ? 'connected'
+                : 'disconnected';
+            const expectedError = effectiveLatched?.summary;
+
+            if (
+              storeState.status !== expectedStatus ||
+              (expectedStatus === 'error' && storeState.error !== expectedError)
+            ) {
+              logMessage(`[McpClient] Heartbeat indicates status should be ${expectedStatus}, updating from ${storeState.status}`);
+              this.handleConnectionStatusChange(expectedStatus, expectedError);
             }
           }
           this.handleHeartbeatResponse(timestamp);
@@ -413,7 +448,11 @@ class McpClient {
     return error;
   }
 
-  async callTool(toolName: string, args: Record<string, unknown>): Promise<any> {
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    expectedIdentityOverride?: { expectedProfileId?: string; expectedRevision?: number },
+  ): Promise<any> {
     if (!this.isInitialized) {
       throw new Error('McpClient not initialized');
     }
@@ -463,10 +502,21 @@ class McpClient {
     const executionId = useToolStore.getState().startToolExecution(toolName, args);
 
     try {
+      const resolvedProfileId = expectedIdentityOverride?.expectedProfileId ?? connectionStore.activeProfileId;
+      const resolvedRevision =
+        expectedIdentityOverride?.expectedRevision !== undefined
+          ? expectedIdentityOverride.expectedRevision
+          : connectionStore.activeRevision;
+      const expectedIdentity = toolName.startsWith('browser_')
+        ? {}
+        : {
+            ...(resolvedProfileId ? { expectedProfileId: resolvedProfileId } : {}),
+            ...(resolvedRevision !== null && resolvedRevision !== undefined ? { expectedRevision: resolvedRevision } : {}),
+          };
       const result = await contextBridge.sendMessage(
         'background',
         'mcp:call-tool',
-        { toolName, args, adapterName }, // Pass adapter name to background
+        { toolName, args, adapterName, ...expectedIdentity },
         {
           timeout: MCP_TOOL_CALL_BRIDGE_TIMEOUT_MS,
           retries: 1,
@@ -689,30 +739,42 @@ class McpClient {
         { timeout: 25_000 } // Increased timeout for reconnection
       );
 
+      if (response?.code === 'busy') {
+        connectionStore.stopReconnecting();
+        const busyMsg = response?.error || 'A tool call is in progress; cannot reconnect right now.';
+        logMessage(`[McpClient] Force reconnect skipped (busy): ${busyMsg}`);
+        return false;
+      }
+
       const isConnected = response?.isConnected ?? false;
 
       if (isConnected) {
         connectionStore.setConnected(Date.now());
         logMessage('[McpClient] Force reconnect successful');
-
-        // Emit connected event for other components
         eventBus.emit('connection:status-changed', { status: 'connected', error: undefined });
-
-        // Refresh tools after successful reconnection
         try {
           await this.getAvailableTools(true);
           logMessage('[McpClient] Tools refreshed after successful reconnection');
         } catch (toolError) {
           logMessage(`[McpClient] Failed to refresh tools after reconnect: ${toolError instanceof Error ? toolError.message : String(toolError)}`);
-          // Don't fail the reconnection just because tool refresh failed
         }
       } else {
-        const errorMsg = response?.error || 'Reconnect attempt failed';
-        connectionStore.setDisconnected(errorMsg);
+        const storeLatched = useConnectionStore.getState().latchedError;
+        const isLatchedOrError =
+          Boolean(storeLatched) ||
+          response?.code === 'auth_failed' ||
+          response?.code === 'permission_required' ||
+          response?.code === 'config_changed' ||
+          response?.code === 'invalid_config';
+        const errorMsg = response?.error || storeLatched?.summary || 'Reconnect attempt failed';
+        if (isLatchedOrError) {
+          connectionStore.setDisconnected(errorMsg);
+          eventBus.emit('connection:status-changed', { status: 'error', error: errorMsg });
+        } else {
+          connectionStore.setDisconnected(undefined);
+          eventBus.emit('connection:status-changed', { status: 'disconnected', error: errorMsg });
+        }
         logMessage(`[McpClient] Force reconnect failed: ${errorMsg}`);
-
-        // Emit disconnected event for other components
-        eventBus.emit('connection:status-changed', { status: 'disconnected', error: errorMsg });
       }
 
       return isConnected;
@@ -742,8 +804,16 @@ class McpClient {
       const statusResponse = await this.getCurrentConnectionStatus();
       if (statusResponse) {
         logMessage(`[McpClient] Immediate connection status: ${statusResponse.status} (isConnected: ${statusResponse.isConnected})`);
-        const connectionStatus = statusResponse.status as ConnectionStatus;
-        this.handleConnectionStatusChange(connectionStatus, undefined);
+        if (statusResponse.activeProfileId !== undefined) {
+          useConnectionStore
+            .getState()
+            .setActiveIdentity(statusResponse.activeProfileId, statusResponse.activeRevision, statusResponse.latchedError);
+        }
+        const connectionStatus: ConnectionStatus = statusResponse.latchedError
+          ? 'error'
+          : (statusResponse.status as ConnectionStatus);
+        const errorSummary = statusResponse.error ?? statusResponse.latchedError?.summary;
+        this.handleConnectionStatusChange(connectionStatus, errorSummary);
       }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -782,7 +852,55 @@ class McpClient {
   /**
    * Get current connection status from background script
    */
-  async getCurrentConnectionStatus(): Promise<{ status: string; isConnected: boolean; timestamp: number }> {
+  async getProfilesSummary(): Promise<McpProfilesSummary> {
+    if (!this.isInitialized) {
+      throw new Error('McpClient not initialized');
+    }
+    return await contextBridge.sendMessage('background', 'mcp:get-profiles-summary', {}, { timeout: 5_000 });
+  }
+
+  async switchProfile(profileId: string): Promise<{
+    success: boolean;
+    isConnected?: boolean;
+    code?: string;
+    error?: string;
+    originPattern?: string;
+    state?: McpProfilesSummary;
+  }> {
+    if (!this.isInitialized) {
+      throw new Error('McpClient not initialized');
+    }
+    const response = await contextBridge.sendMessage(
+      'background',
+      'mcp:switch-profile',
+      { profileId },
+      { timeout: 25_000 },
+    );
+    if (response?.state) {
+      useConnectionStore.getState().setProfilesSummary(response.state);
+    }
+    if (response?.success) {
+      useToolStore.getState().invalidateUnknownCatalog();
+    }
+    return response;
+  }
+
+  async openOptions(profileId?: string): Promise<void> {
+    if (!this.isInitialized) {
+      throw new Error('McpClient not initialized');
+    }
+    await contextBridge.sendMessage('background', 'mcp:open-options', { profileId }, { timeout: 5_000 });
+  }
+
+  async getCurrentConnectionStatus(): Promise<{
+    status: string;
+    isConnected: boolean;
+    error?: string;
+    activeProfileId?: string;
+    activeRevision?: number;
+    latchedError?: LatchedConnectionError | null;
+    timestamp: number;
+  }> {
     if (!this.isInitialized) {
       throw new Error('McpClient not initialized');
     }

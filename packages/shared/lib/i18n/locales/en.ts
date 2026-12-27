@@ -388,6 +388,46 @@ export const en = {
   'options.aboutNote':
     'MCP SuperAssistant G v{version} is free software under GPL-3.0-or-later and includes code from MCP SuperAssistant by Saurabh Patel under the MIT license. Full texts are bundled with the extension.',
 
+  'options.mcpProfilesDesc':
+    'Manage MCP server profiles, Bearer tokens, and custom HTTP headers. Credentials stay in extension local storage and are never exposed to web pages.',
+  'options.addProfile': 'New Profile',
+  'options.activeBadge': 'Active',
+  'options.switchProfile': 'Switch',
+  'options.editProfile': 'Edit',
+  'options.deleteProfile': 'Delete',
+  'options.profileNameLabel': 'Profile name',
+  'options.bearerTokenLabel': 'Bearer Token',
+  'options.bearerTokenPlaceholder': 'Optional token (leading "Bearer " is stripped automatically)',
+  'options.customHeadersLabel': 'Custom HTTP Headers',
+  'options.addHeader': 'Add Header',
+  'options.headerKeyPlaceholder': 'Header name (e.g. X-API-Key)',
+  'options.headerValuePlaceholder': 'Header value',
+  'options.wsNoHeadersNote':
+    'WebSocket transport does not support Bearer Token or custom HTTP headers.',
+  'options.httpPlaintextWarning':
+    'Sending credentials or custom headers over unencrypted HTTP to a non-local host is insecure. Prefer HTTPS.',
+  'options.saveAndReconnect': 'Save & Reconnect',
+  'options.saveOnly': 'Save',
+  'options.createProfile': 'Create Profile',
+  'options.reconnect': 'Reconnect',
+  'options.grantAndReconnect': 'Grant Permission & Reconnect',
+  'options.grantLocalHostPermission': 'Grant Local Host Permission & Reconnect',
+  'options.permissionDenied': 'Host permission was not granted for {pattern}.',
+  'options.authConfigured': 'Token',
+  'options.headersCount': '+{count} headers',
+  'options.noAuth': 'No auth',
+  'options.show': 'Show',
+  'options.hide': 'Hide',
+  'server.profileLabel': 'Server Profile',
+  'server.manageInSettings': 'Manage in Settings',
+  'server.fixInSettings': 'Fix in Settings',
+  'server.grantPermissionInSettings': 'Grant permission in Settings',
+  'server.authConfigured': 'Auth configured',
+  'server.noAuth': 'No auth',
+  'server.switchingProfile': 'Switching server profile…',
+  'server.credentialsManagedInOptions':
+    'Server URLs, Bearer tokens, and custom headers are managed securely in Extension Settings.',
+
   'grant.title': 'Allow browser access',
   'grant.allowed': 'Access allowed. You can close this window.',
   'grant.body':

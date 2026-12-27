@@ -30,8 +30,14 @@ export type {
   ITransportPlugin, 
   PluginMetadata, 
   PluginConfig, 
-  TransportType 
+  TransportType,
+  TransportConnectOptions
 } from './types/plugin.js';
+
+export interface McpConnectOptions {
+  headers?: Record<string, string>;
+  connectionKey?: string;
+}
 
 export type { 
   ClientConfig, 
@@ -173,13 +179,14 @@ export async function callToolWithBackwardsCompatibility(
   toolName: string,
   args: { [key: string]: unknown },
   adapterName?: string,
-  transportType?: import('./types/plugin.js').TransportType
+  transportType?: import('./types/plugin.js').TransportType,
+  options?: McpConnectOptions
 ): Promise<any> {
   const client = await getGlobalClient();
   const type = transportType || detectTransportType(uri);
 
   if (!client.isConnected()) {
-    await client.connect({ uri, type });
+    await client.connect({ uri, type, headers: options?.headers, connectionKey: options?.connectionKey });
   }
 
   return await client.callTool(toolName, args, adapterName);
@@ -188,13 +195,14 @@ export async function callToolWithBackwardsCompatibility(
 export async function getPrimitivesWithBackwardsCompatibility(
   uri: string,
   forceRefresh: boolean = false,
-  transportType?: import('./types/plugin.js').TransportType
+  transportType?: import('./types/plugin.js').TransportType,
+  options?: McpConnectOptions
 ): Promise<any[]> {
   const client = await getGlobalClient();
   const type = transportType || detectTransportType(uri);
   
   if (!client.isConnected()) {
-    await client.connect({ uri, type });
+    await client.connect({ uri, type, headers: options?.headers, connectionKey: options?.connectionKey });
   }
   
   const response = await client.getPrimitives(forceRefresh);
@@ -217,7 +225,11 @@ export async function getPrimitivesWithBackwardsCompatibility(
   return primitives;
 }
 
-export async function forceReconnectToMcpServer(uri: string, transportType?: import('./types/plugin.js').TransportType): Promise<void> {
+export async function forceReconnectToMcpServer(
+  uri: string,
+  transportType?: import('./types/plugin.js').TransportType,
+  options?: McpConnectOptions
+): Promise<void> {
   const client = await getGlobalClient();
   const type = transportType || detectTransportType(uri);
   
@@ -225,17 +237,27 @@ export async function forceReconnectToMcpServer(uri: string, transportType?: imp
     await client.disconnect();
   }
   
-  await client.connect({ uri, type });
+  await client.connect({ uri, type, headers: options?.headers, connectionKey: options?.connectionKey });
 }
 
-export async function runWithBackwardsCompatibility(uri: string, transportType?: import('./types/plugin.js').TransportType): Promise<void> {
+export async function runWithBackwardsCompatibility(
+  uri: string,
+  transportType?: import('./types/plugin.js').TransportType,
+  options?: McpConnectOptions
+): Promise<void> {
   const client = await getGlobalClient();
   const type = transportType || detectTransportType(uri);
   
-  await client.connect({ uri, type });
+  await client.connect({ uri, type, headers: options?.headers, connectionKey: options?.connectionKey });
   
   const response = await client.getPrimitives();
   logger.debug(`Connected, found ${response.tools.length} tools, ${response.resources.length} resources, ${response.prompts.length} prompts`);
+}
+
+export async function disconnectMcpClient(): Promise<void> {
+  if (globalClient && globalClient.isConnected()) {
+    await globalClient.disconnect();
+  }
 }
 
 export function resetMcpConnectionState(): void {

@@ -7,6 +7,10 @@ export interface PluginConfig {
   [key: string]: any;
 }
 
+export interface TransportConnectOptions {
+  headers?: Record<string, string>;
+}
+
 export interface PluginMetadata {
   readonly name: string;
   readonly version: string;
@@ -17,17 +21,17 @@ export interface PluginMetadata {
 
 export interface ITransportPlugin {
   readonly metadata: PluginMetadata;
-  
+
   initialize(config: PluginConfig): Promise<void>;
-  connect(uri: string): Promise<Transport>;
+  connect(uri: string, options?: TransportConnectOptions): Promise<Transport>;
   disconnect(): Promise<void>;
   isConnected(): boolean;
   isSupported(uri: string): boolean;
   getDefaultConfig(): PluginConfig;
-  
+
   // Health monitoring
   isHealthy(): Promise<boolean>;
-  
+
   // Tool operations
   callTool(client: Client, toolName: string, args: any): Promise<any>;
   getPrimitives(client: Client): Promise<any[]>;

@@ -5,7 +5,12 @@
  */
 
 import type { ServerConfig, ConnectionStatus, Tool } from './stores';
-import type { ImageSanitizationError, McpToolErrorMeta } from '@extension/shared';
+import type {
+  ImageSanitizationError,
+  LatchedConnectionError,
+  McpProfilesSummary,
+  McpToolErrorMeta,
+} from '@extension/shared';
 
 // Base message structure for all communication
 export interface BaseMessage {
@@ -40,6 +45,8 @@ export interface ResponseMessage<T = any> extends BaseMessage {
 export interface CallToolRequest {
   toolName: string;
   args: Record<string, unknown>;
+  expectedProfileId?: string;
+  expectedRevision?: number;
 }
 
 export interface CallToolResponse {
@@ -53,6 +60,10 @@ export interface GetConnectionStatusRequest {}
 export interface GetConnectionStatusResponse {
   status: ConnectionStatus;
   isConnected: boolean;
+  error?: string;
+  activeProfileId?: string;
+  activeRevision?: number;
+  latchedError?: LatchedConnectionError | null;
   timestamp: number;
 }
 
@@ -106,7 +117,27 @@ export interface ConnectionStatusChangedBroadcast {
   status: ConnectionStatus;
   error?: string;
   isConnected: boolean;
+  activeProfileId?: string;
+  activeRevision?: number;
+  latchedError?: LatchedConnectionError | null;
   timestamp: number;
+}
+
+export interface SwitchProfileRequest {
+  profileId: string;
+}
+
+export interface SwitchProfileResponse {
+  success: boolean;
+  isConnected?: boolean;
+  code?: string;
+  error?: string;
+  originPattern?: string;
+  state?: McpProfilesSummary;
+}
+
+export interface OpenOptionsRequest {
+  profileId?: string;
 }
 
 export interface ToolUpdateBroadcast {
@@ -130,6 +161,10 @@ export type McpMessageType =
   | 'mcp:force-reconnect'
   | 'mcp:get-server-config'
   | 'mcp:update-server-config'
+  | 'mcp:get-profiles-summary'
+  | 'mcp:switch-profile'
+  | 'mcp:open-options'
+  | 'mcp:profiles-updated'
   | 'mcp:heartbeat'
   | 'connection:status-changed'
   | 'mcp:tool-update'
@@ -198,6 +233,10 @@ export function isValidMessageType(type: string): type is McpMessageType {
     'mcp:heartbeat',
     'connection:status-changed',
     'mcp:tool-update',
+    'mcp:get-profiles-summary',
+    'mcp:switch-profile',
+    'mcp:open-options',
+    'mcp:profiles-updated',
     'mcp:server-config-updated',
     'mcp:heartbeat-response'
   ];

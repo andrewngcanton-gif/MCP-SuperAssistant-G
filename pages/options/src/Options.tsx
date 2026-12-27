@@ -9,7 +9,7 @@ import {
 } from '@extension/storage';
 import { buttonClass, Card, Field, inputClass, primaryButtonClass, RadioGroup, SavedTag, Toggle } from '@src/ui';
 import { removeFullAccess, requestDataConsent, requestFullAccess, useDataConsent, useFullAccess } from '@src/access';
-import { getConnectionStatus, getServerConfig, updateServerConfig, type ConnectionType } from '@src/mcp';
+import { McpProfilesCard } from '@src/McpProfilesCard';
 
 const caution = 'text-xs leading-relaxed text-amber-600 dark:text-amber-500';
 
@@ -151,46 +151,6 @@ const OptionsInner = () => {
     setDenyInput('');
   };
 
-  /* --- MCP server --- */
-  const [uri, setUri] = useState('');
-  const [ctype, setCtype] = useState<ConnectionType>('sse');
-  const [connected, setConnected] = useState<boolean | null>(null);
-  const [mcpErr, setMcpErr] = useState('');
-  const { saved: mcpSaved, flash: mcpFlash } = useSavedFlash();
-
-  useEffect(() => {
-    getServerConfig()
-      .then(cfg => {
-        setUri(cfg.uri);
-        setCtype(cfg.connectionType);
-      })
-      .catch(e => setMcpErr(String(e)));
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    const poll = () =>
-      getConnectionStatus()
-        .then(s => active && setConnected(s.isConnected))
-        .catch(() => active && setConnected(null));
-    poll();
-    const iv = setInterval(poll, 5000);
-    return () => {
-      active = false;
-      clearInterval(iv);
-    };
-  }, []);
-
-  const saveServer = async () => {
-    setMcpErr('');
-    try {
-      await updateServerConfig({ uri: uri.trim(), connectionType: ctype });
-      mcpFlash();
-    } catch (e) {
-      setMcpErr(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   return (
     <div className="min-h-screen bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100">
       <div className="mx-auto flex max-w-[680px] flex-col gap-6 px-5 py-10">
@@ -307,37 +267,8 @@ const OptionsInner = () => {
           </Field>
         </Card>
 
-        {/* 2. MCP server */}
-        <Card title={t('options.mcpServerTitle')} description={t('options.mcpServerDesc')}>
-          <Field label={t('options.serverUrlLabel')}>
-            <div className="flex items-center gap-3">
-              <input
-                className={inputClass}
-                placeholder="http://localhost:3006/sse"
-                value={uri}
-                onChange={e => setUri(e.target.value)}
-              />
-              <span className="flex items-center gap-1.5 whitespace-nowrap text-xs text-neutral-500 dark:text-neutral-400">
-                <StatusDot state={connected} />
-                {connected === null ? t('common.unknown') : connected ? t('server.connected') : t('server.disconnected')}
-              </span>
-            </div>
-          </Field>
-          <Field label={t('options.transportLabel')}>
-            <select className={inputClass} value={ctype} onChange={e => setCtype(e.target.value as ConnectionType)}>
-              <option value="sse">SSE</option>
-              <option value="websocket">WebSocket</option>
-              <option value="streamable-http">Streamable HTTP</option>
-            </select>
-          </Field>
-          <div className="flex items-center gap-3">
-            <button type="button" className={primaryButtonClass} onClick={saveServer}>
-              {t('common.save')}
-            </button>
-            <SavedTag show={mcpSaved} />
-            {mcpErr ? <span className={caution}>{mcpErr}</span> : null}
-          </div>
-        </Card>
+        {/* 2. MCP server profiles */}
+        <McpProfilesCard />
 
         {/* 3. Page capture */}
         <Card title={t('options.pageCaptureTitle')} description={t('options.pageCaptureDesc')}>

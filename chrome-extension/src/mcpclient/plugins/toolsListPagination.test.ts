@@ -21,7 +21,7 @@ function makeConnectedPlugin(ctor: new () => any) {
 
 const pluginFactories = [
   { name: 'SSEPlugin', create: () => makeConnectedPlugin(SSEPlugin), swallowsToolsError: false },
-  { name: 'StreamableHttpPlugin', create: () => makeConnectedPlugin(StreamableHttpPlugin), swallowsToolsError: true },
+  { name: 'StreamableHttpPlugin', create: () => makeConnectedPlugin(StreamableHttpPlugin), swallowsToolsError: false },
   { name: 'WebSocketPlugin', create: () => makeConnectedPlugin(WebSocketPlugin), swallowsToolsError: false },
 ];
 

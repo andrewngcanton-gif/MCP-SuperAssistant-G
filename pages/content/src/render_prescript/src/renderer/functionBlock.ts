@@ -18,6 +18,7 @@ import {
 import { createLogger } from '@extension/shared/lib/logger';
 import { MCP_TOOL_CALL_SETTLE_TIMEOUT_MS, setI18nAttr } from '@extension/shared';
 import { telemetry } from '../../../utils/telemetry';
+import { useConnectionStore } from '../../../stores/connection.store';
 import {
   claimAistudioAutomaticInvocation,
   getAistudioCycleEpoch,
@@ -1476,6 +1477,12 @@ const ParamElementUtils = {
 // Auto-execution utilities
 const AutoExecutionUtils = {
   setupOptimizedAutoExecution: (blockId: string, functionDetails: any): void => {
+    const initialConnState = useConnectionStore.getState();
+    const capturedProfileId: string | null = functionDetails.expectedProfileId ?? initialConnState.activeProfileId ?? null;
+    const capturedRevision: number | null =
+      functionDetails.expectedRevision !== undefined
+        ? functionDetails.expectedRevision
+        : (initialConnState.activeRevision ?? null);
     const setupAutoExecution = () => {
       const attempts = executionTracker.incrementAttempts(blockId);
 
@@ -1605,6 +1612,20 @@ const AutoExecutionUtils = {
                     releaseUnknownAuto(functionDetails.unknownInfo, activeBlock ?? functionDetails.cardEl);
                     return;
                   }
+                  const isLocalCall = functionDetails.functionName?.startsWith('browser_') || isMetaTool(functionDetails.functionName);
+                  if (!isLocalCall) {
+                    const currentConnState = useConnectionStore.getState();
+                    if (
+                      currentConnState.activeProfileId !== capturedProfileId ||
+                      currentConnState.activeRevision !== capturedRevision
+                    ) {
+                      logger.debug(`Auto-execute: active MCP profile/revision changed in queue for block ${blockId}; cancelling`);
+                      releaseAistudioAutomaticInvocation(functionDetails.invocationId);
+                      releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
+                      releaseUnknownAuto(functionDetails.unknownInfo, activeBlock ?? functionDetails.cardEl);
+                      return;
+                    }
+                  }
                   telemetry('auto_execute');
                   const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
                   if (!queuedButton) {
@@ -1625,11 +1646,19 @@ const AutoExecutionUtils = {
                   if (isAistudioAppsHost()) {
                     queuedButton.setAttribute('data-mcp-apps-auto', '1');
                   }
+                  if (capturedProfileId) {
+                    queuedButton.setAttribute('data-mcp-expected-profile-id', capturedProfileId);
+                  }
+                  if (capturedRevision !== null && capturedRevision !== undefined) {
+                    queuedButton.setAttribute('data-mcp-expected-revision', String(capturedRevision));
+                  }
                   try {
                     queuedButton.click();
                   } finally {
                     queuedButton.removeAttribute('data-mcp-gemini-invocation-id');
                     queuedButton.removeAttribute('data-mcp-apps-auto');
+                    queuedButton.removeAttribute('data-mcp-expected-profile-id');
+                    queuedButton.removeAttribute('data-mcp-expected-revision');
                   }
                   await waitForSettled(activeBlock);
                 } catch (e) {
@@ -1714,6 +1743,8 @@ interface DeferredAistudioCard {
   callId: string;
   contentSignature: string;
   params: Record<string, any>;
+  expectedProfileId: string | null;
+  expectedRevision: number | null;
 }
 
 /**
@@ -1724,10 +1755,16 @@ interface DeferredAistudioCard {
  */
 const pendingAistudioCards = new Map<string, DeferredAistudioCard>();
 
-const deferAistudioCard = (entry: Omit<DeferredAistudioCard, 'epoch'>): void => {
+const deferAistudioCard = (entry: Omit<DeferredAistudioCard, 'epoch' | 'expectedProfileId' | 'expectedRevision'>): void => {
   const epoch = getAistudioCycleEpoch();
   if (epoch === null) return;
-  pendingAistudioCards.set(entry.cardId, { ...entry, epoch });
+  const connState = useConnectionStore.getState();
+  pendingAistudioCards.set(entry.cardId, {
+    ...entry,
+    epoch,
+    expectedProfileId: connState.activeProfileId,
+    expectedRevision: connState.activeRevision,
+  });
 };
 
 const recheckDeferredAistudioCards = (): void => {
@@ -1754,6 +1791,17 @@ const recheckDeferredAistudioCards = (): void => {
       continue;
     }
     pendingAistudioCards.delete(cardId);
+    const isLocalAiCall = entry.functionName.startsWith('browser_') || isMetaTool(entry.functionName);
+    if (!isLocalAiCall) {
+      const connNow = useConnectionStore.getState();
+      if (
+        connNow.activeProfileId !== entry.expectedProfileId ||
+        connNow.activeRevision !== entry.expectedRevision
+      ) {
+        logger.debug(`Auto-execution: deferred AI Studio card ${cardId} invalidated by profile/revision change`);
+        continue;
+      }
+    }
 
     const automationState = getAutomationState();
     const isMeta = isMetaTool(entry.functionName);
@@ -1792,6 +1840,8 @@ const recheckDeferredAistudioCards = (): void => {
       geminiLogicalKey: null,
       unknownInfo,
       cardEl: entry.cardDiv,
+      expectedProfileId: entry.expectedProfileId,
+      expectedRevision: entry.expectedRevision,
     });
   }
 };
@@ -1809,6 +1859,8 @@ interface DeferredGeminiCard {
   callId: string;
   contentSignature: string;
   params: Record<string, any>;
+  expectedProfileId: string | null;
+  expectedRevision: number | null;
 }
 const pendingGeminiDeferredCards = new Map<string, DeferredGeminiCard>();
 
@@ -1833,6 +1885,17 @@ const recheckDeferredGeminiCards = (): void => {
 
     pendingGeminiDeferredCards.delete(cardId);
     if (!isExtensionContextAlive() || isInUserMessage(entry.block)) continue;
+    const isLocalGemCall = entry.functionName.startsWith('browser_') || isMetaTool(entry.functionName);
+    if (!isLocalGemCall) {
+      const connNow = useConnectionStore.getState();
+      if (
+        connNow.activeProfileId !== entry.expectedProfileId ||
+        connNow.activeRevision !== entry.expectedRevision
+      ) {
+        logger.debug(`Auto-execution: deferred Gemini card ${cardId} invalidated by profile/revision change`);
+        continue;
+      }
+    }
     const automationState = getAutomationState();
     const isMeta = isMetaTool(entry.functionName);
     const settingOn = automationState.autoExecute || (isMeta && automationState.autoDiscovery);
@@ -1866,6 +1929,8 @@ const recheckDeferredGeminiCards = (): void => {
       geminiLogicalKey: buildGeminiLogicalCallKey(geminiTurn, entry.callId),
       unknownInfo,
       cardEl: entry.cardDiv,
+      expectedProfileId: entry.expectedProfileId,
+      expectedRevision: entry.expectedRevision,
     });
   }
 };
@@ -2150,6 +2215,7 @@ const renderCard = (
         }
         if (isGeminiHost() && !geminiTurn) {
           if (isGeminiTurnDeferred(block)) {
+            const connState = useConnectionStore.getState();
             pendingGeminiDeferredCards.set(cardId, {
               block,
               cardDiv: blockDiv,
@@ -2158,6 +2224,8 @@ const renderCard = (
               callId,
               contentSignature,
               params: completeParameters || {},
+              expectedProfileId: connState.activeProfileId,
+              expectedRevision: connState.activeRevision,
             });
           }
           logger.debug(`Auto-execution blocked for historical Gemini turn ${cardId} (${functionName})`);
@@ -2677,6 +2745,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
         }
         if (isGeminiHost() && !geminiTurn) {
           if (isGeminiTurnDeferred(block)) {
+            const connState = useConnectionStore.getState();
             pendingGeminiDeferredCards.set(blockId, {
               block,
               cardDiv: blockDiv,
@@ -2685,6 +2754,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
               callId,
               contentSignature,
               params: completeParameters || {},
+              expectedProfileId: connState.activeProfileId,
+              expectedRevision: connState.activeRevision,
             });
           }
           logger.debug(`Auto-execution blocked for historical Gemini turn ${blockId} (${functionName})`);

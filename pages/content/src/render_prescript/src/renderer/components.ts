@@ -560,6 +560,17 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         }
       }
 
+      const expectedProfileIdAttr = executeButton.getAttribute('data-mcp-expected-profile-id') || undefined;
+      const expectedRevisionAttr = executeButton.getAttribute('data-mcp-expected-revision');
+      const parsedExpectedRevision =
+        expectedRevisionAttr !== null && expectedRevisionAttr !== '' && Number.isFinite(Number(expectedRevisionAttr))
+          ? Number(expectedRevisionAttr)
+          : undefined;
+      const capturedExpectedIdentity =
+        expectedProfileIdAttr !== undefined || parsedExpectedRevision !== undefined
+          ? { expectedProfileId: expectedProfileIdAttr, expectedRevision: parsedExpectedRevision }
+          : undefined;
+
       let invocationId: string | null = null;
       if (isAistudioHost()) {
         if (isAutomaticClick) {
@@ -730,7 +741,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
             throw localError;
           }
 
-          const result = await mcpClient.callTool(functionName, parameters);
+          const result = await mcpClient.callTool(functionName, parameters, capturedExpectedIdentity);
 
           resetButtonState();
           setStatus('success');

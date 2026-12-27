@@ -63,7 +63,11 @@ export const useConnectionStatus = () =>
       serverConfig: state.serverConfig,
       lastConnectedAt: state.lastConnectedAt,
       connectionAttempts: state.connectionAttempts,
-      maxRetryAttempts: state.serverConfig.retryAttempts
+      maxRetryAttempts: state.serverConfig.retryAttempts,
+      profiles: state.profiles,
+      activeProfileId: state.activeProfileId,
+      activeRevision: state.activeRevision,
+      latchedError: state.latchedError,
     })
   ));
 

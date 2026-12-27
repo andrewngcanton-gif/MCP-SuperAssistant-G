@@ -28,10 +28,13 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
     status: connectionStatus,
     isConnected,
     isReconnecting: storeIsReconnecting,
-    error: connectionError
+    error: connectionError,
+    profiles,
+    activeProfileId,
+    latchedError,
   } = useConnectionStatus();
 
-  const { config: serverConfig, setConfig: setServerConfig } = useServerConfig();
+  const { config: serverConfig } = useServerConfig();
   const { tools: availableTools } = useAvailableTools();
 
   // Local UI state
@@ -44,9 +47,8 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
   const [statusMsg, setStatusMsg] = useState<StatusMsg>(null);
   const statusMessage = statusMsg ? ('raw' in statusMsg ? statusMsg.raw : t(statusMsg.key, statusMsg.params)) : '';
   const [hasBackgroundError, setHasBackgroundError] = useState<boolean>(false);
-  const [isEditingUri, setIsEditingUri] = useState<boolean>(false);
-  const [isEditingConnectionType, setIsEditingConnectionType] = useState<boolean>(false);
   const [lastErrorMessage, setLastErrorMessage] = useState<string>('');
+  const [switchError, setSwitchError] = useState<{ message: string; code?: string; targetProfileId?: string } | null>(null);
   const [configFetched, setConfigFetched] = useState<boolean>(false);
 
   // Animation states
@@ -113,36 +115,17 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
     [communicationMethods],
   );
 
-  const updateServerConfig = useCallback(
-    async (config: { uri: string; connectionType: ConnectionType }) => {
-      try {
-        if (!communicationMethods.updateServerConfig) {
-          throw new Error('Communication method unavailable');
-        }
-        return await communicationMethods.updateServerConfig(config);
-      } catch (error) {
-        logMessage(
-          `[ServerStatus] Update server config error: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        setHasBackgroundError(true);
-        return false;
-      }
-    },
-    [communicationMethods],
-  );
-
   // Update server URI and connection type when config changes
   useEffect(() => {
-    if (serverConfig.uri && !isEditingUri) {
+    if (serverConfig.uri) {
       setServerUri(serverConfig.uri);
       logMessage(`[ServerStatus] Updated server URI from config: ${serverConfig.uri}`);
     }
-    // Only update connection type from store if user is not actively editing it
-    if (serverConfig.connectionType && !isEditingConnectionType) {
+    if (serverConfig.connectionType) {
       setConnectionType(serverConfig.connectionType);
       logMessage(`[ServerStatus] Updated connection type from config: ${serverConfig.connectionType}`);
     }
-  }, [serverConfig.uri, serverConfig.connectionType, isEditingUri, isEditingConnectionType]);
+  }, [serverConfig.uri, serverConfig.connectionType]);
 
   // Force immediate connection status check on mount
   useEffect(() => {
@@ -245,7 +228,8 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
         typeof communicationMethods.forceReconnect === 'function' &&
         typeof communicationMethods.refreshTools === 'function' &&
         typeof communicationMethods.getServerConfig === 'function' &&
-        typeof communicationMethods.updateServerConfig === 'function'
+        typeof communicationMethods.switchProfile === 'function' &&
+        typeof communicationMethods.openOptions === 'function'
       );
 
       if (!methodsAvailable && !hasBackgroundError) {
@@ -298,16 +282,14 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
     if (
       communicationMethods &&
       typeof communicationMethods.getServerConfig === 'function' &&
-      !configFetched &&
-      !isEditingUri &&
-      !isEditingConnectionType
+      !configFetched
     ) {
       fetchInitialServerConfig().catch(() => {
         logMessage('[ServerStatus] Failed to fetch server configuration');
         setServerUri(''); // Set empty string as last resort
       });
     }
-  }, [communicationMethods, isEditingUri, isEditingConnectionType, configFetched, getServerConfig]); // Add configFetched dependency
+  }, [communicationMethods, configFetched, getServerConfig]);
 
   const handleReconnect = async () => {
     const startTime = Date.now();
@@ -419,117 +401,7 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
     logMessage(`[ServerStatus] Settings ${showSettings ? 'hidden' : 'shown'}`);
   };
 
-  const handleServerUriChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setServerUri(e.target.value);
-    setIsEditingUri(true); // Mark as editing when user types
-  };
 
-  const handleServerUriFocus = () => {
-    setIsEditingUri(true); // Mark as editing when user focuses the input
-  };
-
-  const handleServerUriBlur = () => {
-    // Don't immediately clear editing flag - wait for save or cancel
-  };
-
-  const handleConnectionTypeChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    setConnectionType(e.target.value as ConnectionType);
-    setIsEditingConnectionType(true); // Mark as editing when user changes
-  };
-
-  const handleConnectionTypeFocus = () => {
-    setIsEditingConnectionType(true); // Mark as editing when user focuses the select
-  };
-
-  const handleConnectionTypeBlur = () => {
-    // Don't immediately clear editing flag - wait for save or cancel
-  };
-
-  const handleSaveServerConfig = async () => {
-    if (!communicationMethods.updateServerConfig || hasBackgroundError) {
-      logMessage('[ServerStatus] Background communication not available');
-      return;
-    }
-
-    // Set stable loading state and prevent rapid UI changes
-    setIsReconnecting(true);
-    setLastReconnectTime(new Date().toLocaleTimeString());
-
-    // Use a single stable message throughout the process to prevent flickers
-    setStatusMsg({ key: 'server.msgSavingConfig' });
-
-    // Clear any existing error
-    setLastErrorMessage('');
-
-    // Track the start time to ensure minimum display duration
-    const startTime = Date.now();
-    const minDisplayDuration = 1500; // Minimum 1.5 seconds to prevent jitter
-
-    try {
-      logMessage(`[ServerStatus] Saving server URI: ${serverUri} with connection type: ${connectionType}`);
-
-      // Update server config using Zustand store
-      setServerConfig({ uri: serverUri, connectionType });
-
-      // Also update via background communication for backward compatibility
-      await updateServerConfig({ uri: serverUri, connectionType });
-      logMessage('[ServerStatus] Server config updated successfully');
-
-      // Clear the editing flags since we successfully saved
-      setIsEditingUri(false);
-      setIsEditingConnectionType(false);
-
-      // Trigger reconnect
-      const success = await forceReconnect();
-      logMessage(`[ServerStatus] Reconnection ${success ? 'succeeded' : 'failed'}`);
-
-      // Calculate remaining time to ensure minimum display duration
-      const elapsed = Date.now() - startTime;
-      const remainingTime = Math.max(0, minDisplayDuration - elapsed);
-
-      if (remainingTime > 0) {
-        logMessage(`[ServerStatus] Waiting ${remainingTime}ms to prevent visual jitter`);
-        await new Promise(resolve => setTimeout(resolve, remainingTime));
-      }
-
-      // Single final UI update to prevent flickers
-      if (success) {
-        setStatusMsg({ key: 'server.msgConnectedNew' });
-
-        // Refresh tools silently without UI updates
-        try {
-          const tools = await refreshTools(true);
-          logMessage(`[ServerStatus] Successfully refreshed ${tools.length} tools after server change`);
-        } catch (refreshError) {
-          logMessage(
-            `[ServerStatus] Error refreshing tools: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`,
-          );
-        }
-      } else {
-        setStatusMsg({ key: 'server.msgConnectNewFailed' });
-      }
-
-      // Close settings on success
-      setShowSettings(false);
-    } catch (error) {
-      // Still ensure minimum display time even for errors
-      const elapsed = Date.now() - startTime;
-      const remainingTime = Math.max(0, minDisplayDuration - elapsed);
-
-      if (remainingTime > 0) {
-        await new Promise(resolve => setTimeout(resolve, remainingTime));
-      }
-
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      setLastErrorMessage(errorMessage);
-      setStatusMsg({ key: 'server.msgConfigFailed', params: { error: errorMessage } });
-      logMessage(`[ServerStatus] Save config error: ${errorMessage}`);
-      // Keep settings open on error
-    } finally {
-      // Always reset reconnecting state
-      setIsReconnecting(false);
-    }
-  };
 
   // Determine status color and icon
   const getStatusInfo = () => {
@@ -660,10 +532,18 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
       {isDisconnectedOrError && (
         <div className="mx-3 mb-2 px-3 py-2 rounded-md bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50">
           <p className="text-xs text-rose-700 dark:text-rose-300">{statusMessage}</p>
-          {(backgroundConnectionError || lastErrorMessage) && (
+          {(latchedError?.summary || backgroundConnectionError || lastErrorMessage) && (
             <p className="mt-1 text-[11px] text-rose-600/80 dark:text-rose-400/80 break-words">
-              {backgroundConnectionError || lastErrorMessage}
+              {latchedError?.summary || backgroundConnectionError || lastErrorMessage}
             </p>
+          )}
+          {(latchedError?.code === 'auth_failed' || latchedError?.code === 'permission_required' || latchedError?.code === 'invalid_config') && (
+            <button
+              type="button"
+              onClick={() => void communicationMethods.openOptions?.(latchedError.profileId || activeProfileId || undefined)}
+              className="mt-1.5 text-[11px] font-medium text-rose-700 dark:text-rose-300 underline hover:opacity-80">
+              {t('server.fixInSettings')}
+            </button>
           )}
         </div>
       )}
@@ -686,99 +566,86 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
       {showSettings && (
         <div className="mx-3 mb-3 animate-in slide-in-from-top-2 duration-200">
           <Card className="border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
-            <CardContent className="p-3 text-xs text-slate-700 dark:text-slate-300">
-              <div className="mb-3 text-sm font-semibold text-slate-800 dark:text-slate-100">{t('server.configTitle')}</div>
-
-              <div className="mb-4">
-                <label htmlFor="connection-type" className="block mb-2 text-slate-600 dark:text-slate-400 font-medium">
-                  {t('server.connectionType')}
+            <CardContent className="p-3 text-xs">
+              <div className="mb-3">
+                <label htmlFor="mcp-profile-select" className="block mb-1.5 text-slate-600 dark:text-slate-400 font-medium">
+                  {t('server.profileLabel')}
                 </label>
                 <select
-                  id="connection-type"
-                  value={connectionType}
-                  onChange={handleConnectionTypeChange}
-                  onFocus={handleConnectionTypeFocus}
-                  onBlur={handleConnectionTypeBlur}
-                  className="w-full h-8 px-2 text-sm border border-slate-300 rounded-md bg-white dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
-                >
-                  <option value="sse">{t('server.sseOption')}</option>
-                  <option value="websocket">{t('server.websocketOption')}</option>
-                  <option value="streamable-http">{t('server.streamableHttpOption')}</option>
-                </select>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  {connectionType === 'sse'
-                    ? t('server.sseHint')
-                    : connectionType === 'websocket'
-                      ? t('server.websocketHint')
-                      : t('server.streamableHttpHint')}
-                </p>
-              </div>
-
-              <div className="mb-4">
-                <label htmlFor="server-uri" className="block mb-2 text-slate-600 dark:text-slate-400 font-medium">
-                  {t('server.serverUri')}
-                </label>
-                <input
-                  id="server-uri"
-                  type="text"
-                  value={serverUri}
-                  onChange={handleServerUriChange}
-                  onFocus={handleServerUriFocus}
-                  onBlur={handleServerUriBlur}
-                  placeholder={connectionType === 'sse'
-                    ? "http://localhost:3006/sse"
-                    : connectionType === 'websocket'
-                      ? "ws://localhost:3006/message"
-                      : "http://localhost:3006/mcp"}
-                  className="w-full h-8 px-2 text-sm border border-slate-300 rounded-md bg-white dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
-                />
-                <details className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  <summary className="text-xs font-medium text-slate-500 dark:text-slate-400 cursor-pointer">{t('server.setupHelpSummary')}</summary>
-                  <div className="mt-2 mb-2">
-                    <strong>{t('server.proxyStartIntro')}</strong>
-                  </div>
-                  <div className="bg-slate-100 dark:bg-slate-800 p-2 rounded-md font-mono text-[11px] border border-slate-200 dark:border-slate-700 break-all">
-                    npx @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outputTransport {connectionType === 'sse' ? 'sse' : connectionType === 'websocket' ? 'ws' : 'streamableHttp'}
-                  </div>
-                  <div className="mt-2 text-xs">
-                    <div className="mb-1">
-                      {t('server.availableTransports')} <code>streamableHttp</code>, <code>sse</code>, <code>ws</code>
-                    </div>
-                    <div className="mt-3 p-2 bg-slate-50 dark:bg-slate-800/50 rounded-md border border-slate-200 dark:border-slate-700">
-                      <div className="font-medium text-slate-700 dark:text-slate-200 mb-1">{t('server.publicEndpointsTitle')}</div>
-                      <div className="text-slate-600 dark:text-slate-300 space-y-1">
-                        <div>• {t('server.zapierEndpoint')}</div>
-                        <div>• {t('server.composioEndpoint')}</div>
-                        <div>• {t('server.customServersEndpoint')}</div>
-                      </div>
-                      <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                        <strong>{t('server.websocketNotePrefix')}</strong> {t('server.websocketNote')}
-                      </div>
-                    </div>
-                  </div>
-                </details>
-              </div>
-              <div className="flex justify-end gap-2">
-                <Button
-                  onClick={() => {
-                    setShowSettings(false);
-                    setIsEditingUri(false);
-                    setIsEditingConnectionType(false);
-                    // Reset to stored config when canceling
-                    if (serverConfig.uri) {
-                      setServerUri(serverConfig.uri);
-                    }
-                    if (serverConfig.connectionType) {
-                      setConnectionType(serverConfig.connectionType);
+                  id="mcp-profile-select"
+                  value={activeProfileId || ''}
+                  disabled={hasBackgroundError || isReconnecting || profiles.length === 0}
+                  onChange={async e => {
+                    const targetId = e.target.value;
+                    if (!targetId || targetId === activeProfileId) return;
+                    setIsReconnecting(true);
+                    setLastErrorMessage('');
+                    setSwitchError(null);
+                    setStatusMsg({ key: 'server.switchingProfile' });
+                    try {
+                      const res = await communicationMethods.switchProfile?.(targetId);
+                      if (res && !res.success) {
+                        const msg = res.error || 'Failed to switch profile';
+                        setLastErrorMessage(msg);
+                        setSwitchError({ message: msg, code: res.code, targetProfileId: targetId });
+                        if (res.code === 'permission_required' || res.code === 'auth_failed' || res.code === 'invalid_config') {
+                          setStatusMsg({ raw: msg });
+                        }
+                      } else {
+                        setSwitchError(null);
+                        setLastReconnectTime(new Date().toLocaleTimeString());
+                        await refreshTools(true).catch(() => {});
+                      }
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      setLastErrorMessage(msg);
+                      setSwitchError({ message: msg, targetProfileId: targetId });
+                    } finally {
+                      setIsReconnecting(false);
                     }
                   }}
+                  className="w-full h-8 px-2 text-sm border border-slate-300 rounded-md bg-white dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500">
+                  {profiles.length === 0 ? (
+                    <option value="">{serverUri || 'Default'}</option>
+                  ) : (
+                    profiles.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.transportType}{p.hasAuth ? ' · auth' : ''})
+                      </option>
+                    ))
+                  )}
+                </select>
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                  {serverUri || t('server.notConfigured')}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {t('server.credentialsManagedInOptions')}
+                </p>
+                {switchError && (
+                  <div className="mt-2 px-2.5 py-2 rounded-md bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50">
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300 break-words">{switchError.message}</p>
+                    {(switchError.code === 'permission_required' || switchError.code === 'auth_failed' || switchError.code === 'invalid_config') && (
+                      <button
+                        type="button"
+                        onClick={() => void communicationMethods.openOptions?.(switchError.targetProfileId || activeProfileId || undefined)}
+                        className="mt-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 underline hover:opacity-80">
+                        {switchError.code === 'permission_required' ? t('server.grantPermissionInSettings') : t('server.fixInSettings')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <Button
+                  onClick={() => void communicationMethods.openOptions?.(activeProfileId || undefined)}
                   variant="outline"
                   size="sm"
                   className="h-7 px-2.5 text-xs font-medium border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-                  {t('common.cancel')}
+                  {t('server.manageInSettings')}
                 </Button>
                 <Button
-                  onClick={handleSaveServerConfig}
+                  onClick={handleReconnect}
                   variant="default"
                   size="sm"
                   className="h-7 px-2.5 text-xs font-medium bg-indigo-600 hover:bg-indigo-700 text-white rounded-md save-button-stable"
@@ -789,19 +656,10 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
                       {t('server.connecting')}
                     </div>
                   ) : (
-                    t('server.saveAndReconnect')
+                    t('options.reconnect')
                   )}
                 </Button>
               </div>
-
-              {hasBackgroundError && (
-                <div className="mt-3 p-3 bg-rose-50 dark:bg-rose-900/20 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200">
-                  <div className="flex items-center gap-2">
-                    <Icon name="alert-triangle" size="sm" className="text-rose-600 dark:text-rose-400" />
-                    <p className="font-medium">{t('server.backgroundUnavailableBanner')}</p>
-                  </div>
-                </div>
-              )}
             </CardContent>
           </Card>
         </div>

@@ -12,7 +12,6 @@ export interface SSEPluginConfig extends PluginConfig {
   keepAlive?: boolean;
   connectionTimeout?: number;
   readTimeout?: number;
-  headers?: Record<string, string>;
 }
 
 export interface WebSocketPluginConfig extends PluginConfig {
@@ -28,7 +27,6 @@ export interface StreamableHttpPluginConfig extends PluginConfig {
   keepAlive?: boolean;
   connectionTimeout?: number;
   readTimeout?: number;
-  headers?: Record<string, string>;
   fallbackToSSE?: boolean;
   maxRetries?: number;
 }
@@ -47,6 +45,10 @@ export interface ClientConfig {
 export interface ConnectionRequest {
   uri: string;
   type: TransportType;
+  /** Per-connection HTTP headers (never cached in PluginConfig or PluginRegistry). */
+  headers?: Record<string, string>;
+  /** Identity key (e.g. `${profileId}:${activeRevision}`) for connection reuse checks. */
+  connectionKey?: string;
   config?: PluginConfig;
 }
 

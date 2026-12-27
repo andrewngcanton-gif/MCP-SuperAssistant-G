@@ -2,7 +2,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { LoggingMessageNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 
-import type { ITransportPlugin, PluginMetadata, PluginConfig } from '../../types/plugin.js';
+import type { ITransportPlugin, PluginMetadata, PluginConfig, TransportConnectOptions } from '../../types/plugin.js';
+import { isMethodNotFoundError } from '../errorHelpers.js';
 import type { WebSocketPluginConfig } from '../../types/config.js';
 import { WebSocketTransport } from './WebSocketTransport.js';
 import { MCP_TOOL_CALL_TIMEOUT_MS } from '@extension/shared';
@@ -39,10 +40,10 @@ export class WebSocketPlugin implements ITransportPlugin {
       ...config,
     } as WebSocketPluginConfig;
 
-    logger.debug(`Initialized with config:`, this.config);
+    logger.debug('[WebSocketPlugin] Initialized');
   }
 
-  async connect(uri: string): Promise<Transport> {
+  async connect(uri: string, _options?: TransportConnectOptions): Promise<Transport> {
     logger.debug(`Creating transport for: ${uri}`);
 
     try {
@@ -246,6 +247,9 @@ export class WebSocketPlugin implements ITransportPlugin {
         promises.push(
           client.listResources().then(({ resources }) => {
             resources.forEach(item => primitives.push({ type: 'resource', value: item }));
+          }).catch(error => {
+            if (isMethodNotFoundError(error)) return;
+            throw error;
           }),
         );
       }
@@ -262,6 +266,9 @@ export class WebSocketPlugin implements ITransportPlugin {
         promises.push(
           client.listPrompts().then(({ prompts }) => {
             prompts.forEach(item => primitives.push({ type: 'prompt', value: item }));
+          }).catch(error => {
+            if (isMethodNotFoundError(error)) return;
+            throw error;
           }),
         );
       }

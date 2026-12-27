@@ -363,6 +363,18 @@ export const useMcpCommunication = () => {
     }, [isInitialized]),
     getServerConfig,
     updateServerConfig,
+    switchProfile: useCallback(async (profileId: string) => {
+      if (!isInitialized) {
+        throw new Error('Communication layer not initialized');
+      }
+      return await mcpClient.switchProfile(profileId);
+    }, [isInitialized]),
+    openOptions: useCallback(async (profileId?: string) => {
+      if (!isInitialized) {
+        throw new Error('Communication layer not initialized');
+      }
+      return await mcpClient.openOptions(profileId);
+    }, [isInitialized]),
 
     /* -------------------------------------------------------------------- */
     /* Legacy compatibility                                                 */

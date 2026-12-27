@@ -532,7 +532,12 @@ export async function runLinuxExtensionVerification(options) {
 
         const select = card.querySelector('select');
         if (!select) throw new Error('Transport select control not found in MCP server card');
-        const saveBtn = card.querySelector('button[type="button"]');
+        const saveBtn =
+          card.querySelector('button[data-testid="mcp-save-reconnect"]') ||
+          Array.from(card.querySelectorAll('button[type="button"]')).find(btn =>
+            /save\s*&\s*reconnect|保存并重连/i.test(btn.textContent || ''),
+          ) ||
+          card.querySelector('button[type="button"]');
         if (!saveBtn) throw new Error('Save button not found in MCP server card');
 
         const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
@@ -543,6 +548,7 @@ export async function runLinuxExtensionVerification(options) {
         inputSetter.call(input, sseUri);
         input.dispatchEvent(new Event('input', { bubbles: true }));
 
+        await new Promise(r => setTimeout(r, 50));
         saveBtn.click();
 
         const sendMcp = async (type, payload = {}) => {
