@@ -388,19 +388,75 @@ export const parseGeminiShorthand = (text: string): { tool: string; args: Record
   return { tool: calls[0].tool, args: calls[0].args };
 };
 
+export type DriftToolMatch =
+  | { matchedTool: string; isEnabled: boolean }
+  | { matchedTool: null; isEnabled: true; matchKind: 'namespace-recovery' };
+
+export interface ResolveDriftToolMatchOptions {
+  catalogReady?: boolean;
+}
+
+const ALLOWED_NAMESPACE_SEGMENT_RE = /^[\p{L}\p{N}_-]+$/u;
+
+/**
+ * Tokenize a tool name left-to-right across the four namespace separators (`.`, `:`, `/`, `__`,
+ * treating `__` as an atomic separator and single `_` as an ordinary segment character).
+ * Returns the full namespace prefix including its final separator (e.g. `webcodex.`, `a.b.`,
+ * `mcp:srv/`, `mcp__srv__`), or null if un-namespaced, containing whitespace, empty segments,
+ * or disallowed characters.
+ */
+const extractNamespacePrefix = (toolName: string): string | null => {
+  if (!toolName || /\s/.test(toolName)) return null;
+
+  let segStart = 0;
+  let lastSepEnd = -1;
+  let i = 0;
+
+  while (i < toolName.length) {
+    let sepLen = 0;
+    if (toolName.startsWith('__', i)) {
+      sepLen = 2;
+    } else if (toolName[i] === '.' || toolName[i] === ':' || toolName[i] === '/') {
+      sepLen = 1;
+    }
+
+    if (sepLen > 0) {
+      const seg = toolName.slice(segStart, i);
+      if (!seg || !ALLOWED_NAMESPACE_SEGMENT_RE.test(seg)) return null;
+      i += sepLen;
+      lastSepEnd = i;
+      segStart = i;
+      continue;
+    }
+
+    i++;
+  }
+
+  if (lastSepEnd === -1) return null;
+  const leaf = toolName.slice(segStart);
+  if (!leaf || !ALLOWED_NAMESPACE_SEGMENT_RE.test(leaf)) return null;
+
+  return toolName.slice(0, lastSepEnd);
+};
+
 /**
  * Resolve a drift call's tool name against advertised & enabled tools.
- * Exact match always wins.
- * Namespace-boundary suffix inference is allowed for explicit `tool_call`,
- * inline `function_call`, and `pseudo_jsonl`/`malformed_protocol` `function_call`
- * with protocol follow-up, requiring a unique enabled match.
- * Bare objects (`kind === 'bare'`) require exact match only.
+ * 1. Exact match always wins (preserving disabled-tool blocking).
+ * 2. Namespace-boundary suffix inference is allowed for explicit `tool_call`,
+ *    inline `function_call`, and `pseudo_jsonl`/`malformed_protocol` `function_call`
+ *    with protocol follow-up, requiring a unique enabled match.
+ * 3. Connected-enabled namespace recovery fallback (requires `options.catalogReady === true`
+ *    and an enabled advertised tool sharing the exact full namespace prefix) returns
+ *    `{ matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' }` so drifted
+ *    calls with hallucinated tool names can trigger instruction-only recovery without ever
+ *    pretending the fabricated name is a real tool.
  */
 export const resolveDriftToolMatch = (
   call: Pick<GeminiShorthandCall, 'tool' | 'kind' | 'hasProtocolFollowUp' | 'isInlineFunctionCall'>,
   advertised: readonly string[],
   enabled: readonly string[],
-): { matchedTool: string; isEnabled: boolean } | null => {
+  options?: ResolveDriftToolMatchOptions,
+): DriftToolMatch | null => {
   if (advertised.includes(call.tool) || enabled.includes(call.tool)) {
     return { matchedTool: call.tool, isEnabled: enabled.includes(call.tool) };
   }
@@ -408,14 +464,28 @@ export const resolveDriftToolMatch = (
   const allowBareInference =
     call.kind === 'tool_call' ||
     (call.kind === 'function_call' && (call.isInlineFunctionCall === true || call.hasProtocolFollowUp === true));
-  if (!allowBareInference) return null;
+  if (allowBareInference && !NAMESPACE_SEPARATORS.some(sep => call.tool.includes(sep))) {
+    const matches = enabled.filter(fullName =>
+      NAMESPACE_SEPARATORS.some(sep => fullName.endsWith(`${sep}${call.tool}`)),
+    );
+    if (matches.length === 1) {
+      return { matchedTool: matches[0], isEnabled: true };
+    }
+  }
 
-  if (NAMESPACE_SEPARATORS.some(sep => call.tool.includes(sep))) return null;
+  const allowNamespaceRecovery =
+    options?.catalogReady === true &&
+    (call.kind !== 'function_call' || call.isInlineFunctionCall === true || call.hasProtocolFollowUp === true);
+  if (!allowNamespaceRecovery) return null;
 
-  const matches = enabled.filter(fullName =>
-    NAMESPACE_SEPARATORS.some(sep => fullName.endsWith(`${sep}${call.tool}`)),
+  const requestedNamespace = extractNamespacePrefix(call.tool);
+  if (!requestedNamespace) return null;
+
+  const advertisedSet = new Set(advertised);
+  const hasEnabledToolInNamespace = enabled.some(
+    fullName => advertisedSet.has(fullName) && extractNamespacePrefix(fullName) === requestedNamespace,
   );
-  if (matches.length !== 1) return null;
+  if (!hasEnabledToolInNamespace) return null;
 
-  return { matchedTool: matches[0], isEnabled: true };
+  return { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' };
 };

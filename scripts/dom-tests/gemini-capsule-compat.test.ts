@@ -36,6 +36,7 @@ import {
 import { CONFIG, getConfig } from '@src/render_prescript/src/core/config';
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
+import { useConnectionStore } from '@src/stores/connection.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
 import { instructionsState } from '@src/components/sidebar/Instructions/instructionsState';
 import {
@@ -3217,6 +3218,75 @@ const countOccurrences = (haystack: string, needle: string): number => {
         `[${variant}] Body prose must still block shorthand-only detection`,
       );
     });
+
+    if (variant === 'capsule') {
+      await runTest(`[${variant}] Hallucinated tool in active enabled namespace ({tool, call_id, args}) recovers once with 0 fabricated RPC`, async () => {
+        resetGeminiShorthandRecoveryForTests();
+        resetGeminiRecoveryBudgetForTests();
+        resetGeminiTurnGateForTests();
+        window.__setMockPath('/app/shorthand-enabled-ns-hallucinated-capsule');
+        const page = mountVariant('capsule');
+        setupGeminiAdapter();
+        useToolStore.setState(state => ({
+          ...state,
+          availableTools: [
+            { name: 'webcodex.read_files', description: 'Read files', schema: '{}' },
+            { name: 'webcodex.edit_project_files', description: 'Edit files', schema: '{}' },
+          ] as any,
+          enabledTools: new Set(['webcodex.read_files', 'webcodex.edit_project_files']),
+          catalogListVerified: true,
+          enablementLoadedOk: true,
+          isRefreshingCatalog: false,
+          isLoadingEnablement: false,
+        }));
+        useConnectionStore.setState(state => ({ ...state, status: 'connected' }));
+        initializeGeminiTurnGate();
+        await automationService.initialize();
+        await automationService.updateAutomationStateOnWindow();
+        initializeGeminiShorthandRecovery();
+        instructionsState.instructions =
+          "[SuperAssistant tools — provided by the user's browser extension]\n<system>You have real tools via MCP SuperAssistant.</system>";
+
+        const rpcCalls: string[] = [];
+        (window as any).mcpClient = {
+          isReady: () => true,
+          callTool: async (name: string) => {
+            rpcCalls.push(name);
+            return 'ok';
+          },
+        };
+
+        page.triggerUserSendViaButton('Inspect turn gate');
+        page.appendUserBubble('Inspect turn gate', { id: 'u_ns_0' });
+        markGeminiToolResultSent({});
+        page.appendUserBubble('<function_result call_id="1">ok</function_result>', { id: 'u_ns_1' });
+
+        const reply = page.appendShorthandModelResponse({
+          turnId: 'm_ns_1',
+          toolName: 'webcodex.read_project_files',
+          args: { project: '~p14', reads: [{ path: 'geminiTurnGate.ts' }] },
+        });
+        reply.pre.textContent = JSON.stringify({
+          tool: 'webcodex.read_project_files',
+          call_id: '1',
+          args: { project: '~p14', reads: [{ path: 'geminiTurnGate.ts' }] },
+        });
+
+        assert(
+          isGeminiShorthandOnlyResponse(reply.modelResponse, reply.pre) === true,
+          '[capsule] Hallucinated tool inside active enabled namespace must qualify for recovery',
+        );
+        scanGeminiShorthandRecovery(reply.pre);
+        await waitFor(
+          () => page.sentMessages.length === 2,
+          4000,
+          '[capsule] Auto-recovery must send instructions once for hallucinated tool in enabled namespace',
+        );
+        await sleep(400);
+        assert(page.sentMessages.length === 2, `[capsule] Expected 1 recovery send, got ${page.sentMessages.length - 1}`);
+        assert(rpcCalls.length === 0, `[capsule] Fabricated tool must never execute RPC, got ${JSON.stringify(rpcCalls)}`);
+      });
+    }
   }
 
   window.__testResults = results;

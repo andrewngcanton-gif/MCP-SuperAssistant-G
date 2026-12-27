@@ -7795,7 +7795,7 @@ async function main() {
     });
     const unknownPre = document.createElement('pre');
     unknownPre.textContent = JSON.stringify({
-      tool: 'webcodex.nonexistent_tool',
+      tool: 'other.nonexistent_tool',
       args: { project: '~p1' },
     });
     bad.append(knownPre, unknownPre);
@@ -7810,7 +7810,42 @@ async function main() {
     await sleep(1500);
     assert(
       page.sentMessages.length === 1,
-      `sibling <pre> with unknown tool must block auto-recovery, got ${page.sentMessages.length} sends`,
+      `sibling <pre> with unrelated unknown namespace tool must block auto-recovery, got ${page.sentMessages.length} sends`,
+    );
+
+    // Positive control: a sibling <pre> with a hallucinated tool inside an active enabled namespace
+    // recovers once via full-instructions resend with 0 RPC calls to the fabricated tool.
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    resetGeminiTurnGateForTests();
+    const { page: page2, calls: calls2 } = await setupTrustedToolTurn('/app/shorthand-sibling-enabled-ns-unknown');
+
+    const nsResp = document.createElement('model-response');
+    const knownPre2 = document.createElement('pre');
+    knownPre2.textContent = JSON.stringify({
+      tool: 'webcodex.run_shell',
+      args: { project: '~p1', command: 'echo ok' },
+    });
+    const sameNsUnknownPre = document.createElement('pre');
+    sameNsUnknownPre.textContent = JSON.stringify({
+      tool: 'webcodex.read_project_files',
+      call_id: '1',
+      args: { project: '~p14', reads: [{ path: 'a.ts' }] },
+    });
+    nsResp.append(knownPre2, sameNsUnknownPre);
+    document.body.appendChild(nsResp);
+
+    checkForUnprocessedFunctionCalls();
+    await waitFor(
+      () => page2.sentMessages.length >= 2,
+      6000,
+      'sibling <pre> with hallucinated tool in active enabled namespace must trigger instruction recovery once',
+    );
+    await sleep(400);
+    assert(page2.sentMessages.length === 2, `expected exactly 1 recovery send, got ${page2.sentMessages.length - 1}`);
+    assert(
+      calls2.length === 1,
+      `fabricated tool must never execute via RPC (expected only seed call=1, got ${calls2.length})`,
     );
   });
 

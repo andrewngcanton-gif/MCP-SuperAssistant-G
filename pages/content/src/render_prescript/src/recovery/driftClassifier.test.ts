@@ -130,6 +130,130 @@ test('resolveDriftToolMatch allows namespace suffix for inline function_call whi
   );
 });
 
+test('resolveDriftToolMatch supports generic enabled-namespace recovery for hallucinated tool names without promoting disabled or unready tools', () => {
+  const advertised = [
+    'webcodex.read_files',
+    'webcodex.edit_project_files',
+    'webcodex.list_projects',
+    'a.b.real',
+    'a.real',
+    'mcp:srv/real',
+    'mcp__srv__real',
+    'browser_click',
+  ];
+  const enabled = ['webcodex.read_files', 'a.b.real', 'mcp:srv/real', 'mcp__srv__real', 'browser_click'];
+  const ready = { catalogReady: true };
+
+  // 1. Disabled real tool ALWAYS hits exact match first -> isEnabled: false (never promoted)
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'webcodex.list_projects', kind: 'bare' }, advertised, enabled, ready),
+    { matchedTool: 'webcodex.list_projects', isEnabled: false },
+  );
+
+  // 2. Hallucinated tool in enabled namespace works for both 3-key (with call_id) and 2-key bare, plus typed calls
+  const newScreenshotSample = '{"tool":"webcodex.read_project_files","call_id":"1","args":{"project":"~p14","reads":[]}}';
+  const classified = classifyGeminiDrift(newScreenshotSample);
+  assert.equal(classified?.driftKind, 'inline_call');
+  assert.deepEqual(
+    resolveDriftToolMatch(classified!.calls[0], advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'bare' }, advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'tool_call' }, advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch(
+      { tool: 'webcodex.read_project_files', kind: 'function_call', isInlineFunctionCall: true },
+      advertised,
+      enabled,
+      ready,
+    ),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+
+  // 3. All four separators and multi-level full-namespace isolation (no cross-level leakage)
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'a.b.missing', kind: 'bare' }, advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'a.b.missing', kind: 'bare' }, ['a.real'], ['a.real'], ready),
+    null,
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'mcp:srv/missing', kind: 'bare' }, advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'mcp:other/missing', kind: 'bare' }, advertised, enabled, ready),
+    null,
+  );
+  assert.deepEqual(
+    resolveDriftToolMatch({ tool: 'mcp__srv__missing', kind: 'bare' }, advertised, enabled, ready),
+    { matchedTool: null, isEnabled: true, matchKind: 'namespace-recovery' },
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'mcp__other__missing', kind: 'bare' }, advertised, enabled, ready),
+    null,
+  );
+
+  // 4. Rejects unready catalog, stale enabled-only (not in advertised), all-disabled namespace, single-underscore browser_*,
+  //    header-only function_call without follow-up, and malformed names (whitespace, empty segments, punctuation)
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'bare' }, advertised, enabled),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'bare' }, advertised, enabled, { catalogReady: false }),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'bare' }, ['a.b.real'], ['webcodex.read_files'], ready),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'webcodex.read_project_files', kind: 'bare' }, ['webcodex.read_files'], ['a.b.real'], ready),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'browser_fake', kind: 'bare' }, advertised, enabled, ready),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch({ tool: 'other.nonexistent_tool', kind: 'bare' }, advertised, enabled, ready),
+    null,
+  );
+  assert.equal(
+    resolveDriftToolMatch(
+      { tool: 'webcodex.read_project_files', kind: 'function_call', hasProtocolFollowUp: false },
+      advertised,
+      enabled,
+      ready,
+    ),
+    null,
+  );
+  for (const invalidName of [
+    'webcodex.',
+    '.read_files',
+    'webcodex..read_files',
+    'mcp____missing',
+    'webcodex.read files',
+    'webcodex.read\nfiles',
+    'webcodex.read()',
+  ]) {
+    assert.equal(
+      resolveDriftToolMatch({ tool: invalidName, kind: 'bare' }, advertised, enabled, ready),
+      null,
+      `expected null for malformed tool name ${JSON.stringify(invalidName)}`,
+    );
+  }
+});
+
 test('malformed_protocol covers unexpected text, swallowed end, and structurally corrupted records while rejecting valid JSONL and P1 code', () => {
   // 1. Structurally corrupted parameter (unescaped quote)
   const brokenQuote = [

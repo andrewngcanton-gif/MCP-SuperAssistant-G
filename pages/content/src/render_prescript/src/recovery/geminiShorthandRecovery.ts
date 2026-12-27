@@ -32,6 +32,7 @@ import { getKnownAdvertisedToolNames } from '../utils/metaToolNames';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 import { canAutoRecover, consumeAutoRecovery } from './geminiRecoveryBudget';
 import { requestGeminiRecovery } from './geminiRecoveryBridge';
+import { isUnknownCatalogReady, type UnknownCatalogState } from './unknownToolPolicy';
 import {
   classifyGeminiDrift,
   mightBeGeminiDriftText,
@@ -41,7 +42,9 @@ import {
   resolveDriftToolMatch,
   type DriftClassification,
   type DriftKind,
+  type DriftToolMatch,
   type GeminiShorthandCall,
+  type ResolveDriftToolMatchOptions,
 } from './driftClassifier';
 
 export {
@@ -53,7 +56,9 @@ export {
   resolveDriftToolMatch,
   type DriftClassification,
   type DriftKind,
+  type DriftToolMatch,
   type GeminiShorthandCall,
+  type ResolveDriftToolMatchOptions,
 };
 
 const logger = createLogger('GeminiShorthandRecovery');
@@ -150,6 +155,12 @@ const enabledTools = (): string[] => {
   return Array.isArray(enabled) ? enabled : [];
 };
 
+const isCatalogReadyForNamespaceRecovery = (advertised: readonly string[]): boolean => {
+  if (typeof window === 'undefined') return false;
+  const catalogState = (window as any).__mcpUnknownCatalogState as UnknownCatalogState | undefined;
+  return isUnknownCatalogReady(catalogState, advertised);
+};
+
 const lastModelResponse = (): Element | null => {
   const responses = queryGeminiModelResponses();
   return responses.length > 0 ? responses[responses.length - 1] : null;
@@ -210,10 +221,13 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
 
   const advertised = advertisedTools();
   const enabled = enabledTools();
+  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
   for (const candidate of pres) {
     const classification = classifyGeminiDrift(candidate.textContent || '');
     if (!classification || classification.calls.length === 0) return false;
-    if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return false;
+    if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady }) !== null)) {
+      return false;
+    }
   }
 
   const bodyRoot = resolveResponseBodyRoot(response, pres);
@@ -303,7 +317,10 @@ const findMatch = (element: HTMLElement): GeminiShorthandMatch | null => {
   if (!classification || classification.calls.length === 0) return null;
   const advertised = advertisedTools();
   const enabled = enabledTools();
-  if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled) !== null)) return null;
+  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
+  if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady }) !== null)) {
+    return null;
+  }
 
   const incompleteCards = sourceCards.filter(isIncompleteFunctionCard);
   const anchorCard = incompleteCards.length > 0 ? incompleteCards[incompleteCards.length - 1] : null;
@@ -438,10 +455,11 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
   }
   const advertised = advertisedTools();
   const enabled = enabledTools();
+  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
   if (
     allCalls.length === 0 ||
-    !match.calls.every(c => resolveDriftToolMatch(c, advertised, enabled)?.isEnabled === true) ||
-    !allCalls.every(c => resolveDriftToolMatch(c, advertised, enabled)?.isEnabled === true)
+    !match.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady })?.isEnabled === true) ||
+    !allCalls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady })?.isEnabled === true)
   ) {
     return;
   }
