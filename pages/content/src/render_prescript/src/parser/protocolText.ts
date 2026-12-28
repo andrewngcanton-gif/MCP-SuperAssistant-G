@@ -63,9 +63,11 @@ const VALID_JSON_SINGLE_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', '
 const HEX4_RE = /^[0-9a-fA-F]{4}$/;
 
 /**
- * Repair only non-standard backslash escapes inside double-quoted JSON strings
- * (e.g. `\s` -> `\\s`, `\d` -> `\\d`, `\.` -> `\\.`).
- * Never modifies quotes, braces, brackets, commas, or unclosed/truncated structures.
+ * Repair only bounded non-standard escapes inside double-quoted JSON strings:
+ * 1. Non-standard backslash escapes (e.g. `\s` -> `\\s`, `\d` -> `\\d`, `\.` -> `\\.`).
+ * 2. Literal LF (`\n`), CR (`\r`), and TAB (`\t`) control characters emitted inside strings.
+ * Preserves CRLF as `\r\n`, rejects all other `0x00-0x1F` control characters, and never
+ * modifies quotes, braces, brackets, commas, or unclosed/truncated structures.
  */
 export const repairInvalidBackslashEscapesInJsonStrings = (raw: string): string => {
   let out = '';
@@ -90,6 +92,22 @@ export const repairInvalidBackslashEscapesInJsonStrings = (raw: string): string 
       continue;
     }
 
+    if (ch === '\n') {
+      out += '\\n';
+      changed = true;
+      continue;
+    }
+    if (ch === '\r') {
+      out += '\\r';
+      changed = true;
+      continue;
+    }
+    if (ch === '\t') {
+      out += '\\t';
+      changed = true;
+      continue;
+    }
+
     if (ch === '\\') {
       if (i + 1 >= len) {
         out += ch;
@@ -104,6 +122,12 @@ export const repairInvalidBackslashEscapesInJsonStrings = (raw: string): string 
       if (next === 'u' && i + 5 < len && HEX4_RE.test(raw.slice(i + 2, i + 6))) {
         out += raw.slice(i, i + 6);
         i += 5;
+        continue;
+      }
+      if (next === '\n' || next === '\r' || next === '\t') {
+        // Preserve the literal backslash and let the next iteration escape the literal control char.
+        out += '\\\\';
+        changed = true;
         continue;
       }
       // Non-standard escape inside a JSON string (e.g. \s, \d, \w, \., \'): escape the backslash.

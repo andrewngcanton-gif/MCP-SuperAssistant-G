@@ -28,7 +28,7 @@ import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDete
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
 import { hasVisibleGeminiStopControl, initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
 import { readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
-import { resetGeminiShorthandRecoveryForTests } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
+import { resetGeminiShorthandRecoveryForTests, showGeminiRecoveryManualEntry } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
 import { resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
 import { GEMINI_RECOVERY_INSTRUCTIONS_KEY, GEMINI_RECOVERY_NOTE_TEXT, resolveGeminiRecoveryInstructions } from '@src/services/gemini-shorthand-recovery.service';
 import { buildUnknownToolError } from '@src/core/metaTools';
@@ -8581,6 +8581,177 @@ async function main() {
     assert(resp.querySelector('.function-block:not(.function-loading):not(.function-stalled)') !== null, 'completed card must NOT be rolled back');
     assert(!page.sentMessages.some(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT)), 'mixed-call response must NOT auto-resend recovery instructions');
     assert(calls.length >= 2, 'good card execution must remain intact');
+  });
+
+  await runTest('Recovery banners anchor outside always-dark <code-block> on light pages (readable contrast, not wedged between cards)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(31, 31, 31)');
+    try {
+      const { page } = await setupTrustedToolTurn('/app/hld-banner-anchor-light-dark-codeblock');
+
+      const resp = document.createElement('model-response');
+      const msgContent = document.createElement('message-content');
+      const codeBlock = document.createElement('code-block');
+      codeBlock.style.display = 'block';
+      codeBlock.style.background = 'rgb(30, 31, 32)';
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "project", "value": "~p1"}',
+        '{"type": "parameter", "key": "command", "value": "echo "broken""}',
+        '{"type": "function_call_end", "call_id": 2}',
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+        '{"type": "parameter", "key": "project", "value": "~p1"}',
+        '{"type": "parameter", "key": "command", "value": "echo ok"}',
+        '{"type": "function_call_end", "call_id": 3}',
+      ].join('\n');
+      codeBlock.appendChild(pre);
+      msgContent.appendChild(codeBlock);
+      resp.appendChild(msgContent);
+      document.body.appendChild(resp);
+
+      await waitFor(
+        () => resp.querySelectorAll('.function-block').length === 2,
+        4000,
+        'both cards should render inside <code-block>',
+      );
+      await waitFor(
+        () => resp.querySelector('[data-mcp-shorthand-hint]') !== null,
+        5000,
+        'manual hint should appear for broken card 1',
+      );
+
+      const hint = resp.querySelector<HTMLElement>('[data-mcp-shorthand-hint]')!;
+      assert(!codeBlock.contains(hint), 'shorthand hint must NOT sit inside always-dark <code-block>');
+      assert(codeBlock.nextElementSibling === hint, 'shorthand hint must anchor immediately after <code-block>');
+      assert(brightnessOf(getComputedStyle(hint).color) < 80, 'hint text must inherit dark text color on light page surface');
+
+      // Manual error-recovery entry must also anchor outside <code-block> and deduplicate cleanly
+      const card2 = resp.querySelectorAll<HTMLElement>('.function-block')[1];
+      showGeminiRecoveryManualEntry(card2, 'ERROR: invalid args', 1);
+      showGeminiRecoveryManualEntry(card2, 'ERROR: invalid args', 1);
+      const manualEntries = resp.querySelectorAll<HTMLElement>('[data-mcp-recovery-manual]');
+      assert(manualEntries.length === 1, `expected 1 manual entry, got ${manualEntries.length}`);
+      assert(!codeBlock.contains(manualEntries[0]), 'manual entry must NOT sit inside always-dark <code-block>');
+      assert(brightnessOf(getComputedStyle(manualEntries[0]).color) < 80, 'manual entry must inherit readable text color');
+
+      // Clicking shorthand hint retry button still uses original pre/response
+      const beforeRetryCount = page.sentMessages.length;
+      const hintBtn = hint.querySelector<HTMLButtonElement>('[data-mcp-shorthand-retry]')!;
+      clickTrusted(hintBtn);
+      await waitFor(
+        () =>
+          page.sentMessages.length > beforeRetryCount &&
+          page.sentMessages.slice(beforeRetryCount).some(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT)),
+        4000,
+        'clicking anchored hint button must still trigger recovery',
+      );
+    } finally {
+      resetPageBackground();
+    }
+  });
+
+  await runTest('Stale shorthand hint retires when Card A recovers and sibling Card B finishes normally, but stays when another drift pre remains', async () => {
+    // Subcase A: Card A stalls (mounting hint) -> Card A recovers while Card B is still loading (hint kept)
+    // -> Card B finishes normally without ever stalling -> hint auto-retires (manual entry untouched)
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      await setupTrustedToolTurn('/app/hld-hint-cleanup-two-cards');
+
+      const resp = document.createElement('model-response');
+      const prose = document.createElement('p');
+      prose.textContent = 'Writing both files now.';
+      const codeBlock = document.createElement('code-block');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo A"}',
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+        '{"type": "parameter", "key": "command", "value": "echo B"}',
+      ].join('\n');
+      codeBlock.appendChild(pre);
+      resp.append(prose, codeBlock);
+      document.body.appendChild(resp);
+
+      await waitFor(() => resp.querySelectorAll('.function-block.function-loading').length === 2, 3000, 'both cards should start loading');
+      const cards = Array.from(resp.querySelectorAll<HTMLElement>('.function-block'));
+      const cardA = cards[0];
+      const cardB = cards[1];
+      const cardAId = cardA.getAttribute('data-block-id')!;
+
+      // Only Card A triggers abrupt-end warning -> hint mounts; Card B remains normal loading (never stalled)
+      document.dispatchEvent(new CustomEvent('stream-abruptly-ended', {
+        detail: { blockId: cardAId, element: cardA, rawContent: pre.textContent || '' },
+      }));
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'hint should mount when Card A stalls');
+      // Also mount a manual error entry to confirm completion cleanup never removes it
+      showGeminiRecoveryManualEntry(cardA, 'ERROR: runtime error', 1);
+      assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual entry present');
+
+      // Card A closes first while Card B is still open -> hint must remain
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo A"}',
+        '{"type": "function_call_end", "call_id": 2}',
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+        '{"type": "parameter", "key": "command", "value": "echo B"}',
+      ].join('\n');
+      renderFunctionCall(pre, { current: false });
+      await sleep(120);
+      assert(!cardA.classList.contains('function-stalled'), 'Card A stalled state cleared');
+      assert(cardB.classList.contains('function-loading'), 'Card B is still loading (never stalled)');
+      assert(resp.querySelector('[data-mcp-shorthand-hint]') !== null, 'hint must stay while sibling Card B is still incomplete');
+
+      // Card B now closes normally (without ever being stalled) -> justCompleted event must retire the stale hint
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo A"}',
+        '{"type": "function_call_end", "call_id": 2}',
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+        '{"type": "parameter", "key": "command", "value": "echo B"}',
+        '{"type": "function_call_end", "call_id": 3}',
+      ].join('\n');
+      renderFunctionCall(pre, { current: false });
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') === null, 2000, 'stale shorthand hint must retire once all cards complete');
+      assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual error-recovery entry must NOT be removed by protocol completion');
+    }
+
+    // Subcase B: Card A recovers, but a separate unresolved drift <pre> remains in the same response -> hint MUST stay
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      await setupTrustedToolTurn('/app/hld-hint-keep-when-other-drift');
+
+      const resp = document.createElement('model-response');
+      const prose = document.createElement('p');
+      prose.textContent = 'Checking both blocks.';
+      const preGood = document.createElement('pre');
+      preGood.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo A"}',
+      ].join('\n');
+      const preDrift = document.createElement('pre');
+      preDrift.textContent = '{"tool":"webcodex.run_shell","args":{"command":"echo drifted"}}';
+      resp.append(prose, preGood, preDrift);
+      document.body.appendChild(resp);
+
+      await waitFor(() => resp.querySelector('.function-block.function-loading') !== null, 3000, 'Card A loading');
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 3000, 'hint mounted');
+
+      preGood.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo A"}',
+        '{"type": "function_call_end", "call_id": 2}',
+      ].join('\n');
+      renderFunctionCall(preGood, { current: false });
+      await sleep(150);
+      assert(
+        resp.querySelector('[data-mcp-shorthand-hint]') !== null,
+        'hint must remain when another unresolved drift <pre> still exists in the same response',
+      );
+    }
   });
   window.__testResults = results;
   window.__testsDone = true;

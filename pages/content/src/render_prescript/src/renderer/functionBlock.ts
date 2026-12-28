@@ -93,8 +93,8 @@ const isInUserMessage = (el: Element): boolean => !!el.closest(USER_MESSAGE_SELE
 // The parser confirmed this card's call is closed. Announce it so the stalled-stream observer can
 // drop that card's stale warning. A document event (not an import) keeps the renderer and observer
 // modules independent — a direct import here closes an init cycle through renderer/index.
-const announceFunctionCallCompleted = (blockId: string, card: HTMLElement): void => {
-  if (card.classList.contains('function-stalled') || card.querySelector('.stalled-indicator')) {
+const announceFunctionCallCompleted = (blockId: string, card: HTMLElement, justCompleted = false): void => {
+  if (justCompleted || card.classList.contains('function-stalled') || card.querySelector('.stalled-indicator')) {
     document.dispatchEvent(new CustomEvent('mcp:function-call-completed', { detail: { blockId, card } }));
   }
 };
@@ -1990,8 +1990,9 @@ const renderCard = (
     blockDiv.classList.remove('expanded', 'auto-expanded');
   }
 
+  let justCompleted = false;
   if (!isNewRender) {
-    const justCompleted = previousCompletionStatus === false && isComplete;
+    justCompleted = previousCompletionStatus === false && isComplete;
     const justBecameIncomplete = previousCompletionStatus === true && !isComplete;
     if (justCompleted) {
       blockDiv.classList.remove('function-loading');
@@ -2008,10 +2009,10 @@ const renderCard = (
     }
   }
 
-  // This segment's own function_call_end arrived: clear only this card's warning. Sibling
-  // segments of the same base id that are still open keep their indicator and detection.
+  // This segment's own function_call_end arrived: clear only this card's warning and notify
+  // completion listeners when transitioning from incomplete -> complete.
   if (isComplete) {
-    announceFunctionCallCompleted(cardId, blockDiv);
+    announceFunctionCallCompleted(cardId, blockDiv, justCompleted);
   }
 
   const cachedElements = CacheUtils.getCachedElements(blockDiv);
@@ -2476,8 +2477,9 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   }
 
   // Handle state transitions
+  let justCompleted = false;
   if (!isNewRender) {
-    const justCompleted = previousCompletionStatus === false && functionInfo.isComplete;
+    justCompleted = previousCompletionStatus === false && functionInfo.isComplete;
     // Prevent flickering: once a block is complete, don't allow it to become incomplete
     // This prevents re-rendering loops caused by temporary parsing issues
     const justBecameIncomplete = previousCompletionStatus === true && !functionInfo.isComplete;
@@ -2505,7 +2507,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     }
   }
 
-  if (functionInfo.isComplete) announceFunctionCallCompleted(blockId, blockDiv);
+  if (functionInfo.isComplete) announceFunctionCallCompleted(blockId, blockDiv, justCompleted);
   const cachedElements = CacheUtils.getCachedElements(blockDiv);
 
   // Handle function name creation or update

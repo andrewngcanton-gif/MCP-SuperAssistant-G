@@ -347,8 +347,49 @@ const setHintState = (hint: HTMLElement, state: string | null): void => {
   }
 };
 
+const CODE_BLOCK_WRAPPER_SELECTOR = 'code-block, .code-block, [data-testid="code-block"]';
+const QUOTED_OR_USER_SELECTOR = `${GEMINI_USER_QUERY_SELECTOR}, ${GEMINI_USER_PROMPT_BUBBLE_SELECTOR}, blockquote, q, [class*="quote" i]`;
+
+const isContainerHidden = (el: HTMLElement): boolean => {
+  if (el.style.display === 'none' || el.hidden) return true;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    return window.getComputedStyle(el).display === 'none';
+  }
+  return false;
+};
+
+/**
+ * Anchor recovery banners outside Gemini's always-dark code-block shell whenever a visible
+ * wrapper lives inside `response`, so `color: inherit` matches the page surface in both light
+ * and dark themes and multi-call cards stay contiguous. Never inspect the source `<pre>`'s
+ * own display state because the renderer intentionally hides `<pre>` while its wrapper is visible.
+ */
+const resolveBannerAnchor = (
+  primary: HTMLElement,
+  response: Element,
+  fallback?: HTMLElement | null,
+): HTMLElement => {
+  const wrapper = primary.closest<HTMLElement>(CODE_BLOCK_WRAPPER_SELECTOR);
+  if (wrapper && wrapper.isConnected && response.contains(wrapper) && !isContainerHidden(wrapper)) {
+    return wrapper;
+  }
+  if (fallback && fallback.isConnected && response.contains(fallback)) {
+    const fallbackWrapper = fallback.closest<HTMLElement>(CODE_BLOCK_WRAPPER_SELECTOR);
+    if (
+      fallbackWrapper &&
+      fallbackWrapper.isConnected &&
+      response.contains(fallbackWrapper) &&
+      !isContainerHidden(fallbackWrapper)
+    ) {
+      return fallbackWrapper;
+    }
+    return fallback;
+  }
+  return primary;
+};
+
 const createHint = (match: GeminiShorthandMatch): HTMLElement => {
-  const { pre, anchorCard } = match;
+  const { pre, response, anchorCard } = match;
   const hint = document.createElement('div');
   hint.setAttribute(SHORTHAND_HINT_ATTR, '1');
   hint.setAttribute('role', 'note');
@@ -392,10 +433,7 @@ const createHint = (match: GeminiShorthandMatch): HTMLElement => {
   });
 
   hint.append(label, button);
-  const anchor =
-    (anchorCard && anchorCard.isConnected ? anchorCard : null) ??
-    pre.closest('code-block, .code-block, [data-testid="code-block"]') ??
-    pre;
+  const anchor = resolveBannerAnchor(pre, response, pre.isConnected ? pre : anchorCard);
   anchor.parentNode?.insertBefore(hint, anchor.nextSibling);
   hintOrigins.set(hint, {
     href: typeof location !== 'undefined' ? window.location.href : '',
@@ -531,6 +569,52 @@ if (typeof document !== 'undefined' && !(document as any).__mcpGeminiAbruptStrea
   });
 }
 
+const hasRemainingRecoveryNeed = (response: Element): boolean => {
+  const cards = Array.from(response.querySelectorAll('.function-block'));
+  if (cards.some(isIncompleteFunctionCard)) {
+    return true;
+  }
+  const advertised = advertisedTools();
+  const enabled = enabledTools();
+  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
+  for (const pre of countTopLevelPres(response)) {
+    if (pre.closest(QUOTED_OR_USER_SELECTOR)) continue;
+    const sourceCards = findCardsForSource(response, pre);
+    if (sourceCards.length > 0 && sourceCards.every(isCompletedFunctionCard)) {
+      continue;
+    }
+    const classification = classifyGeminiDrift(pre.textContent || '');
+    if (!classification || classification.calls.length === 0) continue;
+    if (classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady }) !== null)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const retireStaleShorthandHint = (card: HTMLElement): void => {
+  if (!isGeminiHost() || !card.isConnected) return;
+  const response = closestGeminiModelResponse(card);
+  if (!response) return;
+  const hint = response.querySelector<HTMLElement>(`[${SHORTHAND_HINT_ATTR}]`);
+  if (!hint) return;
+  if (hasRemainingRecoveryNeed(response)) return;
+  hint.remove();
+  handledResponses.delete(response);
+};
+
+if (typeof document !== 'undefined' && !(document as any).__mcpGeminiCompletedRecoveryCleanupBound) {
+  (document as any).__mcpGeminiCompletedRecoveryCleanupBound = true;
+  document.addEventListener('mcp:function-call-completed', (event: Event) => {
+    if (!isGeminiHost()) return;
+    const card = (event as CustomEvent<{ card?: HTMLElement }>).detail?.card;
+    if (!card) return;
+    queueMicrotask(() => {
+      retireStaleShorthandHint(card);
+    });
+  });
+}
+
 /**
  * Manual full-instructions entry anchored to the exact card that failed. Never look up a card by
  * callId: Gemini can reuse the same callId in a later turn, and the first match may be historical.
@@ -620,7 +704,8 @@ export const showGeminiRecoveryManualEntry = (
     href: typeof location !== 'undefined' ? window.location.href : '',
     sessionId: getCurrentConversationSessionId(),
   });
-  block.parentNode?.insertBefore(entry, block.nextSibling);
+  const anchor = resolveBannerAnchor(block, response, block);
+  anchor.parentNode?.insertBefore(entry, anchor.nextSibling);
 };
 
 export const resetGeminiShorthandRecoveryForTests = (): void => {
