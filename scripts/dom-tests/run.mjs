@@ -220,18 +220,27 @@ if (__onclickDesc && __onclickDesc.set) {
     },
   });
 }
-const __mockState = { host: 'aistudio.google.com', path: '/prompts/new_chat' };
+const __mockState = { host: 'aistudio.google.com', pathname: '/prompts/new_chat', search: '', hash: '' };
+const __applyMockUrl = (raw, base) => {
+  try {
+    const u = new URL(String(raw ?? '/'), base);
+    __mockState.pathname = u.pathname;
+    __mockState.search = u.search;
+    __mockState.hash = u.hash;
+  } catch {
+    __mockState.pathname = String(raw ?? '/');
+    __mockState.search = '';
+    __mockState.hash = '';
+  }
+};
 window.__setMockHost = (h) => { __mockState.host = h; };
-window.__setMockPath = (p) => { __mockState.path = p; };
+window.__setMockPath = (p) => { __applyMockUrl(p, 'https://' + __mockState.host); };
 for (const __m of ['pushState', 'replaceState']) {
   const __origHist = history[__m].bind(history);
   history[__m] = function(state, unused, url) {
     const res = __origHist(state, unused, url);
     if (url != null) {
-      try {
-        const u = new URL(String(url), location.origin);
-        __mockState.path = u.pathname;
-      } catch {}
+      __applyMockUrl(url, location.href);
     }
     return res;
   };
@@ -241,10 +250,10 @@ const location = {
   get host() { return __mockState.host; },
   get origin() { return 'https://' + __mockState.host; },
   get protocol() { return 'https:'; },
-  get pathname() { return __mockState.path; },
-  get search() { return ''; },
-  get hash() { return ''; },
-  get href() { return 'https://' + __mockState.host + __mockState.path; },
+  get pathname() { return __mockState.pathname; },
+  get search() { return __mockState.search; },
+  get hash() { return __mockState.hash; },
+  get href() { return 'https://' + __mockState.host + __mockState.pathname + __mockState.search + __mockState.hash; },
 };
 window.chrome = window.chrome || {};
 window.chrome.runtime = window.chrome.runtime || { getURL: () => '', sendMessage: async () => ({}) };

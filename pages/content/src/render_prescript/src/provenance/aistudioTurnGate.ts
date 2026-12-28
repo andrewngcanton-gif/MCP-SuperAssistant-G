@@ -70,9 +70,23 @@ const MODEL_ROLES = new Set(['model', 'assistant', 'bot']);
 // A first-send transition is only the new-chat route becoming a named chat. Named -> named and
 // any unrelated URL change must invalidate the old cycle before old DOM is unmounted.
 const NEW_CHAT_ROUTES = new Set(['/', '/app', '/app/apps', '/apps', '/app/prompts/new', '/app/prompts/new_chat', '/app/prompts/new-chat', '/prompts/new', '/prompts/new_chat', '/prompts/new-chat']);
+const getUserPrefix = (path: string): string => {
+  const match = /^\/u\/(\d+)(?=\/|$)/.exec(path);
+  return match ? match[1] : '';
+};
 const normalizeRoutePath = (path: string): string => {
   const stripped = path.replace(/^\/u\/\d+(?=\/)/, '').replace(/\/+$/, '');
   return stripped || '/';
+};
+const normalizeConversationUrl = (url: string): string => {
+  if (!url) return '';
+  try {
+    const base = isBrowser() && location.origin ? location.origin : 'https://localhost';
+    const parsed = new URL(url, base);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return url;
+  }
 };
 const isNamedChatRoute = (path: string): boolean => {
   const normalized = normalizeRoutePath(path);
@@ -113,6 +127,8 @@ interface SubmissionCycle {
   origin: 'user' | 'extension' | 'regenerate';
   startedAt: number;
   conversation: string;
+  /** Raw pathname + search for SPA user-navigation attribution (spaNavigation records pathname + search). */
+  conversationRawPath: string;
   conversationAliases: Set<string>;
   /** Transient, page-local evidence of what was actually submitted. Never persisted. */
   submittedDraft: string | null;
@@ -215,6 +231,9 @@ const clearInvocationRecords = (): void => {
 
 const currentConversation = (): string =>
   isBrowser() ? `${location.origin}${location.pathname}` : '';
+
+const currentRawPath = (): string =>
+  isBrowser() ? `${location.pathname}${location.search}` : '';
 
 const allTurns = (): HTMLElement[] =>
   Array.from(document.querySelectorAll<HTMLElement>(TURN_SELECTOR));
@@ -445,6 +464,7 @@ const migrateOrCancelOnNavigation = (): boolean => {
     return false;
   }
   const current = currentConversation();
+  const nextRawPath = currentRawPath();
   if (current === activeCycle.conversation && !activeCycle.pendingNamedConversation) {
     if (
       activeCycle.firstSendMigrated &&
@@ -461,6 +481,7 @@ const migrateOrCancelOnNavigation = (): boolean => {
       lastObservedPath = nextPath;
       return false;
     }
+    activeCycle.conversationRawPath = nextRawPath;
     lastObservedPath = nextPath;
     return true;
   }
@@ -468,10 +489,14 @@ const migrateOrCancelOnNavigation = (): boolean => {
   // Only the real first-send route (new chat -> its assigned named chat) may migrate, once, and
   // only with the same submitted user turn. Every other URL change invalidates the old effects,
   // including named -> named navigation while the old DOM is still attached.
-  const previousPath = normalizeRoutePath(pathFromConversation(activeCycle.conversation));
-  const userInitiated = wasUserInitiatedRouteChange(previousPath, nextPath);
+  const previousRawPathname = pathFromConversation(activeCycle.conversation);
+  const previousPath = normalizeRoutePath(previousRawPathname);
+  const currentRawPathname = isBrowser() ? location.pathname : '';
+  const sameUserPrefix = getUserPrefix(previousRawPathname) === getUserPrefix(currentRawPathname);
+  const userInitiated = wasUserInitiatedRouteChange(activeCycle.conversationRawPath, nextRawPath);
   const isVerifiableFirstSend =
     !userInitiated &&
+    sameUserPrefix &&
     !activeCycle.firstSendMigrated &&
     (!activeCycle.pendingNamedConversation || activeCycle.pendingNamedConversation === current) &&
     NEW_CHAT_ROUTES.has(previousPath) &&
@@ -494,6 +519,7 @@ const migrateOrCancelOnNavigation = (): boolean => {
     const fromHref = activeCycle.conversation;
     activeCycle.conversationAliases.add(fromHref);
     activeCycle.conversation = current;
+    activeCycle.conversationRawPath = nextRawPath;
     activeCycle.conversationAliases.add(current);
     activeCycle.firstSendMigrated = true;
     activeCycle.pendingNamedConversation = undefined;
@@ -740,6 +766,7 @@ const beginSubmissionCycle = (
     origin,
     startedAt: now,
     conversation: currentConversation(),
+    conversationRawPath: currentRawPath(),
     conversationAliases: new Set([currentConversation()]),
     submittedDraft: draft,
     renderedChunks: new WeakMap(),
@@ -940,10 +967,13 @@ export const getAistudioPlaygroundTurnSessionId = (): number => {
 export const isAistudioPlaygroundFirstTurnMigrationAllowed = (fromHref: string, toHref: string): boolean => {
   if (!isAistudioHost()) return false;
   onNavigation();
-  if (migratedPlaygroundTurn && migratedPlaygroundTurn.fromHref === fromHref && migratedPlaygroundTurn.toHref === toHref) {
+  const fromKey = normalizeConversationUrl(fromHref);
+  const toKey = normalizeConversationUrl(toHref);
+  if (!fromKey || !toKey || fromKey === toKey) return false;
+  if (migratedPlaygroundTurn && migratedPlaygroundTurn.fromHref === fromKey && migratedPlaygroundTurn.toHref === toKey) {
     return true;
   }
-  return !!(cycle && cycle.firstSendMigrated && cycle.conversationAliases.has(fromHref) && cycle.conversationAliases.has(toHref));
+  return !!(cycle && cycle.firstSendMigrated && cycle.conversationAliases.has(fromKey) && cycle.conversationAliases.has(toKey));
 };
 
 /**
@@ -958,9 +988,10 @@ export const isSameAistudioConversation = (
 ): boolean => {
   if (!isAistudioHost()) return true;
   refreshSubmissionCycle();
+  const savedKey = normalizeConversationUrl(savedConversation);
   const current = currentConversation();
-  if (current === savedConversation) return true;
-  if (cycle && cycle.conversationAliases.has(savedConversation) && cycle.conversationAliases.has(current)) {
+  if (current === savedKey) return true;
+  if (cycle && cycle.conversationAliases.has(savedKey) && cycle.conversationAliases.has(current)) {
     return true;
   }
   if (invocationId) {
@@ -968,14 +999,14 @@ export const isSameAistudioConversation = (
     if (
       record &&
       !record.cancelled &&
-      record.conversationAliases.has(savedConversation) &&
+      record.conversationAliases.has(savedKey) &&
       record.conversationAliases.has(current)
     ) {
       return true;
     }
   }
   if (provenance && cycle && cycle.epoch === provenance.epoch && cycle.conversationAliases.has(provenance.conversation)) {
-    return cycle.conversationAliases.has(savedConversation) && cycle.conversationAliases.has(current);
+    return cycle.conversationAliases.has(savedKey) && cycle.conversationAliases.has(current);
   }
   return false;
 };

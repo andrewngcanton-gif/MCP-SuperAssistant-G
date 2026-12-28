@@ -642,10 +642,18 @@ class InputChipManager {
   /** Upgrade any first-turn landing-route tool-result chips to the newly assigned concrete URL. */
   migrateFirstTurnToolResultChips(currentHref: string): void {
     if (!currentHref) return;
+    const currentSessionId = getCurrentConversationSessionId();
     for (const chip of this.chips) {
-      if (chip.source === 'tool-result' && chip.href && isFirstTurnIdMigration(chip.href, currentHref)) {
+      if (
+        chip.source === 'tool-result' &&
+        chip.href &&
+        (chip.sessionId === undefined ||
+          chip.sessionId === null ||
+          currentSessionId === null ||
+          chip.sessionId === currentSessionId) &&
+        isFirstTurnIdMigration(chip.href, currentHref)
+      ) {
         chip.href = currentHref;
-        chip.sessionId = getCurrentConversationSessionId();
       }
     }
   }
@@ -1099,8 +1107,7 @@ class InputChipManager {
         return;
       }
       if (typeof window !== 'undefined') {
-        this.migrateFirstTurnToolResultChips(window.location.href);
-        this.pruneChipsNotForHref(window.location.href, ['tool-result']);
+        this.reconcileToolResultChips(window.location.href);
       }
       if (!this.chips.length) return;
       e.preventDefault();
@@ -1143,7 +1150,9 @@ class InputChipManager {
     if (guardComposer && !input) return;
 
     const href = window.location.href;
-    const sameConversation = () => this.adapter === adapter && window.location.href === href;
+    const sessionId = getCurrentConversationSessionId();
+    const sameConversation = () =>
+      this.adapter === adapter && isSameConversationContext(href, window.location.href, sessionId);
     const options = input ? {
       canProceed: () => sameConversation() && input.isConnected && adapter.getChipAnchors?.()?.input === input,
       submissionKind: 'user' as const,

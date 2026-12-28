@@ -1034,8 +1034,7 @@ export class AutomationService {
         // while discarding stale state and tool-result chips from a genuinely different conversation.
         this.reconcileActiveBatchForCurrentHref(currentHref);
         if (currentHref) {
-          inputChips.migrateFirstTurnToolResultChips(currentHref);
-          inputChips.pruneChipsNotForHref(currentHref, ['tool-result']);
+          inputChips.reconcileToolResultChips(currentHref);
         }
 
         // Only capture a baseline composer snapshot when auto-submit is actually enabled.
@@ -1561,7 +1560,7 @@ export class AutomationService {
     const nowHref = typeof window !== 'undefined' ? window.location.href : '';
     if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) return false;
     if (!detail.provenance && originHref && nowHref && !isSameConversationContext(originHref, nowHref, originSessionId)) {
-      inputChips.pruneChipsNotForHref(nowHref, ['tool-result']);
+      inputChips.reconcileToolResultChips(nowHref);
       return false;
     }
     return this.isEffectContextValid(detail, 'insert');
@@ -1731,7 +1730,7 @@ export class AutomationService {
       // chips in the destination composer: the next send there would flush the stale payload.
       const leftHref = typeof window !== 'undefined' ? window.location.href : '';
       if (detail.originHref && leftHref && !isSameConversationContext(detail.originHref, leftHref, originSessionId)) {
-        inputChips.pruneChipsNotForHref(leftHref, ['tool-result']);
+        inputChips.reconcileToolResultChips(leftHref);
       }
       logger.debug('[AutomationService] Auto insert cancelled: context is no longer current');
       return false;

@@ -88,16 +88,23 @@ export function isSameConversationHref(fromHref: string, toHref: string): boolea
   if (fromHref === toHref) return true;
   const fromUrl = parseHref(fromHref);
   const toUrl = parseHref(toHref);
-  // On ChatGPT the conversation identity is the pathname; model/hint query params are not.
-  if (
-    fromUrl &&
-    toUrl &&
-    fromUrl.origin === toUrl.origin &&
-    isChatGptHostname(fromUrl.hostname) &&
-    isChatGptHostname(toUrl.hostname) &&
-    isSameChatGptConversationPath(fromUrl.pathname, toUrl.pathname)
-  ) {
-    return true;
+  if (fromUrl && toUrl && fromUrl.origin === toUrl.origin) {
+    // On ChatGPT the conversation identity is the pathname; model/hint query params are not.
+    if (
+      isChatGptHostname(fromUrl.hostname) &&
+      isChatGptHostname(toUrl.hostname) &&
+      isSameChatGptConversationPath(fromUrl.pathname, toUrl.pathname)
+    ) {
+      return true;
+    }
+    // On AI Studio (Playground & Apps) conversation identity is origin + pathname; query/hash are not.
+    if (
+      AISTUDIO_HOST_RE.test(fromUrl.hostname) &&
+      AISTUDIO_HOST_RE.test(toUrl.hostname) &&
+      fromUrl.pathname === toUrl.pathname
+    ) {
+      return true;
+    }
   }
   return isFirstTurnIdMigration(fromHref, toHref);
 }

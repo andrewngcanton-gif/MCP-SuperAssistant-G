@@ -4,15 +4,22 @@
 import {
   __getAistudioGateStateForTests,
   __resetAistudioTurnGateForTests,
+  beginUserSubmission,
   findAistudioSendButton,
+  getAistudioPlaygroundTurnSessionId,
   getAistudioProvenance,
   initializeAistudioTurnGate,
   isAistudioSendButtonEnabled,
+  isSameAistudioConversation,
   registerAistudioInvocation,
   claimAistudioAutomaticInvocation,
   isAistudioDeliveryAuthorized,
   isAistudioTurnDeferred,
 } from '@src/render_prescript/src/provenance/aistudioTurnGate';
+import {
+  isFirstTurnIdMigration,
+  isSameConversationHref,
+} from '@src/render_prescript/src/provenance/conversationRoute';
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
 import { renderFunctionCall } from '@src/render_prescript/src/renderer/functionBlock';
 import { checkForUnprocessedFunctionCalls } from '@src/render_prescript/src/observer/mutationObserver';
@@ -2340,6 +2347,302 @@ async function main() {
       assert(document.querySelectorAll('#mcp-button-wrapper, #mcp-popover-container').length === 0, 'Cleaned-up adapter must not resurrect MCP nodes');
     } finally {
       await adapter.cleanup();
+    }
+  });
+
+  // Query-string first-turn migration & chip reconciliation tests
+  await runTest('First-send URL migration from /app/prompts/new_chat?model=... keeps tool-result chip past watchdog and submits once', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/app/prompts/new_chat?model=gemini-4-hydrogen');
+    assert(location.pathname === '/app/prompts/new_chat', `Expected pathname without query, got ${location.pathname}`);
+    assert(location.search === '?model=gemini-4-hydrogen', `Expected query in location.search, got ${location.search}`);
+
+    const page = mountAistudioDom();
+    const adapter = setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    await adapter.insertText(sampleInstructions, { source: 'instructions' });
+    page.ta.value = '请用 webcodex 列出项目';
+    page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    await sleep(450);
+    assert(page.sentMessages.length === 1, 'Prompt sent on query-bearing new_chat');
+
+    page.appendUserTurn('turn-U-QMIG', page.sentMessages[0]);
+    await sleep(20);
+    const { block } = page.appendModelTurn('turn-M-QMIG', 'list_projects');
+    const prov = getAistudioProvenance(block);
+    assert(prov !== null, 'Model turn admitted on query-bearing new_chat');
+    const inv = claimAistudioAutomaticInvocation(prov, '1');
+    assert(!!inv && registerAistudioInvocation(prov, '1', inv), 'Invocation registered');
+
+    document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', {
+      detail: {
+        result: '<function_result call_id="1">\n{"projects":["p1"]}\n</function_result>',
+        callId: '1',
+        functionName: 'list_projects',
+        skipAutoInsertCheck: false,
+        provenance: prov,
+        invocationId: inv,
+      },
+    }));
+
+    // Wait for tool-result chip to mount while URL is still /app/prompts/new_chat?model=gemini-4-hydrogen
+    await waitFor(() => inputChips.hasPendingChips(), 800, 'Tool-result chip should mount before migration');
+    const fromHref = location.href;
+    assert(fromHref.includes('?model=gemini-4-hydrogen'), `Expected query in captured href, got ${fromHref}`);
+
+    // Simulate AI Studio Drive auto-save rewriting URL via history.replaceState
+    history.replaceState(null, '', '/app/prompts/1zKG03seQRDFXYyQc2j6SWCMGs0bO2FXM');
+    const toHref = location.href;
+    assert(
+      isFirstTurnIdMigration(fromHref, toHref),
+      `Expected isFirstTurnIdMigration=true for ${fromHref} -> ${toHref}`,
+    );
+    assert(
+      isSameAistudioConversation(fromHref, prov, inv),
+      'isSameAistudioConversation must accept full query-bearing href after migration',
+    );
+
+    // Wait past the 800ms inputChips watchdog and coalesced submit settle window
+    await sleep(900);
+    assert(
+      inputChips.hasPendingChips() || page.sentMessages.length === 2,
+      'Tool-result chip must survive the 800ms watchdog after query-bearing first-turn migration',
+    );
+
+    await waitFor(() => page.sentMessages.length === 2, 2500, 'Expected auto-submit after query-bearing first-turn migration');
+    assert(page.sentMessages[1].includes('"projects":["p1"]'), 'Submitted message must contain tool result');
+    assert(!inputChips.hasPendingChips(), 'Chips should be cleared after successful submit');
+  });
+
+  await runTest('Same-pathname query/hash change is same conversation (not migration) and preserves sequential tool-result chips', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/app/prompts/new_chat?model=gemini-4-hydrogen');
+    const page = mountAistudioDom();
+    setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    // First complete a legitimate first-turn migration so cycle.firstSendMigrated === true
+    page.ta.value = 'First turn prompt for query-change check';
+    page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    page.appendUserTurn('turn-U-QONLY', 'First turn prompt for query-change check');
+    await sleep(20);
+    const { block } = page.appendModelTurn('turn-M-QONLY', 'list_projects');
+    const prov = getAistudioProvenance(block)!;
+    assert(prov !== null, 'Model turn admitted');
+
+    history.replaceState(null, '', '/app/prompts/named-query-1?model=a');
+    assert(
+      isFirstTurnIdMigration(
+        'https://aistudio.google.com/app/prompts/new_chat?model=gemini-4-hydrogen',
+        'https://aistudio.google.com/app/prompts/named-query-1?model=a',
+      ),
+      'Legitimate first-turn migration to query-bearing named chat should be allowed',
+    );
+
+    // Now test same-pathname query/hash change on the ALREADY-MIGRATED named chat
+    const hrefA = 'https://aistudio.google.com/app/prompts/named-query-1?model=a';
+    const hrefB = 'https://aistudio.google.com/app/prompts/named-query-1?model=b#top';
+    assert(isSameConversationHref(hrefA, hrefB), 'Same pathname with different query/hash must be same conversation');
+    assert(!isFirstTurnIdMigration(hrefA, hrefB), 'Same pathname with different query/hash must NOT be treated as first-turn migration');
+
+    // Sequential tool results arriving across a query-only change must BOTH be preserved & submitted once
+    const inv1 = claimAistudioAutomaticInvocation(prov, '1')!;
+    const inv2 = claimAistudioAutomaticInvocation(prov, '2')!;
+    assert(registerAistudioInvocation(prov, '1', inv1), 'inv1 registered');
+    assert(registerAistudioInvocation(prov, '2', inv2), 'inv2 registered');
+
+    document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', {
+      detail: {
+        result: '<function_result call_id="1">\nfirst-result\n</function_result>',
+        callId: '1',
+        functionName: 'list_projects',
+        skipAutoInsertCheck: false,
+        provenance: prov,
+        invocationId: inv1,
+      },
+    }));
+    await waitFor(() => inputChips.hasPendingChips(), 600, 'First chip should be captured');
+
+    // Query/hash mutates on the same pathname BEFORE second tool result arrives
+    history.replaceState(null, '', '/app/prompts/named-query-1?model=b#top');
+    await sleep(150);
+
+    document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', {
+      detail: {
+        result: '<function_result call_id="2">\nsecond-result\n</function_result>',
+        callId: '2',
+        functionName: 'list_projects',
+        skipAutoInsertCheck: false,
+        provenance: prov,
+        invocationId: inv2,
+      },
+    }));
+
+    await waitFor(() => page.sentMessages.length === 2, 3000, 'Both sequential results should coalesce and submit once');
+    assert(page.sentMessages[1].includes('first-result'), 'First result must NOT be pruned across query-only URL change');
+    assert(page.sentMessages[1].includes('second-result'), 'Second result must be included in coalesced submit');
+  });
+
+  await runTest('User clicking history link from query-bearing new_chat invalidates cycle and prunes stale chip even while old DOM stays attached', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/app/prompts/new_chat?model=gemini-4-hydrogen');
+    const page = mountAistudioDom();
+    setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    page.ta.value = 'Run tool then click history link';
+    page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    page.appendUserTurn('turn-U-QNAV', 'Run tool then click history link');
+    await sleep(20);
+    const { block } = page.appendModelTurn('turn-M-QNAV', 'list_projects');
+    const prov = getAistudioProvenance(block)!;
+    const inv = claimAistudioAutomaticInvocation(prov, '1')!;
+    registerAistudioInvocation(prov, '1', inv);
+
+    document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', {
+      detail: {
+        result: '<function_result call_id="1">\nleaked-if-not-pruned\n</function_result>',
+        callId: '1',
+        functionName: 'list_projects',
+        skipAutoInsertCheck: false,
+        provenance: prov,
+        invocationId: inv,
+      },
+    }));
+    await waitFor(() => inputChips.hasPendingChips(), 600, 'Chip captured before user clicks history link');
+
+    const fromHref = location.href;
+    // User clicks a history conversation link while old user turn DOM is still mounted
+    const histLink = document.createElement('a');
+    histLink.href = '/app/prompts/hist-clicked-999';
+    histLink.textContent = 'Old Conversation';
+    histLink.addEventListener('click', e => {
+      e.preventDefault();
+      history.pushState(null, '', '/app/prompts/hist-clicked-999');
+    });
+    document.body.appendChild(histLink);
+    histLink.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+
+    await sleep(100);
+    assert(
+      !isFirstTurnIdMigration(fromHref, location.href),
+      'User-initiated click from query-bearing new_chat must NOT be allowed as first-turn migration',
+    );
+    assert(
+      !isAistudioDeliveryAuthorized(prov, inv, '1'),
+      'Delivery authority must be invalidated after user clicks history link',
+    );
+
+    // Watchdog / submit check must prune the stale chip and never submit into the clicked conversation
+    await sleep(2200);
+    assert(!inputChips.hasPendingChips(), 'Stale tool-result chip must be pruned after navigating to history chat');
+    assert(page.sentMessages.length === 1, `Must not auto-submit into clicked history chat, got ${page.sentMessages.length} sends`);
+  });
+
+  await runTest('Stale tool-result chip from prior new_chat session is not laundered by a newer session migration', async () => {
+    timeOffset = 0;
+    window.__setMockPath('/app/prompts/new_chat?model=gemini-4-hydrogen');
+    const page = mountAistudioDom();
+    const adapter = setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+
+    const session1 = getAistudioPlaygroundTurnSessionId();
+    // Capture a tool-result chip in session 1 on /app/prompts/new_chat?model=gemini-4-hydrogen
+    await adapter.insertText('<function_result call_id="old">\nstale-session-1-payload\n</function_result>', {
+      source: 'tool-result',
+    });
+    assert(inputChips.hasPendingChips(), 'Session 1 chip captured');
+
+    // User navigates away to another chat and back to /app/prompts/new_chat?model=gemini-4-hydrogen (new sessionGeneration)
+    history.pushState(null, '', '/app/prompts/other-chat-123');
+    await sleep(50);
+    history.pushState(null, '', '/app/prompts/new_chat?model=gemini-4-hydrogen');
+    await sleep(50);
+    const session2 = getAistudioPlaygroundTurnSessionId();
+    assert(session2 > session1, `Expected sessionGeneration to advance (${session1} -> ${session2})`);
+
+    // Start a real submission cycle in session 2 without triggering inputChips.onClick early,
+    // so the stale session 1 chip actually reaches post-migration reconciliation.
+    beginUserSubmission('Fresh session 2 prompt');
+    page.appendUserTurn('turn-U-S2', 'Fresh session 2 prompt');
+    await sleep(20);
+    const { block } = page.appendModelTurn('turn-M-S2', 'list_projects');
+    assert(getAistudioProvenance(block) !== null, 'Session 2 model turn admitted');
+
+    history.replaceState(null, '', '/app/prompts/fresh-session-2-id');
+    assert(
+      isFirstTurnIdMigration(
+        'https://aistudio.google.com/app/prompts/new_chat?model=gemini-4-hydrogen',
+        'https://aistudio.google.com/app/prompts/fresh-session-2-id',
+      ),
+      'Session 2 migration is valid',
+    );
+    assert(
+      inputChips.hasPendingChips(),
+      'Precondition: stale session 1 chip must still be present right before migration reconcile',
+    );
+
+    // Reconciling must drop the session 1 chip instead of laundering its sessionId into session 2
+    inputChips.reconcileToolResultChips(location.href);
+    assert(!inputChips.hasPendingChips(), 'Stale session 1 chip must NOT be laundered into session 2');
+  });
+
+  await runTest('Multi-account /u/<n>/ prefix allows same-account first-turn migration and blocks cross-account migration', async () => {
+    // Subcase A: /u/0/ new_chat?model=... -> /u/0/ named chat succeeds
+    {
+      timeOffset = 0;
+      window.__setMockPath('/u/0/app/prompts/new_chat?model=gemini-4-hydrogen');
+      const page = mountAistudioDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+
+      page.ta.value = 'Account 0 first prompt';
+      page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+      page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      page.appendUserTurn('turn-U-ACCT0', 'Account 0 first prompt');
+      await sleep(20);
+      const { block } = page.appendModelTurn('turn-M-ACCT0', 'list_projects');
+      assert(getAistudioProvenance(block) !== null, 'Model turn admitted on /u/0/ new_chat');
+
+      const fromHref = location.href;
+      history.replaceState(null, '', '/u/0/app/prompts/same-acct-chat-1');
+      assert(
+        isFirstTurnIdMigration(fromHref, location.href),
+        'Same-account /u/0/ first-turn migration with query must be allowed',
+      );
+      __resetAistudioTurnGateForTests();
+    }
+
+    // Subcase B: /u/0/ new_chat?model=... -> /u/1/ named chat MUST fail closed
+    {
+      timeOffset = 0;
+      window.__setMockPath('/u/0/app/prompts/new_chat?model=gemini-4-hydrogen');
+      const page = mountAistudioDom();
+      setupStoresAndAdapter();
+      initializeAistudioTurnGate();
+
+      page.ta.value = 'Account 0 prompt before account switch';
+      page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+      page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      page.appendUserTurn('turn-U-ACCT-X', 'Account 0 prompt before account switch');
+      await sleep(20);
+      const { block } = page.appendModelTurn('turn-M-ACCT-X', 'list_projects');
+      assert(getAistudioProvenance(block) !== null, 'Model turn admitted on /u/0/');
+
+      const fromHref = location.href;
+      history.replaceState(null, '', '/u/1/app/prompts/other-acct-chat-2');
+      assert(
+        !isFirstTurnIdMigration(fromHref, location.href),
+        'Cross-account /u/0/ -> /u/1/ transition must NEVER be treated as first-turn migration',
+      );
     }
   });
 
