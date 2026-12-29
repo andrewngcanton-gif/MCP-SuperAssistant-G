@@ -87,6 +87,20 @@ The extension keeps **one active MCP endpoint connected at a time**, and browser
 
 Detailed implementation-level notes for each release and fix. User-facing summaries live in [README.md](README.md) and [CHANGELOG.en.md](CHANGELOG.en.md).
 
+### v0.3.8 (2026-12-29)
+
+- **DOM-free bounded protocol framing repair & single-source View Raw extraction (`protocolText.ts`, `jsonFunctionParser.ts`):**
+  - Added DOM-free `pages/content/src/render_prescript/src/parser/protocolText.ts`: strips standalone trailing closing fences with narrow Unicode suffixes (such as ```` ```發行 ````) only when preceded by a complete valid protocol block ending in `function_call_end`, and extends `parseProtocolRecord` strictly on closed `parameter` records that fail strict `JSON.parse` to escape non-standard backslash sequences (`\s`, `\d`, `\.`) and literal LF (`0x0A`), CR (`0x0D`, preserving CRLF), and TAB (`0x09`)—including backslashes immediately before literal control chars—while strictly rejecting other `0x00-0x1F` control chars, structural/quote corruption, and non-`parameter` records (e.g. `description`).
+  - Unified single/multi-segment completion gating in `jsonFunctionParser.ts` and updated `extractJSONObjects` (backing **View Raw**) to validate `{...}` records through `parseJsonObjectLenient` + `parseProtocolRecord` while preserving the verbatim `jsonStr` slice.
+- **Unified Gemini drift classification, active-namespace unknown-tool recovery, observer card re-attachment & banner lifecycle (#22):**
+  - Added DOM-free `pages/content/src/render_prescript/src/recovery/driftClassifier.ts` with ordered `DRIFT_RECOGNIZERS` (`inlineCall`, `pseudoJsonl`, `malformedProtocol`), covering 3-key shorthand JSON, inline `function_call` parameters (while keeping `{name, parameters}` JSON Schema rejected), structurally corrupted protocol blocks, and fabricated tool names inside active enabled MCP server namespaces derived dynamically from the live tool catalog—always with 0 direct execution (`NAK` recovery only).
+  - Updated `geminiShorthandRecovery.ts`, `geminiTurnGate.ts`, and `functionBlock.ts`: scoped prose checks to `message-content` / `[data-model-response-turn-id]` and stripped host status/peak-usage banners; added Stop→idle one-shot wakeup via `geminiTurnGate` to eliminate the 30s scan blind spot; anchored both recovery hints and manual error banners outside visible `<code-block>` wrappers via shared `resolveBannerAnchor` to fix dark-on-dark contrast on light pages; and emitted `mcp:function-call-completed` so stale `[data-mcp-shorthand-hint]` banners retire once no incomplete cards or unresolved drift `<pre>` blocks remain (preserving manual error banners).
+  - Hardened `observer/mutationObserver.ts` with batched enclosing-target rescans and ordered re-attachment of detached cached cards so host re-renders preserve sibling order and in-flight/completed results without resetting execution deduplication.
+- **AI Studio `?model=...` first-turn route migration & tool-result chip reconciliation (`aistudioTurnGate.ts`, `conversationRoute.ts`, `input-chips.ts`, `automation.service.ts`):**
+  - Normalized AI Studio Playground conversation comparisons to same-origin + same-pathname (tolerating `?model=...` query strings and hashes while rejecting `fromKey === toKey`, cross-chat navigation, and `/u/<n>/` user-prefix changes), updated `migrateFirstTurnToolResultChips` to verify `sessionId` without mutating it, unified three `pruneChipsNotForHref` sites in `automation.service.ts` onto `reconcileToolResultChips`, and updated the `scripts/dom-tests/run.mjs` `location` mock to parse `pathname`/`search`/`hash` via `new URL(...)`.
+- **Automated regression coverage:**
+  - Added `driftClassifier.test.ts` and expanded `jsonFunctionParser.test.ts` (`pnpm test:unit` now **274 passed / 0 failed / 1 skipped**); expanded `gemini.test.ts` (104 → 115), `gemini-capsule-compat.test.ts` (59 → 62), and `aistudio.test.ts` (32 → 37) for **310 / 310** passing headless Chrome DOM tests across all 11 suites.
+
 ### v0.3.7 (2026-12-27)
 
 - **Multi-profile MCP server configuration, Bearer Token / custom HTTP headers & isolated storage architecture:**

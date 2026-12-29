@@ -92,6 +92,7 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 | v0.3.6（Issue #9）· 自定义指令多预设保存与切换 | 后台串行语义操作（`set-enabled` / `select-preset` / `create-preset` / `update-preset` / `delete-preset` / `import-presets`，移除旧同步 `edit` 写入桥）、全版本排序（含 `revision: 0 < 1` 拒收）、分层容量守卫（仅增容操作校验，512 KiB 纯文本 / 单套 JSON 可导出上限 / 4 MiB 整包，v1 历史长正文无损升级）、`useUIStore` 只读投影与 `localStorage` 零泄漏；侧栏支持最多 50 套预设内联增删改切、删除激活项回退 `remaining[0]` 且保留总开关、编辑草稿跨标签防丢及另存恢复、单套（v1 兼容）与全量（v2 合并/覆盖）导入导出。 | [自定义指令存储单测]、[自定义指令持久化单测]、[自定义指令跨上下文单测]、[自定义指令管理 DOM]（7 项）、`packages/shared/tests/i18n.test.ts` |
 | v0.3.6 · WebCodex 图片附件配额提示规则 | `buildWebCodexFileEditGuidance()` 仅在 `call_runtime_tool` 启用时动态注入 `<=4 imgs/result`、`<=8 imgs & 12MiB/turn; split across turns` 与 `>4MiB` 先经 `run_shell` 裁剪/缩放规则，覆盖 `run_shell` × `read_files` 4 种组合（动态工具名、无硬编码前缀、非 WebCodex 不受影响）；Gemini Compact 预算精确上调 +74 字符（`< 3,150`，v0.5.0 60s `< 3,260`，默认宿主维持 `< 3,070`）。 | [提示词单测] 中的 `buildWebCodexFileEditGuidance emits dynamic image inspection and quota rule`、`3150 char budget` |
 | v0.3.7 · 多 MCP 服务器配置、Bearer Token / 自定义请求头与隔离存储 | 扩展设置页管理多套 `Streamable HTTP` / `SSE` / `WebSocket` 配置，凭据存入扩展源独占 IndexedDB（`chrome.storage.local` 仅镜像非敏感旧键并清理旧明文 V2），`assertTrustedSender()` 阻断内容脚本读写完整配置/凭据；`McpClient` 与三款传输插件按 `profileId:revision` 隔离请求头，支持 `Bearer ` 前缀归一化、保留/冲突头拦截、非本机明文 HTTP 警告、401/403 脱敏锁存与 SW 重启持久化、非回环源 `chrome.permissions` 门控、`inflightToolCalls` 禁切/禁改及过期 `activeRevision` 拒收；侧栏 `ServerStatus` 改为脱敏下拉切换与深链接，并更新 `linux-extension-test` 精准点击 `Save & Reconnect`；同时扩充 `InstructionManager` 导入/导出 DOM 回归（7 → 11 项）。 | [MCP 多配置单测]（18 项）、[ChatGPT DOM] 中的切服修订号门控用例（12/12）、[自定义指令管理 DOM]（11/11）、`packages/shared/tests/i18n.test.ts` |
+| v0.3.8（Issue #22）· Gemini 统一漂移恢复、长参数有界容错、卡片保活与 AI Studio `?model=...` 首轮迁移 | 抽离零 DOM `protocolText.ts`（完整前缀校验尾围栏剥离 + 闭合 `parameter` 字符串内非标准反斜杠与裸 LF/CR/TAB 修复）与 `driftClassifier.ts`（`inlineCall` / `pseudoJsonl` / `malformedProtocol` + 启用命名空间未知工具名 0 执行恢复），`extractJSONObjects` 复用同一单源口径确保「查看原文」原样保留被修复参数行；`mutationObserver.ts` 补检未监控父块并按序重挂失联缓存卡片；`geminiShorthandRecovery.ts` / `functionBlock.ts` 实现 Stop→idle 单次唤醒、`<code-block>` 外挂提示条防浅色页黑底黑字与完成后自动清理滞留气泡；`aistudioTurnGate.ts` / `conversationRoute.ts` / `input-chips.ts` / `automation.service.ts` 归一化 AI Studio `?model=...` 查询串首轮迁移与芯片对账。 | [JSONL 解析单测]（19 项）、[漂移分类单测]（6 项）、[Gemini DOM]（115/115）、[Gemini 胶囊兼容 DOM]（62/62）、[Playground DOM]（37/37） |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Gemini 胶囊兼容 DOM]: ../scripts/dom-tests/gemini-capsule-compat.test.ts
@@ -135,10 +136,24 @@ pnpm dlx tsx --test scripts/hybrid-tools/hybrid-tools.test.ts
 [图片气泡守卫单测]: ../pages/content/src/render_prescript/src/renderer/functionResultAttachmentGuard.test.ts
 [拖拽桥接单测]: ../chrome-extension/public/dragDropListener.test.ts
 [MCP 多配置单测]: ../chrome-extension/src/background/mcp-profiles.test.ts
+[漂移分类单测]: ../pages/content/src/render_prescript/src/recovery/driftClassifier.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.3.8（2026-12-29）
+
+- 隔离 worktree：`C:\Users\Jeff\.gemini\antigrav2x1\worktrees\MCP-SuperAssistant-G\issue22_fix_screenshots`（分支 `issue22_fix_screenshots`，已 rebase 至 `origin/custom` `63b3275` / `v0.3.7`，合入 Issue #22 统一漂移恢复与活跃命名空间未知工具自愈、`protocolText.ts` 围栏与闭合 `parameter` 裸 LF/CR/TAB 及非标准反斜杠有界容错、`extractJSONObjects` 查看原文单源收口、`mutationObserver.ts` 失联卡片按序重挂、浅色页 `<code-block>` 外挂提示条与完成清理，以及 AI Studio `?model=...` 首轮迁移芯片对账修复）。
+- 本机构建与自动化回归验证（Windows 11，版本 `0.3.8` / `v0.3.8`）：
+  - 构建与类型检查：生产构建 `pnpm clean:bundle`（9/9）+ `pnpm exec turbo build`（**13/13**）+ `pnpm generate:notices` 通过（`dist/manifest.json` 版本 `0.3.8`、`version_name` 为 `v0.3.8`，`dist/THIRD_PARTY_NOTICES.txt` 覆盖 22 个运行时依赖包并包含 `tree/v0.3.8` 链接）；`pnpm type-check` **11/11** 通过。
+  - 单元测试：`pnpm test:unit` **274 通过 / 0 失败 / 1 跳过**（Linux 专属 CLI 用例），覆盖新增 `driftClassifier.test.ts`（6 项）及扩充后的 `jsonFunctionParser.test.ts`（19 项，含 15KB+ 裸 LF/CRLF/TAB、反斜杠紧贴裸换行、View Raw 原样保留与 NUL/`description`/缺失引号等负向边界）。
+  - 无头 Chrome DOM 集成测试：`pnpm test:dom` 11 个套件共 **310 / 310 全部通过**（`aistudio.test.ts` 37/37、`aistudio-apps.test.ts` 18/18、`gemini.test.ts` 115/115、`gemini-navigation.test.ts` 2/2、`gemini-capsule-compat.test.ts` 62/62、`chatgpt.test.ts` 12/12、`mcp-error-propagation.test.ts` 11/11、`available-tools.test.tsx` 10/10、`instruction-manager.test.tsx` 11/11、`hybrid-closed-loop.test.ts` 1/1、`mcp-image-attachments.test.ts` 31/31）。
+- 实机 Chrome 网页验证（Windows 11 Chrome + 本地 WebCodex，加载本次构建 `dist/`）：
+  - **AI Studio Playground（`/app/prompts/new_chat?model=gemini-4-hydrogen` 与 `Neon`）**：验证带 `?model=...` 新对话首轮迁移至 `/app/prompts/<id>` 后，工具结果芯片不再消失或卡住，正常自动提交继续对话。
+  - **Gemini Web（浅色模式）**：完成确定性用例 1A（双卡 `run_shell` 首卡 `command` 含真实裸换行：两卡直接解析自动运行成功、无橘红告警与多余气泡，且修复后「查看原文」单源校验经 Codex 11/11 真实 DOM 探针与单测覆盖）、用例 1B（正文+简写 JSON：提示条挂载于深色 `<code-block>` 外部浅色页面背景，文字按钮清晰可见并可正常点击），以及多轮真实小任务回归运行均正常无异常。
+- 尚未实测范围：
+  - 推送后的云端 CI（`macos-verify`、`ubuntu-verify` 含打包 `.zip` 加载验收、`windows-launcher-verify` 与 `publish-release` 将随 `v0.3.8` 标签自动执行）、Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.3.7（2026-12-27）
 

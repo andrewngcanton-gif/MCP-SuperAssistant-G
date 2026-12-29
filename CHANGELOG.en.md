@@ -10,6 +10,12 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.8 (2026-12-29)
+
+- **Significantly fewer Gemini auto-execution stalls and dropped calls (#22).** Unified recovery for drifted `{"type":"function_call",...}` blocks, 3-key shorthand JSON, malformed protocol blocks, and invented tool names under active enabled MCP namespaces (never executing malformed calls directly—always guiding the model to resend in valid MCP format). Also fixed missed recovery scans after long >30s thinking phases and re-attaches cached cards in order if the host page re-renders mid-turn without losing in-flight results.
+- **Fixed long-script escape glitches, stray closing-fence tokens, View Raw omissions, and light-mode hint contrast.** Bounded framing repair now handles literal LF/CR/TAB and non-standard regex backslash escapes (e.g. `\s`, `\.`) inside closed `parameter` strings, as well as stray short tokens appended to a closing fence after a complete call block, while **View Raw** preserves those raw parameter lines verbatim. Recovery banners now mount outside dark `<code-block>` containers so they stay readable in light mode, and stale shorthand hints auto-clear once cards complete.
+- **Fixed Google AI Studio first-turn auto-submit from `?model=...` new-chat URLs.** When a new chat opened with query parameters (such as `/prompts/new_chat?model=...`) transitions to its formal chat URL, pending tool-result chips are migrated cleanly instead of being discarded or stalling before submission.
+
 ### v0.3.7 (2026-12-27)
 
 - **Added multi-profile MCP server configuration with Bearer Token and custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` server profiles in Extension Settings with Bearer Token support (stripping accidental `Bearer ` prefixes automatically), validated custom HTTP headers, and non-local plaintext HTTP warnings. Credentials stay in extension-isolated storage (IndexedDB) and are never exposed to web pages, while the sidebar gear menu `⚙` switches profiles safely without inline secrets.

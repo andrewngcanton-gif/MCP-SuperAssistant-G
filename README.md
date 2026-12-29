@@ -208,15 +208,15 @@ Once the proxy is running, verify that the default profile uses **SSE** at `http
 
 ## Changelog
 
+### v0.3.8 (2026-12-29)
+
+- **Fewer Gemini auto-run stalls on format glitches and long scripts (#22).** Recovers cleanly when the model emits drifted shorthand/pseudo-JSONL calls, invents a tool name under an active MCP server, adds stray characters after a closing code fence, or drops newline/regex escapes inside long scripts; keeps cards and in-flight results intact across page re-renders, and fixes dark-on-dark recovery hints and lingering banners in light mode.
+- **Fixed AI Studio first-turn auto-submit when opening chats with `?model=...`.** Tool results are no longer dropped when a new-chat URL with query parameters transitions to its permanent chat ID.
+
 ### v0.3.7 (2026-12-27)
 
 - **Added multi-profile MCP server configuration with Bearer Token and custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` server profiles in Extension Settings with extension-isolated credential storage (never exposed to web pages) and safe profile switching from the sidebar gear menu `⚙`; existing local configs migrate automatically into `Default`, with `401`/`403` error latching, per-origin permission checks, and revision-gated tool execution.
 - **Expanded InstructionManager import/export DOM regression tests.** Added headless Chrome tests for file read failures, missing fields, repeated same-file imports, and real Blob export/re-import round-trips.
-
-### v0.3.6 (2026-12-24)
-
-- **Added multi-preset Custom Instructions with one-click switching (#9).** Create, rename, delete, and switch up to 50 saved presets directly in the sidebar with live cross-tab sync, lossless upgrade from existing configs, v1-compatible single-preset export, and full-bundle merge or replace import.
-- **Added WebCodex image attachment quota guidance to initial prompts.** Guides the model to keep image inspection within ≤ 4 images per result and ≤ 8 images / 12 MiB per turn (splitting across turns), and to crop/resize > 4 MiB images via `run_shell` first.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

@@ -87,6 +87,20 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.8（2026-12-29）
+
+- **统一协议纯文本有界容错与原文展示单源收口（`protocolText.ts`、`jsonFunctionParser.ts`）：**
+  - 新增零 DOM 依赖模块 `pages/content/src/render_prescript/src/parser/protocolText.ts`：实现完整协议前缀校验的独立尾围栏候选剥离（解决完整闭合调用块末行粘连如 ```` ```發行 ```` 的窄后缀误判 `hasUnexpectedText`）；在 `parseProtocolRecord` 中仅针对已闭合且严格 `JSON.parse` 失败的 `parameter` 记录，执行字符串内有界修复——涵盖非标准反斜杠转义（`\s`、`\d`、`\.` 等）及裸 LF（`0x0A`）/ CR（`0x0D`，保留 CRLF）/ TAB（`0x09`）与反斜杠紧贴裸换行边界，继续严格拒绝其余 `0x00-0x1F` 控制字符、引号/括号结构损坏与非 `parameter` 记录（如 `description` 裸换行）。
+  - `jsonFunctionParser.ts` 按 segment 统一单/多调用完整性门禁，并在 `extractJSONObjects`（供 `<> 查看原文` 调用）中对 `{...}` 复用 `parseJsonObjectLenient` + `parseProtocolRecord` 校验并原样输出 `jsonStr`，修复被修复参数行在「查看原文」中缺失的问题。
+- **统一 Gemini 漂移分类、同命名空间未知工具自愈、Observer 卡片保活与提示条锚定/清理（#22）：**
+  - 新增零 DOM 依赖模块 `pages/content/src/render_prescript/src/recovery/driftClassifier.ts`：以静态有序 `DRIFT_RECOGNIZERS` 统一覆盖 `inlineCall`（含 3 键裸 JSON、`function_call` 内联参数与 `{name, parameters}` JSON Schema 拦截）、`pseudoJsonl` 与 `malformedProtocol`（含损坏长参数与未闭合结构），并支持按当前动态启用 MCP 工具目录的命名空间边界恢复编造工具名（如 `webcodex.read_project_files`），全程保持 0 执行、仅走 `NAK` 协议纠偏重传。
+  - `geminiShorthandRecovery.ts`、`geminiTurnGate.ts` 与 `functionBlock.ts`：正文作用域优先锁定 `message-content` / `[data-model-response-turn-id]` 并剥离宿主高峰提示卡等状态横幅；复用 `geminiTurnGate` 在 Stop 消失时派发单次 idle 唤醒突破 30s 盲区；恢复提示条与手动恢复入口共用 `resolveBannerAnchor` 挂载至可见 `<code-block>` 外部，消除浅色页深色代码块内黑底黑字；卡片进入终态或从未完成恢复完成时派发 `mcp:function-call-completed`，在整条回复无残留未完成卡与未处理漂移 `<pre>` 时自动清理过时 `[data-mcp-shorthand-hint]`（不误删手动错误入口）。
+  - `observer/mutationObserver.ts`：新增批内未监控 enclosing target 去重补检，以及源 `<pre>` 失联缓存卡片按 segment 顺序重挂机制，保留兄弟卡片顺序与运行中/已完成结果且不重置执行去重记录。
+- **AI Studio 带 `?model=...` 新对话首轮迁移与芯片对账修复（`aistudioTurnGate.ts`、`conversationRoute.ts`、`input-chips.ts`、`automation.service.ts`）：**
+  - 统一 AI Studio Playground 首轮路由与芯片归属比对为同源+同 `pathname` 归一化（容忍 `?model=...` 查询串与 `#hash`，继续拦截 `fromKey === toKey`、跨会话与 `/u/<n>/` 多账号切换）；`migrateFirstTurnToolResultChips` 校验 `sessionId` 且不覆写芯片原 `sessionId`，并将 `automation.service.ts` 3 处 `pruneChipsNotForHref` 收口至 `reconcileToolResultChips`；同步让 `scripts/dom-tests/run.mjs` 的 `location` mock 正确解析 `pathname`/`search`/`hash`。
+- **测试覆盖：**
+  - 新增 `driftClassifier.test.ts` 并扩充 `jsonFunctionParser.test.ts`（`pnpm test:unit` 增至 **274 通过 / 0 失败 / 1 跳过**）；扩充 `gemini.test.ts`（104 → 115）、`gemini-capsule-compat.test.ts`（59 → 62）与 `aistudio.test.ts`（32 → 37），11 套无头 Chrome DOM 测试共 **310 / 310 通过**。
+
 ### v0.3.7（2026-12-27）
 
 - **多 MCP 服务器配置管理、Bearer Token / 自定义请求头与隔离存储架构：**
