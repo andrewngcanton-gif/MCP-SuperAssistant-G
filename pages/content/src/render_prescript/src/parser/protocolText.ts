@@ -178,11 +178,19 @@ export const parseProtocolRecord = (
 };
 
 /**
- * Case 3 candidate trailing fence on a standalone last line:
- * 3+ backticks followed by a narrow Unicode letter/digit/whitespace suffix (bounded length,
- * rejecting quotes, brackets, braces, semicolons, and extra backticks).
+ * Case 3 candidate trailing fence (standalone last line or glued inline after `}`):
+ * 3+ backticks followed by a bounded narrow Unicode suffix (letters, marks, digits,
+ * non-code punctuation/symbols, and whitespace), explicitly rejecting code syntax
+ * (quotes, brackets, braces, semicolons, operators, and extra backticks).
  */
-const TRAILING_FENCE_CANDIDATE_RE = /^[ \t]*`{3,}[ \t]*([\p{L}\p{M}\p{N}\s]{1,32})$/u;
+const TRAILING_FENCE_LINE_RE = /^[ \t]*`{3,}[ \t]*([\p{L}\p{M}\p{N}\p{P}\p{S}\s]{1,32})$/u;
+const TRAILING_FENCE_INLINE_RE = /\}[ \t]*`{3,}[ \t]*([\p{L}\p{M}\p{N}\p{P}\p{S}\s]{1,32})$/u;
+const DISALLOWED_TRAILING_FENCE_CHAR_RE = /[;"'`()\[\]{}<>=\\/*+&|:$#@%^]/;
+
+const isAllowedTrailingFenceSuffix = (suffix: string): boolean => {
+  const trimmed = suffix.trim();
+  return trimmed.length > 0 && trimmed.length <= 24 && !DISALLOWED_TRAILING_FENCE_CHAR_RE.test(trimmed);
+};
 
 const isCompleteProtocolPrefix = (candidatePrefix: string): boolean => {
   if (!candidatePrefix) return false;
@@ -214,7 +222,7 @@ const isCompleteProtocolPrefix = (candidatePrefix: string): boolean => {
  * Strip only bounded protocol block wrappers:
  * - leading known language tag / Markdown opening fence / short localized copy prefix
  * - trailing optional Markdown closing fence (```)
- * - Case 3 standalone trailing fence line with narrow Unicode suffix, ONLY when the
+ * - Case 3 standalone or inline trailing fence with narrow Unicode suffix, ONLY when the
  *   preceding prefix is a completely valid protocol block ending with function_call_end.
  * Leaves code statements, JS/TS wrappers, JSON arrays, and prose intact so
  * readJsonObjectRecords reports hasUnexpectedText = true.
@@ -229,12 +237,20 @@ export const stripProtocolBlockWrappers = (raw: string): string => {
   const lastNewline = cleaned.lastIndexOf('\n');
   if (lastNewline !== -1) {
     const lastLine = cleaned.slice(lastNewline + 1);
-    const match = TRAILING_FENCE_CANDIDATE_RE.exec(lastLine);
-    if (match && match[1].trim().length <= 24) {
+    const match = TRAILING_FENCE_LINE_RE.exec(lastLine);
+    if (match && isAllowedTrailingFenceSuffix(match[1])) {
       const candidatePrefix = cleaned.slice(0, lastNewline).trim();
       if (isCompleteProtocolPrefix(candidatePrefix)) {
         return candidatePrefix;
       }
+    }
+  }
+
+  const inlineMatch = TRAILING_FENCE_INLINE_RE.exec(cleaned);
+  if (inlineMatch && isAllowedTrailingFenceSuffix(inlineMatch[1])) {
+    const candidatePrefix = cleaned.slice(0, inlineMatch.index + 1).trim();
+    if (isCompleteProtocolPrefix(candidatePrefix)) {
+      return candidatePrefix;
     }
   }
 

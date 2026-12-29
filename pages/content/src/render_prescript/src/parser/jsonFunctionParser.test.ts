@@ -515,6 +515,33 @@ test('Case 3: stripProtocolBlockWrappers strips standalone trailing fence with n
   ].join('\n');
   assert.ok(stripProtocolBlockWrappers(incompleteWithFence).includes('發行'));
   assert.equal(containsJSONFunctionCalls(fakeBlock(incompleteWithFence)).detectionStatus, 'not_mcp');
+
+  // Inline trailing fence glued directly after `}` (no newline) + Hangul/CJK/punctuation suffix
+  const inlineSamples = [
+    `${validPrefix}\`\`\` 방`,
+    `${validPrefix} \`\`\` 發行`,
+    `${validPrefix}\n\`\`\`。`,
+    `${validPrefix}\n\`\`\` —`,
+    `${validPrefix}\`\`\` 방。`,
+  ];
+  for (const sample of inlineSamples) {
+    const sampleInfo = containsJSONFunctionCalls(fakeBlock(sample));
+    assert.equal(sampleInfo.detectionStatus, 'confirmed_mcp', `must accept ${sample}`);
+    assert.equal(sampleInfo.isComplete, true, `must be complete: ${sample}`);
+    assert.equal(splitJSONFunctionSegments(sample).length, 1);
+  }
+
+  // Inline trailing fence on incomplete prefix or with code punctuation must stay rejected
+  const badInlineSamples = [
+    '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}\n{"type": "parameter", "key": "command", "value": "echo 1"}``` 방',
+    `${validPrefix}\`\`\` ;`,
+    `${validPrefix}\`\`\` "str"`,
+    `${validPrefix}\`\`\` ()`,
+    `${validPrefix}\`\`\` \`\`\``,
+  ];
+  for (const sample of badInlineSamples) {
+    assert.equal(containsJSONFunctionCalls(fakeBlock(sample)).detectionStatus, 'not_mcp', `must reject ${sample}`);
+  }
 });
 
 test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accurately while malformed structures stay rejected', async () => {
