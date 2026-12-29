@@ -110,17 +110,32 @@ export const extractJSONObjects = (content: string): string[] => {
 
       if (depth === 0) {
         const jsonStr = content.substring(startIndex, i);
-        // Validate it's actually JSON with expected structure (with bounded trailing-comma fallback)
+        // Validate it's actually JSON with expected structure (reusing the shared lenient +
+        // bounded parameter record parser for objects, and trailing-comma fallback for arrays).
         let parsed: unknown = null;
-        try {
-          parsed = JSON.parse(jsonStr);
-        } catch {
-          const repaired = stripTrailingCommasOutsideStrings(jsonStr);
-          if (repaired !== jsonStr) {
-            try {
-              parsed = JSON.parse(repaired);
-            } catch {
-              parsed = null;
+        if (startChar === '{') {
+          const lenient = parseJsonObjectLenient(jsonStr);
+          parsed =
+            lenient.parsed ??
+            parseProtocolRecord({
+              raw: jsonStr,
+              start: startIndex,
+              end: i,
+              parsed: null,
+              error: lenient.error,
+              repairedTrailingComma: lenient.repairedTrailingComma,
+            }).parsed;
+        } else {
+          try {
+            parsed = JSON.parse(jsonStr);
+          } catch {
+            const repaired = stripTrailingCommasOutsideStrings(jsonStr);
+            if (repaired !== jsonStr) {
+              try {
+                parsed = JSON.parse(repaired);
+              } catch {
+                parsed = null;
+              }
             }
           }
         }

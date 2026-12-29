@@ -518,8 +518,14 @@ test('Case 3: stripProtocolBlockWrappers strips standalone trailing fence with n
 });
 
 test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accurately while malformed structures stay rejected', async () => {
-  const { containsJSONFunctionCalls, analyzeJSONSegment, extractJSONParameters, splitJSONFunctionSegments } =
-    await loadParser();
+  const {
+    containsJSONFunctionCalls,
+    analyzeJSONSegment,
+    extractJSONParameters,
+    extractJSONObjects,
+    extractCleanContent,
+    splitJSONFunctionSegments,
+  } = await loadParser();
   const { classifyGeminiDrift } = await import('../recovery/driftClassifier');
 
   // 15KB+ dual-call run_shell payload mimicking real Gemini output with literal LF, CRLF, TAB,
@@ -557,6 +563,26 @@ test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accu
   assert.ok(params1.command.includes("const tail = 'c\\\nd';"), 'escaped backslash before literal LF must preserve backslash and LF');
   assert.equal(extractJSONParameters(segs[1]).command, 'node --check app.js');
 
+  // View-raw extraction (extractJSONObjects / extractCleanContent) must keep repaired parameter records verbatim
+  const rawObjects1 = extractJSONObjects(segs[0]);
+  assert.equal(rawObjects1.length, 5, 'repaired literal-newline parameter record must not be dropped from View Raw');
+  assert.ok(
+    rawObjects1[3].includes('weekDates.map((d) => {\n\tconst x = 1;\r\n'),
+    'View Raw must preserve the verbatim literal newline/tab/CRLF slice',
+  );
+  assert.ok(
+    extractCleanContent(`jsonl\n${segs[0]}`).includes('weekDates.map((d) => {\n\tconst x = 1;\r\n'),
+    'extractCleanContent must retain the repaired parameter line verbatim',
+  );
+  const regexEscapeCall = [
+    '{"type": "function_call_start", "name": "webcodex.search_project_texts", "call_id": 3}',
+    '{"type": "parameter", "key": "pattern", "value": "foo\\s+bar"}',
+    '{"type": "function_call_end", "call_id": 3}',
+  ].join('\n');
+  const rawRegexObjects = extractJSONObjects(regexEscapeCall);
+  assert.equal(rawRegexObjects.length, 3, 'repaired non-standard backslash parameter record must stay in View Raw');
+  assert.ok(rawRegexObjects[1].includes('"foo\\s+bar"'));
+
   // Negative 1: unsupported control characters (NUL / BEL) inside parameter must stay rejected
   const nulControl = [
     '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
@@ -565,6 +591,7 @@ test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accu
   ].join('\n');
   assert.equal(analyzeJSONSegment(nulControl).isComplete, false);
   assert.equal(extractJSONParameters(nulControl).command, undefined);
+  assert.equal(extractJSONObjects(nulControl).length, 2, 'NUL-corrupted parameter must stay omitted by extractJSONObjects');
 
   // Negative 2: literal newline inside description (non-parameter record) stays rejected
   const literalInDescription = [
@@ -574,6 +601,7 @@ test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accu
     '{"type": "function_call_end", "call_id": 1}',
   ].join('\n');
   assert.equal(analyzeJSONSegment(literalInDescription).isComplete, false);
+  assert.equal(extractJSONObjects(literalInDescription).length, 3, 'literal-newline description must stay omitted by extractJSONObjects');
 
   // Negative 3: missing closing quote glued to next JSONL parameter line stays rejected
   const missingQuoteGlued = [
