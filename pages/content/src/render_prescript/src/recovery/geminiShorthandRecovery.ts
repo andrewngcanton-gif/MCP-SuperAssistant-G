@@ -376,6 +376,9 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
   }
 
   const clone = response.cloneNode(true) as Element;
+  if (clone.matches('app-chat-turns-agent')) {
+    clone.querySelectorAll(':scope > h3').forEach(node => node.remove());
+  }
   clone
     .querySelectorAll(
       [
@@ -391,6 +394,9 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
         'mat-icon',
         '.mat-icon',
         'model-thoughts',
+        'app-thinking-timeline',
+        'app-chat-turns-response-footer',
+        'ai-element-action-bar',
         '[data-test-id*="thought" i]',
         '[class*="thinking" i]',
         '[class*="thought" i]',

@@ -13,10 +13,10 @@ import {
 } from './geminiDom';
 
 export const GEMINI_COMPOSER_ROOT_SELECTOR =
-  '.input-area-container, .chat-input-container, .input-area, .text-input-field, input-area-v2, input-container, form';
+  '.input-area-container, .chat-input-container, .input-area, .text-input-field, input-area-v2, input-container, form, app-composer, app-chat-input-area';
 
 export const DEFAULT_GEMINI_CHAT_INPUT_SELECTOR =
-  'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]';
+  'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, app-composer-input [contenteditable="true"][role="textbox"], app-composer-input [contenteditable="true"], div[contenteditable="true"]';
 
 const GEMINI_EDITOR_SELECTOR = '[data-lexical-editor="true"], .ql-editor, [contenteditable="true"], textarea';
 
@@ -37,10 +37,16 @@ const NON_COMPOSER_CHROME_SELECTOR = [
   'dialog',
   'mat-dialog-container',
   '.cdk-overlay-container',
+  'app-sidebar',
+  'app-skill-details-dialog',
+  'app-confirm-dialog',
+  'app-environment-details-dialog',
+  'app-save-routine-modal',
+  'app-diagnostic-dialog',
 ].join(', ');
 
 const NON_COMPOSER_BOUNDARY_SELECTOR =
-  'main, [role="main"], article, .chat-web, .main-content, .conversation-container';
+  'main, [role="main"], article, .chat-web, .main-content, .conversation-container, app-chat-page, app-chat-transcript';
 
 export interface GeminiComposerContext {
   input: HTMLElement;
@@ -99,6 +105,7 @@ const NON_SEND_ICON_NAMES = new Set([
   'volume_up',
   // Attach / upload / add / media
   'add',
+  'add_2',
   'add_circle',
   'add_circle_outline',
   'add_photo_alternate',
@@ -477,6 +484,65 @@ export function findGeminiCapsuleButtonInsertionPoint(
     insertAfter: directChild && directChild.parentElement === columnEl ? directChild : null,
     isCapsule: true,
   };
+}
+
+const ENTERPRISE_ADD_MENU_ICON_NAMES = new Set([
+  'add_2',
+  'add',
+  'add_circle',
+  'add_circle_outline',
+]);
+
+const ENTERPRISE_MODEL_DROPDOWN_ICON_NAMES = new Set([
+  'keyboard_arrow_down',
+  'expand_more',
+  'arrow_drop_down',
+]);
+
+/**
+ * Locate the leading horizontal action strip next to the `+` (`add_2`) menu trigger inside
+ * Gemini Business / Enterprise (`<app-composer>`), avoiding the model switcher dropdown.
+ */
+export function findGeminiEnterpriseButtonInsertionPoint(
+  chatInputSelector: string = DEFAULT_GEMINI_CHAT_INPUT_SELECTOR,
+): { container: Element; insertAfter: Element | null; isCapsule: true } | null {
+  const found = findGeminiChatInputElement(chatInputSelector);
+  if (!found) return null;
+  const composerInput = found.closest('app-composer-input');
+  if (!composerInput) return null;
+
+  const composer = composerInput.closest('app-composer') as HTMLElement | null;
+  if (
+    !composer ||
+    !isGeminiElementVisible(composer) ||
+    composer.closest(NON_COMPOSER_CHROME_SELECTOR) ||
+    composer.closest(EXTENSION_UI_SELECTOR)
+  ) {
+    return null;
+  }
+
+  const menuCandidates = Array.from(composer.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')).filter(
+    btn => {
+      if (!isGeminiElementVisible(btn)) return false;
+      if (btn.closest(EXTENSION_UI_SELECTOR)) return false;
+      if (btn.closest('app-composer-model-menu, app-composer-environments-menu')) return false;
+      if (isGeminiStopControl(btn)) return false;
+      if (looksLikeGeminiSendControl(btn, { insideComposer: true })) return false;
+      const icons = extractVisibleIconNames(btn);
+      if (icons.some(name => ENTERPRISE_MODEL_DROPDOWN_ICON_NAMES.has(name))) return false;
+      return true;
+    },
+  );
+
+  const addBtn =
+    menuCandidates.find(btn => extractVisibleIconNames(btn).some(name => ENTERPRISE_ADD_MENU_ICON_NAMES.has(name))) ??
+    menuCandidates[0] ??
+    null;
+  if (!addBtn) return null;
+
+  const container = addBtn.parentElement;
+  if (!container || !composer.contains(container)) return null;
+  return { container, insertAfter: addBtn, isCapsule: true };
 }
 
 export function resolveActiveGeminiComposer(options?: {

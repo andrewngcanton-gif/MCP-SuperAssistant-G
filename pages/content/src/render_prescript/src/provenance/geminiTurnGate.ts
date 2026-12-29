@@ -160,16 +160,28 @@ export const markGeminiToolResultSent = (detail: {
 
 export const getGeminiToolResultSent = (): Readonly<GeminiToolResultSent> | null => lastToolResultSent;
 
-export const isGeminiNewChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(path);
-export const isGeminiConcreteChatPath = (path: string): boolean => /^(?:\/u\/\d+)?\/app\/[^/?#]+/i.test(path);
+export const isGeminiEnterpriseNewChatPath = (path: string): boolean =>
+  /^(?:\/cid\/[^/?#]+)\/?(?:\?.*)?$/i.test(path);
+export const isGeminiEnterpriseConcreteChatPath = (path: string): boolean =>
+  /^(?:\/cid\/[^/?#]+\/sessions\/[^/?#]+)\/?(?:\?.*)?$/i.test(path);
+export const isGeminiEnterpriseChatPath = (path: string): boolean =>
+  isGeminiEnterpriseNewChatPath(path) || isGeminiEnterpriseConcreteChatPath(path);
 
-const getGeminiUserPrefix = (path: string): string => {
-  const match = /^\/u\/(\d+)(?:\/|$)/i.exec(path);
-  return match ? match[1] : "";
+export const isGeminiNewChatPath = (path: string): boolean =>
+  /^(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(path) || isGeminiEnterpriseNewChatPath(path);
+export const isGeminiConcreteChatPath = (path: string): boolean =>
+  /^(?:\/u\/\d+)?\/app\/[^/?#]+/i.test(path) || isGeminiEnterpriseConcreteChatPath(path);
+
+export const getGeminiConversationScopeKey = (path: string): string => {
+  const cidMatch = /^\/cid\/([^/?#]+)(?:\/|$|\?)/i.exec(path);
+  if (cidMatch) return `cid:${cidMatch[1].toLowerCase()}`;
+  const userMatch = /^\/u\/(\d+)(?:\/|$|\?)/i.exec(path);
+  if (userMatch) return `u:${userMatch[1]}`;
+  return "u:";
 };
 
 const isSameGeminiLandingToConcrete = (fromPath: string, toPath: string): boolean =>
-  getGeminiUserPrefix(fromPath) === getGeminiUserPrefix(toPath) &&
+  getGeminiConversationScopeKey(fromPath) === getGeminiConversationScopeKey(toPath) &&
   isGeminiNewChatPath(fromPath) &&
   isGeminiConcreteChatPath(toPath);
 
@@ -301,7 +313,7 @@ const findPrecedingUserQuery = (target: Element): Element | null => {
 
 const NON_TURN_WRAPPER_SELECTOR = GEMINI_TURN_WRAPPER_BOUNDARY_SELECTOR;
 const COMPOSER_DESCENDANT_SELECTOR =
-  ".ql-editor, .input-area, .input-area-container, .chat-input-container, textarea, [contenteditable='true']";
+  ".ql-editor, .input-area, .input-area-container, .chat-input-container, textarea, [contenteditable='true'], app-composer, app-composer-input";
 const GENERIC_WRAPPER_ID_RE =
   /^(?:app|root|main|chat|history|messages|conversation|conversations|container|content|wrapper)$/i;
 
@@ -318,9 +330,13 @@ const resolveTurnContainer = (mr: Element | null): Element | null => {
   // The response's own IDs are collected separately. Include its enclosing turn
   // even when the response also carries a data-response-id.
   const explicit = mr.parentElement?.closest(
-    ".conversation-container, [data-turn-id], [data-response-id], [data-message-id]",
+    ".conversation-container, [data-turn-id], [data-row-key], [data-response-id], [data-message-id]",
   ) ?? null;
   if (isSingleTurnContainer(explicit)) return explicit;
+
+  if (mr.matches("[data-turn-id], [data-row-key]") && isSingleTurnContainer(mr)) {
+    return mr;
+  }
 
   let parent = mr.parentElement;
   for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
@@ -683,6 +699,7 @@ const ensureGeminiGateDomObserver = (): void => {
             (m.attributeName === "id" ||
               m.attributeName === "data-response-id" ||
               m.attributeName === "data-turn-id" ||
+              m.attributeName === "data-row-key" ||
               m.attributeName === "data-message-id" ||
               m.attributeName === GEMINI_MODEL_RESPONSE_TURN_ID_ATTR)),
       );
@@ -705,6 +722,7 @@ const ensureGeminiGateDomObserver = (): void => {
       "id",
       "data-response-id",
       "data-turn-id",
+      "data-row-key",
       "data-message-id",
       GEMINI_MODEL_RESPONSE_TURN_ID_ATTR,
       "data-test-id",
@@ -860,7 +878,7 @@ export const notifyGeminiRegeneration = (controlHint?: Element | null): void => 
   let targetResponse: Element | null = closestGeminiModelResponse(controlHint ?? null);
   if (!targetResponse && controlHint) {
     const turnContainer = controlHint.closest(
-      ".conversation-container, [data-turn-id], [data-response-id], [data-message-id], [data-testid='latest-turn-exchange']",
+      ".conversation-container, [data-turn-id], [data-row-key], [data-response-id], [data-message-id], [data-testid='latest-turn-exchange']",
     );
     targetResponse = turnContainer?.querySelector(GEMINI_MODEL_RESPONSE_SELECTOR) || null;
   }

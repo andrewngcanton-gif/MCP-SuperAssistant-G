@@ -2,7 +2,7 @@ import { CONFIG } from '../core/config';
 import { rememberAistudioRenderedChunk } from '../provenance/aistudioTurnGate';
 import {
   GEMINI_USER_PROMPT_CONTENT_SELECTOR,
-  isGeminiCapsuleUserPromptContent,
+  isGeminiNonDestructiveUserPromptContent,
 } from '../provenance/geminiDom';
 import { isGeminiHost } from '../provenance/geminiTurnGate';
 import { applyThemeClass } from '../utils/themeDetector';
@@ -345,7 +345,7 @@ const replaceBlockContent = (block: HTMLElement, newContent: HTMLElement): void 
 };
 
 const isNonDestructiveHost = (block: HTMLElement): boolean =>
-  isGeminiHost() && isGeminiCapsuleUserPromptContent(block);
+  isGeminiHost() && isGeminiNonDestructiveUserPromptContent(block);
 
 const deleteRenderedCardIdsIn = (root: Element): void => {
   const directId = root.getAttribute('data-block-id');

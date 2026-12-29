@@ -5,6 +5,7 @@ import { logMessage } from '@src/utils/helpers';
 import Sidebar from './Sidebar';
 import type { UserPreferences } from '@src/types/stores';
 import { initialUserPreferences, useUIStore } from '@src/stores/ui.store';
+import { isGeminiEnterpriseChatPath } from '@src/render_prescript/src/provenance/geminiTurnGate';
 
 // Helper function to get preferences from Zustand store
 const getZustandPreferences = (): UserPreferences => {
@@ -675,8 +676,11 @@ export class SidebarManager extends BaseSidebarManager {
    */
   private isNavigationEvent(): boolean {
     // If we're on a supported site and the URL is still valid, this is likely navigation
-    return window.location.hostname === 'gemini.google.com' && 
-           window.location.href.includes('/app');
+    const host = window.location.hostname.toLowerCase();
+    if (host === 'gemini.google.com' && window.location.href.includes('/app')) {
+      return true;
+    }
+    return host === 'enterprise.gemini.google.com' && isGeminiEnterpriseChatPath(window.location.pathname);
   }
 
   /**

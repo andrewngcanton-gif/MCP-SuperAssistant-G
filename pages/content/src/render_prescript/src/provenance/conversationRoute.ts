@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
+  getGeminiConversationScopeKey,
   getGeminiTurnSessionId,
   isGeminiConcreteChatPath,
   isGeminiFirstTurnMigrationAllowed,
@@ -44,11 +45,6 @@ function parseHref(href: string): URL | null {
   }
 }
 
-function getGeminiUserPrefix(pathname: string): string {
-  const match = /^\/u\/(\d+)(?:\/|$)/i.exec(pathname);
-  return match ? match[1] : '';
-}
-
 export function isFirstTurnIdMigration(fromHref: string, toHref: string): boolean {
   if (!fromHref || !toHref || fromHref === toHref) return false;
   const fromUrl = parseHref(fromHref);
@@ -56,7 +52,7 @@ export function isFirstTurnIdMigration(fromHref: string, toHref: string): boolea
   if (!fromUrl || !toUrl || fromUrl.origin !== toUrl.origin) return false;
   if (GEMINI_HOST_RE.test(fromUrl.hostname)) {
     if (
-      getGeminiUserPrefix(fromUrl.pathname) !== getGeminiUserPrefix(toUrl.pathname) ||
+      getGeminiConversationScopeKey(fromUrl.pathname) !== getGeminiConversationScopeKey(toUrl.pathname) ||
       !isGeminiNewChatPath(fromUrl.pathname) ||
       !isGeminiConcreteChatPath(toUrl.pathname)
     ) {

@@ -3,9 +3,13 @@ import type { AdapterCapability, PluginContext, ChipAnchors, ComposerSnapshot, A
 import { adapterConfigManager, type AdapterConfig } from './defaultConfigs';
 import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
-import { notifyGeminiSubmission } from '../../render_prescript/src/provenance/geminiTurnGate';
+import {
+  isGeminiEnterpriseChatPath,
+  notifyGeminiSubmission,
+} from '../../render_prescript/src/provenance/geminiTurnGate';
 import {
   findGeminiCapsuleButtonInsertionPoint,
+  findGeminiEnterpriseButtonInsertionPoint,
   findGeminiChatInputElement,
   findUsableGeminiSendControl,
   findVisibleGeminiStopControl,
@@ -66,12 +70,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   // Legacy selectors as fallbacks (will be removed once config system is stable)
   private readonly fallbackSelectors = {
-    CHAT_INPUT: 'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, div[contenteditable="true"]',
+    CHAT_INPUT: 'div[data-test-id="prompt-input"][data-lexical-editor="true"], div.ql-editor.textarea.new-input-ui p, .ql-editor p, app-composer-input [contenteditable="true"][role="textbox"], app-composer-input [contenteditable="true"], div[contenteditable="true"]',
     SUBMIT_BUTTON: 'button.send-button, button.mat-mdc-icon-button.send-button, button[aria-label*="Send"], button[data-test-id="send-button"], button[data-testid="send-button"]',
     FILE_UPLOAD_BUTTON: 'button[aria-label="Add files"], button[aria-label*="attach"]',
     FILE_INPUT: 'input[type="file"]',
     MAIN_PANEL: '.chat-web, .main-content, .conversation-container',
-    DROP_ZONE: 'div[xapfileselectordropzone], .text-input-field, .input-area, .ql-editor, .chat-input-container',
+    DROP_ZONE: 'div[xapfileselectordropzone], .text-input-field, .input-area, .ql-editor, .chat-input-container, app-composer, app-composer-input',
     FILE_PREVIEW: '.file-preview, .xap-filed-upload-preview, .attachment-preview',
     BUTTON_INSERTION_CONTAINER: '.leading-actions-wrapper, .input-area .actions, .chat-input-actions',
     FALLBACK_INSERTION: '.input-area, .chat-input-container, .conversation-input'
@@ -614,7 +618,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     const composerRoot = this.resolveComposerRoot(input) as HTMLElement | null;
     if (!composerRoot) return null;
 
-    const stopSelector = 'main, [role="main"], .chat-web, .main-content, .conversation-container';
+    const stopSelector = 'main, [role="main"], .chat-web, .main-content, .conversation-container, app-chat-page, app-chat-transcript';
     const isSafeVerticalContainer = (el: HTMLElement): boolean => {
       if (el.matches('.text-input-field')) return false;
       const cs = getComputedStyle(el);
@@ -893,7 +897,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     const selector = this.getSelector('fileInput');
     const insideRoot = root.querySelector<HTMLInputElement>(selector);
     if (insideRoot && !insideRoot.disabled) return insideRoot;
-    const wrapper = root.closest('input-area-v2, .input-area-container, .prompt-input-container, form');
+    const wrapper = root.closest('input-area-v2, .input-area-container, .prompt-input-container, form, app-composer, app-chat-input-area');
     const insideWrapper = wrapper?.querySelector<HTMLInputElement>(selector) ?? null;
     return insideWrapper && !insideWrapper.disabled ? insideWrapper : null;
   }
@@ -1259,6 +1263,19 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     if (!isGeminiHost) {
       this.context.logger.debug(`Host ${currentHost} not supported by Gemini adapter`);
       return false;
+    }
+
+    if (currentHost.toLowerCase() === 'enterprise.gemini.google.com') {
+      const pathname = window.location.pathname;
+      const isSupported =
+        /^https:\/\/enterprise\.gemini\.google\.com(?:\/|\?|#|$)/i.test(currentUrl) &&
+        (pathname === '/' || isGeminiEnterpriseChatPath(pathname));
+      if (isSupported) {
+        this.context.logger.debug(`Gemini adapter supports current page: ${currentUrl}`);
+      } else {
+        this.context.logger.debug(`URL pattern not supported: ${currentUrl}`);
+      }
+      return isSupported;
     }
 
     // Check if we're on a supported Gemini page (not just the homepage)
@@ -1846,6 +1863,13 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     if (capsulePoint) {
       this.context.logger.debug('Found capsule composer button insertion point');
       return capsulePoint;
+    }
+
+    // Gemini Business / Enterprise (<app-composer>): mount next to the leading `+` (`add_2`) menu button
+    const enterprisePoint = findGeminiEnterpriseButtonInsertionPoint(this.getSelector('chatInput'));
+    if (enterprisePoint) {
+      this.context.logger.debug('Found enterprise composer button insertion point');
+      return enterprisePoint;
     }
 
     this.context.logger.debug('Could not find suitable insertion point for MCP popover');
