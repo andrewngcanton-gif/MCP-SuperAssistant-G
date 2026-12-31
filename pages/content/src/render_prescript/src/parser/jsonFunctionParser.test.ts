@@ -471,7 +471,7 @@ test('Issue #22 / Case 6 & 7: structurally corrupted parameters block completion
   assert.equal(analyzeJSONSegment(mixedSegs[1]).isComplete, false);
 });
 
-test('Case 3: stripProtocolBlockWrappers strips standalone trailing fence with narrow Unicode suffix only for valid complete protocol prefix', async () => {
+test('Case 3: stripProtocolBlockWrappers strips standalone or inline trailing fence with bounded short suffix only for valid complete protocol prefix', async () => {
   const { containsJSONFunctionCalls, splitJSONFunctionSegments, stripProtocolBlockWrappers } = await loadParser();
 
   const case3 = [
@@ -490,31 +490,91 @@ test('Case 3: stripProtocolBlockWrappers strips standalone trailing fence with n
   assert.equal(info.isComplete, true);
   assert.equal(splitJSONFunctionSegments(case3).length, 2);
 
-  // Reject trailing fence with code punctuation (semicolon/quotes/braces/extra backticks) or non-protocol prefix
-  const badSuffixes = [
-    '``` ;',
-    '``` "str"',
-    '``` ()',
-    '``` ```',
-    '``` ' + 'a'.repeat(40),
-  ];
   const validPrefix = [
     '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
     '{"type": "function_call_end", "call_id": 1}',
   ].join('\n');
-  for (const suffix of badSuffixes) {
-    const raw = `${validPrefix}\n${suffix}`;
-    assert.equal(containsJSONFunctionCalls(fakeBlock(raw)).detectionStatus, 'not_mcp', `must reject ${suffix}`);
+
+  // Positive cases: inline attached, standalone punctuation/dash/ellipsis/internal space, 12-code-point boundary, single-line
+  const goodSamples: Array<{ label: string; raw: string; expectedSegments: number }> = [
+    { label: 'inline 방', raw: `${validPrefix}\`\`\` 방`, expectedSegments: 1 },
+    { label: 'inline spaced 發行', raw: `${validPrefix} \`\`\` 發行`, expectedSegments: 1 },
+    { label: 'inline 방。', raw: `${validPrefix}\`\`\` 방。`, expectedSegments: 1 },
+    { label: 'standalone 。', raw: `${validPrefix}\n\`\`\`。`, expectedSegments: 1 },
+    { label: 'standalone —', raw: `${validPrefix}\n\`\`\` —`, expectedSegments: 1 },
+    { label: 'standalone …', raw: `${validPrefix}\n\`\`\` …`, expectedSegments: 1 },
+    { label: 'standalone internal space 發行 。', raw: `${validPrefix}\n\`\`\` 發行 。`, expectedSegments: 1 },
+    { label: 'inline latin output', raw: `${validPrefix}\`\`\` output`, expectedSegments: 1 },
+    { label: 'exact 12 code points', raw: `${validPrefix}\`\`\` ${'a'.repeat(12)}`, expectedSegments: 1 },
+    {
+      label: 'single-line no newline',
+      raw: '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}{"type": "function_call_end", "call_id": 1}``` 방',
+      expectedSegments: 1,
+    },
+    {
+      label: 'multi-call inline trailing fence',
+      raw: [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
+        '{"type": "parameter", "key": "command", "value": "echo 1"}',
+        '{"type": "function_call_end", "call_id": 1}',
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo 2"}',
+        '{"type": "function_call_end", "call_id": 2}``` 방。',
+      ].join('\n'),
+      expectedSegments: 2,
+    },
+  ];
+  for (const sample of goodSamples) {
+    const res = containsJSONFunctionCalls(fakeBlock(sample.raw));
+    assert.equal(res.detectionStatus, 'confirmed_mcp', `must accept ${sample.label}`);
+    assert.equal(res.hasFunctionCalls, true, `must detect calls for ${sample.label}`);
+    assert.equal(res.isComplete, true, `must be complete for ${sample.label}`);
+    assert.equal(splitJSONFunctionSegments(sample.raw).length, sample.expectedSegments, `segment count for ${sample.label}`);
   }
 
-  // Incomplete prefix (missing function_call_end) must NOT strip trailing fence suffix
-  const incompleteWithFence = [
+  // Reject trailing fence with code punctuation, quotes, brackets, extra backticks, symbols, cross-newline, length > 12, or long monologue
+  const badSamples: Array<{ label: string; raw: string }> = [
+    { label: '13 code points', raw: `${validPrefix}\`\`\` ${'a'.repeat(13)}` },
+    { label: 'cross-newline', raw: `${validPrefix}\`\`\`\n방` },
+    { label: 'semicolon', raw: `${validPrefix}\`\`\` ;` },
+    { label: 'double quotes', raw: `${validPrefix}\`\`\` "str"` },
+    { label: 'single quotes', raw: `${validPrefix}\`\`\` 'str'` },
+    { label: 'curly quotes', raw: `${validPrefix}\`\`\` “注”` },
+    { label: 'corner brackets', raw: `${validPrefix}\`\`\` 「注」` },
+    { label: 'ascii parens', raw: `${validPrefix}\`\`\` ()` },
+    { label: 'fullwidth parens', raw: `${validPrefix}\`\`\` （注）` },
+    { label: 'backtick char', raw: `${validPrefix}\`\`\` \`x` },
+    { label: 'double fence', raw: `${validPrefix}\`\`\` \`\`\`` },
+    { label: 'tildes', raw: `${validPrefix}\`\`\` ~~~` },
+    { label: 'equals operator', raw: `${validPrefix}\`\`\` a=1` },
+    { label: 'emoji symbol', raw: `${validPrefix}\`\`\` 🔥` },
+    { label: 'standalone semicolon', raw: `${validPrefix}\n\`\`\` ;` },
+    { label: 'long english monologue', raw: `${validPrefix}\n\`\`\` Legal? No, stop! I'll delete that mentally...` },
+    { label: 'unexpected text before inline fence', raw: `${validPrefix} foo \`\`\` 방` },
+  ];
+  for (const sample of badSamples) {
+    assert.equal(
+      containsJSONFunctionCalls(fakeBlock(sample.raw)).detectionStatus,
+      'not_mcp',
+      `must reject ${sample.label}`,
+    );
+  }
+
+  // Incomplete prefix (missing function_call_end) must NOT strip trailing fence suffix (standalone or inline)
+  const incompleteStandalone = [
     '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
     '{"type": "parameter", "key": "command", "value": "echo 1"}',
     '``` 發行',
   ].join('\n');
-  assert.ok(stripProtocolBlockWrappers(incompleteWithFence).includes('發行'));
-  assert.equal(containsJSONFunctionCalls(fakeBlock(incompleteWithFence)).detectionStatus, 'not_mcp');
+  assert.ok(stripProtocolBlockWrappers(incompleteStandalone).includes('發行'));
+  assert.equal(containsJSONFunctionCalls(fakeBlock(incompleteStandalone)).detectionStatus, 'not_mcp');
+
+  const incompleteInline = [
+    '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
+    '{"type": "parameter", "key": "command", "value": "echo 1"}``` 방',
+  ].join('\n');
+  assert.ok(stripProtocolBlockWrappers(incompleteInline).includes('방'));
+  assert.equal(containsJSONFunctionCalls(fakeBlock(incompleteInline)).detectionStatus, 'not_mcp');
 });
 
 test('Literal LF/CRLF/TAB inside closed parameter strings are repaired byte-accurately while malformed structures stay rejected', async () => {

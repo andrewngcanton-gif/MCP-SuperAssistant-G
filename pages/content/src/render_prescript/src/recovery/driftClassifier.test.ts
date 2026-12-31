@@ -286,13 +286,34 @@ test('malformed_protocol covers unexpected text, swallowed end, and structurally
   assert.equal(m3?.driftKind, 'malformed_protocol');
   assert.equal(m3?.reason, 'unexpected_text');
 
-  // 4. Valid complete JSONL (including regex backslash repair) must NOT classify as malformed_protocol
+  // 4. Valid complete JSONL (including regex backslash repair and allowed Case 3 trailing fences) must NOT classify as malformed_protocol
   const validRegexJsonl = [
     '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
     String.raw`{"type": "parameter", "key": "command", "value": "rg '\s+\d+'"}`,
     '{"type": "function_call_end", "call_id": 1}',
   ].join('\n');
   assert.equal(classifyGeminiDrift(validRegexJsonl), null);
+
+  const allowedCase3Samples = [
+    `${validRegexJsonl}\`\`\` 방`,
+    `${validRegexJsonl} \`\`\` 發行`,
+    `${validRegexJsonl}\n\`\`\`。`,
+    `${validRegexJsonl}\n\`\`\` —`,
+    `${validRegexJsonl}\`\`\` 방。`,
+  ];
+  for (const sample of allowedCase3Samples) {
+    assert.equal(classifyGeminiDrift(sample), null, `allowed Case 3 sample must not classify as drift: ${sample}`);
+  }
+
+  // 4b. Incomplete call with inline trailing fence and complete call with long monologue still classify as malformed_protocol
+  const incompleteInlineFence = [
+    '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 1}',
+    '{"type": "parameter", "key": "command", "value": "ls"}``` 방',
+  ].join('\n');
+  assert.equal(classifyGeminiDrift(incompleteInlineFence)?.driftKind, 'malformed_protocol');
+
+  const monologueAfterFence = `${validRegexJsonl}\n\`\`\` Legal? No, stop! I'll delete that mentally...`;
+  assert.equal(classifyGeminiDrift(monologueAfterFence)?.driftKind, 'malformed_protocol');
 
   // 5. P1 negative samples (JS/TS code, JSON arrays) must NOT classify as malformed_protocol
   const p1Samples = [

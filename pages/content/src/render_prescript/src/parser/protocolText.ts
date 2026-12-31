@@ -6,8 +6,9 @@
  *
  * Responsibilities:
  * 1. Bounded protocol block wrapper stripping (language tags, localized copy prefixes,
- *    standard closing fences, and Case 3 standalone trailing fence with narrow Unicode
- *    suffix validated against a complete protocol prefix ending in function_call_end).
+ *    standard closing fences, and Case 3 standalone or inline trailing closing fence on
+ *    the final line with a bounded short suffix validated against a complete protocol
+ *    prefix ending in function_call_end).
  * 2. Limited non-standard backslash escape repair inside double-quoted JSON strings
  *    for complete `parameter` records (e.g. \s, \d, \. in regexes), without patching
  *    quotes, brackets, or structural corruption.
@@ -178,11 +179,13 @@ export const parseProtocolRecord = (
 };
 
 /**
- * Case 3 candidate trailing fence on a standalone last line:
- * 3+ backticks followed by a narrow Unicode letter/digit/whitespace suffix (bounded length,
- * rejecting quotes, brackets, braces, semicolons, and extra backticks).
+ * Case 3 candidate trailing fence on the final line (standalone or inline after `}`):
+ * 3+ backticks followed by horizontal whitespace and a bounded short suffix (1..12 Unicode
+ * code points of letters, marks, digits, dashes, regular punctuation, or horizontal spaces).
+ * Disallowed characters (all quotation marks and ASCII code punctuation) are rejected below.
  */
-const TRAILING_FENCE_CANDIDATE_RE = /^[ \t]*`{3,}[ \t]*([\p{L}\p{M}\p{N}\s]{1,32})$/u;
+const TRAILING_FENCE_RE = /`{3,}[ \t]*([\p{L}\p{M}\p{N}\p{Pd}\p{Po} \t]{1,12})$/u;
+const DISALLOWED_TRAILING_FENCE_CHAR_RE = /[\p{Quotation_Mark}#%&*\/:;@\\]/u;
 
 const isCompleteProtocolPrefix = (candidatePrefix: string): boolean => {
   if (!candidatePrefix) return false;
@@ -214,24 +217,30 @@ const isCompleteProtocolPrefix = (candidatePrefix: string): boolean => {
  * Strip only bounded protocol block wrappers:
  * - leading known language tag / Markdown opening fence / short localized copy prefix
  * - trailing optional Markdown closing fence (```)
- * - Case 3 standalone trailing fence line with narrow Unicode suffix, ONLY when the
- *   preceding prefix is a completely valid protocol block ending with function_call_end.
+ * - Case 3 standalone or inline trailing closing fence on the final line with a bounded
+ *   short suffix (<= 12 code points, no quotes/brackets/symbols/code punctuation), ONLY
+ *   when the preceding prefix is a completely valid protocol block ending with function_call_end.
  * Leaves code statements, JS/TS wrappers, JSON arrays, and prose intact so
  * readJsonObjectRecords reports hasUnexpectedText = true.
  */
 export const stripProtocolBlockWrappers = (raw: string): string => {
-  let cleaned = stripLocalizedPartialPrefix(raw.trim());
+  const cleaned = stripLocalizedPartialPrefix(raw.trim());
 
   if (/\s*`{3,}\s*$/.test(cleaned)) {
     return cleaned.replace(/\s*`{3,}\s*$/, '').trim();
   }
 
   const lastNewline = cleaned.lastIndexOf('\n');
-  if (lastNewline !== -1) {
-    const lastLine = cleaned.slice(lastNewline + 1);
-    const match = TRAILING_FENCE_CANDIDATE_RE.exec(lastLine);
-    if (match && match[1].trim().length <= 24) {
-      const candidatePrefix = cleaned.slice(0, lastNewline).trim();
+  const lastLineStart = lastNewline === -1 ? 0 : lastNewline + 1;
+  const lastLine = cleaned.slice(lastLineStart);
+  if (!lastLine.includes('```')) {
+    return cleaned;
+  }
+  const match = TRAILING_FENCE_RE.exec(lastLine);
+  if (match) {
+    const suffix = match[1].trim();
+    if (suffix.length > 0 && !DISALLOWED_TRAILING_FENCE_CHAR_RE.test(suffix)) {
+      const candidatePrefix = cleaned.slice(0, lastLineStart + match.index).trim();
       if (isCompleteProtocolPrefix(candidatePrefix)) {
         return candidatePrefix;
       }
