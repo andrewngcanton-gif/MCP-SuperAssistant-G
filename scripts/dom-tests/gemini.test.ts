@@ -28,7 +28,7 @@ import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDete
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
 import { hasVisibleGeminiStopControl, initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
 import { readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
-import { resetGeminiShorthandRecoveryForTests, showGeminiRecoveryManualEntry } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
+import { isGeminiShorthandOnlyResponse, resetGeminiShorthandRecoveryForTests, showGeminiRecoveryManualEntry } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
 import { resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
 import { GEMINI_RECOVERY_INSTRUCTIONS_KEY, GEMINI_RECOVERY_NOTE_TEXT, resolveGeminiRecoveryInstructions } from '@src/services/gemini-shorthand-recovery.service';
 import { buildUnknownToolError } from '@src/core/metaTools';
@@ -8660,62 +8660,83 @@ async function main() {
       resetGeminiRecoveryBudgetForTests();
       await setupTrustedToolTurn('/app/hld-hint-cleanup-two-cards');
 
-      const resp = document.createElement('model-response');
-      const prose = document.createElement('p');
-      prose.textContent = 'Writing both files now.';
-      const codeBlock = document.createElement('code-block');
-      const pre = document.createElement('pre');
-      pre.textContent = [
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
-        '{"type": "parameter", "key": "command", "value": "echo A"}',
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
-        '{"type": "parameter", "key": "command", "value": "echo B"}',
-      ].join('\n');
-      codeBlock.appendChild(pre);
-      resp.append(prose, codeBlock);
-      document.body.appendChild(resp);
-
-      await waitFor(() => resp.querySelectorAll('.function-block.function-loading').length === 2, 3000, 'both cards should start loading');
-      const cards = Array.from(resp.querySelectorAll<HTMLElement>('.function-block'));
-      const cardA = cards[0];
-      const cardB = cards[1];
-      const cardAId = cardA.getAttribute('data-block-id')!;
-
-      // Only Card A triggers abrupt-end warning -> hint mounts; Card B remains normal loading (never stalled)
-      document.dispatchEvent(new CustomEvent('stream-abruptly-ended', {
-        detail: { blockId: cardAId, element: cardA, rawContent: pre.textContent || '' },
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: { ...state.preferences, autoSubmit: false },
       }));
-      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'hint should mount when Card A stalls');
-      // Also mount a manual error entry to confirm completion cleanup never removes it
-      showGeminiRecoveryManualEntry(cardA, 'ERROR: runtime error', 1);
-      assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual entry present');
+      await waitFor(
+        () => (window as any).__mcpAutomationState?.autoSubmit === false,
+        1500,
+        'automation state did not publish Auto Submit off',
+      );
+      try {
+        const resp = document.createElement('model-response');
+        const prose = document.createElement('p');
+        prose.textContent = 'Writing both files now.';
+        const codeBlock = document.createElement('code-block');
+        const pre = document.createElement('pre');
+        pre.textContent = [
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+          '{"type": "parameter", "key": "command", "value": "echo A"}',
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+          '{"type": "parameter", "key": "command", "value": "echo B"}',
+        ].join('\n');
+        codeBlock.appendChild(pre);
+        resp.append(prose, codeBlock);
+        document.body.appendChild(resp);
 
-      // Card A closes first while Card B is still open -> hint must remain
-      pre.textContent = [
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
-        '{"type": "parameter", "key": "command", "value": "echo A"}',
-        '{"type": "function_call_end", "call_id": 2}',
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
-        '{"type": "parameter", "key": "command", "value": "echo B"}',
-      ].join('\n');
-      renderFunctionCall(pre, { current: false });
-      await sleep(120);
-      assert(!cardA.classList.contains('function-stalled'), 'Card A stalled state cleared');
-      assert(cardB.classList.contains('function-loading'), 'Card B is still loading (never stalled)');
-      assert(resp.querySelector('[data-mcp-shorthand-hint]') !== null, 'hint must stay while sibling Card B is still incomplete');
+        await waitFor(() => resp.querySelectorAll('.function-block.function-loading').length === 2, 3000, 'both cards should start loading');
+        const cards = Array.from(resp.querySelectorAll<HTMLElement>('.function-block'));
+        const cardA = cards[0];
+        const cardB = cards[1];
+        const cardAId = cardA.getAttribute('data-block-id')!;
 
-      // Card B now closes normally (without ever being stalled) -> justCompleted event must retire the stale hint
-      pre.textContent = [
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
-        '{"type": "parameter", "key": "command", "value": "echo A"}',
-        '{"type": "function_call_end", "call_id": 2}',
-        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
-        '{"type": "parameter", "key": "command", "value": "echo B"}',
-        '{"type": "function_call_end", "call_id": 3}',
-      ].join('\n');
-      renderFunctionCall(pre, { current: false });
-      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') === null, 2000, 'stale shorthand hint must retire once all cards complete');
-      assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual error-recovery entry must NOT be removed by protocol completion');
+        // Only Card A triggers abrupt-end warning -> hint mounts; Card B remains normal loading (never stalled)
+        document.dispatchEvent(new CustomEvent('stream-abruptly-ended', {
+          detail: { blockId: cardAId, element: cardA, rawContent: pre.textContent || '' },
+        }));
+        await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'hint should mount when Card A stalls');
+        // Also mount a manual error entry to confirm completion cleanup never removes it
+        showGeminiRecoveryManualEntry(cardA, 'ERROR: runtime error', 1);
+        assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual entry present');
+
+        // Card A closes first while Card B is still open -> hint must remain
+        pre.textContent = [
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+          '{"type": "parameter", "key": "command", "value": "echo A"}',
+          '{"type": "function_call_end", "call_id": 2}',
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+          '{"type": "parameter", "key": "command", "value": "echo B"}',
+        ].join('\n');
+        renderFunctionCall(pre, { current: false });
+        await sleep(120);
+        assert(!cardA.classList.contains('function-stalled'), 'Card A stalled state cleared');
+        assert(cardB.classList.contains('function-loading'), 'Card B is still loading (never stalled)');
+        assert(resp.querySelector('[data-mcp-shorthand-hint]') !== null, 'hint must stay while sibling Card B is still incomplete');
+
+        // Card B now closes normally (without ever being stalled) -> justCompleted event must retire the stale hint
+        pre.textContent = [
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+          '{"type": "parameter", "key": "command", "value": "echo A"}',
+          '{"type": "function_call_end", "call_id": 2}',
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+          '{"type": "parameter", "key": "command", "value": "echo B"}',
+          '{"type": "function_call_end", "call_id": 3}',
+        ].join('\n');
+        renderFunctionCall(pre, { current: false });
+        await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') === null, 2000, 'stale shorthand hint must retire once all cards complete');
+        assert(resp.querySelector('[data-mcp-recovery-manual]') !== null, 'manual error-recovery entry must NOT be removed by protocol completion');
+      } finally {
+        useUIStore.setState(state => ({
+          ...state,
+          preferences: { ...state.preferences, autoSubmit: true },
+        }));
+        await waitFor(
+          () => (window as any).__mcpAutomationState?.autoSubmit === true,
+          1500,
+          'automation state did not restore Auto Submit on',
+        );
+      }
     }
 
     // Subcase B: Card A recovers, but a separate unresolved drift <pre> remains in the same response -> hint MUST stay
@@ -8753,6 +8774,388 @@ async function main() {
       );
     }
   });
+  // Option 1: Legacy prose + pure malformed_protocol auto-recovery + strict export contract + negative boundary guards
+  await runTest('Option 1: prose + pure malformed_protocol auto-recovers once with 0 RPC while keeping isGeminiShorthandOnlyResponse=false', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/option1-prose-malformed-legacy');
+
+    const resp = document.createElement('model-response');
+    const prose = document.createElement('p');
+    prose.textContent = '已完成前置检查，接下来执行脚本更新状态。';
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo "ok" ... "取消" ..."}',
+      '{"type": "function_call_end", "call_id": 2}',
+    ].join('\n');
+    resp.append(prose, pre);
+    document.body.appendChild(resp);
+    checkForUnprocessedFunctionCalls();
+
+    assert(
+      isGeminiShorthandOnlyResponse(resp, pre) === false,
+      'isGeminiShorthandOnlyResponse export contract must remain false when body prose is present',
+    );
+    await waitFor(
+      () => page.sentMessages.length === 2,
+      6000,
+      'Option 1 must auto-recover once for prose + pure malformed_protocol',
+    );
+    await sleep(400);
+    assert(page.sentMessages.length === 2, `expected exactly 1 auto-recovery send, got ${page.sentMessages.length - 1}`);
+    assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'auto-recovery must include recovery note');
+    assert(calls.length === 1, `broken malformed call must execute 0 RPC (only seed=1), got ${calls.length}`);
+  });
+
+  await runTest('Option 1 export contract: no prose + advertised-but-disabled tool keeps isGeminiShorthandOnlyResponse=true while blocking auto-recovery', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/option1-disabled-contract');
+
+    useToolStore.setState(state => ({
+      ...state,
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+
+    const resp = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.read_files", "call_id": 2}',
+      '{"type": "parameter", "key": "items", "value": "broken "quote""}',
+      '{"type": "function_call_end", "call_id": 2}',
+    ].join('\n');
+    resp.appendChild(pre);
+    document.body.appendChild(resp);
+    checkForUnprocessedFunctionCalls();
+
+    assert(
+      isGeminiShorthandOnlyResponse(resp, pre) === true,
+      'isGeminiShorthandOnlyResponse must stay true for no-prose advertised-but-disabled tool',
+    );
+    await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'manual hint should mount');
+    await sleep(1000);
+    assert(page.sentMessages.length === 1, `auto-recovery must be blocked by allCallsEnabled=false, got ${page.sentMessages.length - 1}`);
+    assert(calls.length === 1, 'no RPC execution allowed for disabled broken call');
+  });
+
+  await runTest('Option 1 negative boundary guards: non-protocol pre, inline_call, pseudo_jsonl with prose, and mixed-call stay manual-only', async () => {
+    // Case A: prose + malformed_protocol + ordinary non-protocol code block (Fig 3 split)
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn('/app/option1-neg-extra-code-pre');
+
+      const resp = document.createElement('model-response');
+      const prose = document.createElement('p');
+      prose.textContent = '下面先执行命令。';
+      const preBad = document.createElement('pre');
+      preBad.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo "bad""}',
+        '{"type": "function_call_end", "call_id": 2}',
+      ].join('\n');
+      const preCode = document.createElement('pre');
+      preCode.textContent = 'const x = 1;\nconsole.log(x);';
+      resp.append(prose, preBad, preCode);
+      document.body.appendChild(resp);
+      checkForUnprocessedFunctionCalls();
+
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'Case A: manual hint should mount');
+      await sleep(800);
+      assert(page.sentMessages.length === 1, 'Case A: ordinary non-protocol <pre> must block auto-recovery');
+      assert(calls.length === 1, 'Case A: 0 broken RPC');
+    }
+
+    // Case B: prose + malformed_protocol + inline_call
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn('/app/option1-neg-malformed-plus-inline');
+
+      const resp = document.createElement('model-response');
+      const prose = document.createElement('p');
+      prose.textContent = '尝试两步操作。';
+      const preBad = document.createElement('pre');
+      preBad.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo "bad""}',
+        '{"type": "function_call_end", "call_id": 2}',
+      ].join('\n');
+      const preInline = document.createElement('pre');
+      preInline.textContent = JSON.stringify({ type: 'tool_call', id: '3', tool: 'webcodex.run_shell', args: { command: 'echo 3' } });
+      resp.append(prose, preBad, preInline);
+      document.body.appendChild(resp);
+      checkForUnprocessedFunctionCalls();
+
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'Case B: manual hint should mount');
+      await sleep(800);
+      assert(page.sentMessages.length === 1, 'Case B: prose + malformed_protocol + inline_call must block auto-recovery');
+      assert(calls.length === 1, 'Case B: 0 broken RPC');
+    }
+
+    // Case C: prose + inline_call and prose + pseudo_jsonl (zero-prose guardrail preserved)
+    for (const variant of [
+      {
+        name: 'prose + inline_call',
+        path: '/app/option1-neg-prose-inline',
+        text: JSON.stringify({ type: 'tool_call', id: '2', tool: 'webcodex.run_shell', args: { command: 'echo hi' } }),
+      },
+      {
+        name: 'prose + pseudo_jsonl',
+        path: '/app/option1-neg-prose-pseudo',
+        text: [
+          '{"type": "function_call", "name": "webcodex.run_shell", "call_id": 2}',
+          '{"type": "parameter", "key": "command", "value": "echo hi"}',
+          '{"type": "function_call_end", "call_id": 2}',
+        ].join('\n'),
+      },
+    ]) {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn(variant.path);
+
+      const resp = document.createElement('model-response');
+      const prose = document.createElement('p');
+      prose.textContent = '准备执行命令。';
+      const pre = document.createElement('pre');
+      pre.textContent = variant.text;
+      resp.append(prose, pre);
+      document.body.appendChild(resp);
+      checkForUnprocessedFunctionCalls();
+
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, `${variant.name}: manual hint should mount`);
+      await sleep(800);
+      assert(page.sentMessages.length === 1, `${variant.name}: zero-prose guardrail must block auto-recovery`);
+      assert(calls.length === 1, `${variant.name}: 0 drifted RPC`);
+    }
+
+    // Case D: Mixed-call (1 completed card + 1 malformed card), both with prose and without prose
+    for (const withProse of [false, true]) {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn(`/app/option1-neg-mixed-${withProse ? 'prose' : 'noprose'}`);
+
+      const resp = document.createElement('model-response');
+      if (withProse) {
+        const prose = document.createElement('p');
+        prose.textContent = '先查状态再跑下一条。';
+        resp.appendChild(prose);
+      }
+      const preGood = document.createElement('pre');
+      preGood.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo good-mixed"}',
+        '{"type": "function_call_end", "call_id": 2}',
+      ].join('\n');
+      const preBad = document.createElement('pre');
+      preBad.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+        '{"type": "parameter", "key": "command", "value": "echo "bad-mixed""}',
+        '{"type": "function_call_end", "call_id": 3}',
+      ].join('\n');
+      resp.append(preGood, preBad);
+      document.body.appendChild(resp);
+      checkForUnprocessedFunctionCalls();
+
+      await waitFor(() => calls.length === 2, 6000, `Mixed(${withProse}): good call must execute`);
+      await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, `Mixed(${withProse}): manual hint should mount for bad pre`);
+      await sleep(800);
+      const recoverySends = page.sentMessages.filter(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT));
+      assert(recoverySends.length === 0, `Mixed(${withProse}): Mixed-call guard must block auto-recovery, got ${recoverySends.length}`);
+      assert(calls.length === 2 && calls[1].args?.command === 'echo good-mixed', `Mixed(${withProse}): only good call may execute`);
+    }
+  });
+
+  // L1 + L4 Combined Acceptance Matrix (M1 - M4)
+  await runTest('L1 + L4 Matrix M1: valid protocol + allowed Case 3 trailing fence executes directly in both same-chunk and streaming arrival with 0 recovery hints/sends', async () => {
+    // Same-chunk arrival across allowed inline and punctuation tails
+    const tailVariants = [
+      { label: 'inline 방', tail: '``` 방' },
+      { label: 'standalone 。', tail: '\n```。' },
+      { label: 'inline 방。', tail: '``` 방。' },
+    ];
+    for (let i = 0; i < tailVariants.length; i++) {
+      const v = tailVariants[i];
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn(`/app/m1-same-chunk-${i}`);
+
+      const resp = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        `{"type": "parameter", "key": "command", "value": "echo m1-same-${i}"}`,
+        `{"type": "function_call_end", "call_id": 2}${v.tail}`,
+      ].join('\n');
+      resp.appendChild(pre);
+      document.body.appendChild(resp);
+      checkForUnprocessedFunctionCalls();
+
+      await waitFor(() => calls.length === 2, 6000, `M1 same-chunk (${v.label}): tool must execute directly`);
+      await waitFor(() => page.sentMessages.length === 2, 6000, `M1 same-chunk (${v.label}): result must auto-submit`);
+      await sleep(300);
+      assert(resp.querySelector('[data-mcp-shorthand-hint]') === null, `M1 same-chunk (${v.label}): must not mount recovery hint`);
+      assert(
+        page.sentMessages.filter(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT)).length === 0,
+        `M1 same-chunk (${v.label}): must trigger 0 recovery sends`,
+      );
+    }
+
+    // Chunked streaming arrival: loading card first while Stop is visible, then final chunk adds function_call_end + ``` 방 and Stop hides
+    {
+      resetGeminiShorthandRecoveryForTests();
+      resetGeminiRecoveryBudgetForTests();
+      const { page, calls } = await setupTrustedToolTurn('/app/m1-streaming-chunked');
+
+      page.setStop(true);
+      const resp = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo m1-stream"}',
+      ].join('\n');
+      resp.appendChild(pre);
+      document.body.appendChild(resp);
+
+      await waitFor(() => resp.querySelector('.function-block.function-loading') !== null, 3000, 'M1 streaming: loading card must appear');
+      assert(calls.length === 1, 'M1 streaming: must not execute before end chunk');
+
+      pre.textContent = [
+        '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+        '{"type": "parameter", "key": "command", "value": "echo m1-stream"}',
+        '{"type": "function_call_end", "call_id": 2}``` 방',
+      ].join('\n');
+      page.setStop(false);
+      renderFunctionCall(pre, { current: false });
+
+      await waitFor(() => calls.length === 2, 6000, 'M1 streaming: final chunk with inline trailing fence must complete and execute');
+      await waitFor(() => page.sentMessages.length === 2, 6000, 'M1 streaming: tool result must auto-submit');
+      await sleep(300);
+      assert(resp.querySelector('.function-block.function-loading') === null, 'M1 streaming: loading card must not stay stuck or roll back');
+      assert(resp.querySelector('[data-mcp-shorthand-hint]') === null, 'M1 streaming: must not mount recovery hint');
+      assert(
+        page.sentMessages.filter(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT)).length === 0,
+        'M1 streaming: must trigger 0 recovery sends',
+      );
+    }
+  });
+
+  await runTest('L1 + L4 Matrix M2: corrupted parameter + allowed short tail + prose stays malformed_protocol (0 RPC) and auto-recovers once', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/m2-corrupted-plus-short-tail');
+
+    const resp = document.createElement('model-response');
+    const prose = document.createElement('p');
+    prose.textContent = '下面运行修复命令。';
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo "bad""}',
+      '{"type": "function_call_end", "call_id": 2}``` 방',
+    ].join('\n');
+    resp.append(prose, pre);
+    document.body.appendChild(resp);
+    checkForUnprocessedFunctionCalls();
+
+    await waitFor(
+      () => page.sentMessages.length === 2,
+      6000,
+      'M2: malformed_protocol with short tail + prose must auto-recover once under Option 1',
+    );
+    await sleep(400);
+    assert(page.sentMessages.length === 2, `M2: expected 1 recovery send, got ${page.sentMessages.length - 1}`);
+    assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'M2: recovery send must include recovery note');
+    assert(calls.length === 1, `M2: broken call must execute 0 RPC (only seed=1), got ${calls.length}`);
+  });
+
+  await runTest('L1 + L4 Matrix M3: long English monologue after closing fence + middle fence + repeated call_id is never executed and respects single auto-recovery budget', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls, appendSentResult } = await setupTrustedToolTurn('/app/m3-monologue-budget');
+
+    const fig4Payload = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo first"}',
+      '{"type": "function_call_end", "call_id": 2}',
+      "``` Legal? No, stop! I'll delete that mentally and call again.",
+      '```jsonl',
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo second"}',
+      '{"type": "function_call_end", "call_id": 2}',
+    ].join('\n');
+
+    // Round 1: must NOT execute, auto-recovers once
+    const resp1 = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.textContent = fig4Payload;
+    resp1.appendChild(pre1);
+    document.body.appendChild(resp1);
+    checkForUnprocessedFunctionCalls();
+
+    await waitFor(
+      () => page.sentMessages.length === 2,
+      6000,
+      'M3 Round 1: malformed monologue block must auto-recover once',
+    );
+    await sleep(300);
+    assert(calls.length === 1, `M3 Round 1: must execute 0 RPC (only seed=1), got ${calls.length}`);
+    assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'M3 Round 1: must send recovery note');
+    appendSentResult(page.sentMessages[1]);
+
+    // Round 2 (consecutive same shape without a new successful tool execution): budget exhausted -> 0 additional auto-send
+    const resp2 = document.createElement('model-response');
+    const pre2 = document.createElement('pre');
+    pre2.textContent = fig4Payload;
+    resp2.appendChild(pre2);
+    document.body.appendChild(resp2);
+    checkForUnprocessedFunctionCalls();
+
+    await waitFor(() => resp2.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'M3 Round 2: manual hint should mount');
+    await sleep(800);
+    assert(page.sentMessages.length === 2, `M3 Round 2: budget must block second auto-recovery, got ${page.sentMessages.length - 1}`);
+    assert(calls.length === 1, `M3 Round 2: must still execute 0 RPC, got ${calls.length}`);
+  });
+
+  await runTest('L1 + L4 Matrix M4: L1-repaired executable block + corrupted sibling block hits Mixed-call guard (good RPC=1, bad RPC=0, auto-recovery=0)', async () => {
+    resetGeminiShorthandRecoveryForTests();
+    resetGeminiRecoveryBudgetForTests();
+    const { page, calls } = await setupTrustedToolTurn('/app/m4-l1-good-plus-bad-mixed');
+
+    const resp = document.createElement('model-response');
+    const prose = document.createElement('p');
+    prose.textContent = '并行执行两个步骤。';
+    const preGood = document.createElement('pre');
+    preGood.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+      '{"type": "parameter", "key": "command", "value": "echo m4-good"}',
+      '{"type": "function_call_end", "call_id": 2}``` 방',
+    ].join('\n');
+    const preBad = document.createElement('pre');
+    preBad.textContent = [
+      '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 3}',
+      '{"type": "parameter", "key": "command", "value": "echo "m4-bad""}',
+      '{"type": "function_call_end", "call_id": 3}',
+    ].join('\n');
+    resp.append(prose, preGood, preBad);
+    document.body.appendChild(resp);
+    checkForUnprocessedFunctionCalls();
+
+    await waitFor(() => calls.length === 2, 6000, 'M4: L1-repaired good block must execute');
+    await waitFor(() => page.sentMessages.length === 2, 6000, 'M4: good call result must auto-submit');
+    await waitFor(() => resp.querySelector('[data-mcp-shorthand-hint]') !== null, 2000, 'M4: manual hint should mount for bad block');
+    await sleep(600);
+
+    const goodCalls = calls.slice(1).filter(c => c.args?.command === 'echo m4-good');
+    const badCalls = calls.slice(1).filter(c => String(c.args?.command ?? '').includes('m4-bad'));
+    const recoverySends = page.sentMessages.filter(m => m.includes(GEMINI_RECOVERY_NOTE_TEXT));
+    assert(goodCalls.length === 1, `M4: good call RPC must be 1, got ${goodCalls.length}`);
+    assert(badCalls.length === 0, `M4: bad call RPC must be 0, got ${badCalls.length}`);
+    assert(calls.length === 2, `M4: total RPC calls must be seed(1) + good(1) = 2, got ${calls.length}`);
+    assert(recoverySends.length === 0, `M4: auto-recovery sends must be 0, got ${recoverySends.length}`);
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

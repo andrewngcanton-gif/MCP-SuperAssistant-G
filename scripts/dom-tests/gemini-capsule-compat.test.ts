@@ -3286,6 +3286,76 @@ const countOccurrences = (haystack: string, needle: string): number => {
         assert(page.sentMessages.length === 2, `[capsule] Expected 1 recovery send, got ${page.sentMessages.length - 1}`);
         assert(rpcCalls.length === 0, `[capsule] Fabricated tool must never execute RPC, got ${JSON.stringify(rpcCalls)}`);
       });
+
+      await runTest(`[${variant}] Option 1: prose + pure malformed_protocol (unescaped quotes) auto-recovers once with 0 RPC while keeping isGeminiShorthandOnlyResponse=false`, async () => {
+        resetGeminiShorthandRecoveryForTests();
+        resetGeminiRecoveryBudgetForTests();
+        resetGeminiTurnGateForTests();
+        window.__setMockPath('/app/option1-prose-malformed-capsule');
+        const page = mountVariant('capsule');
+        setupGeminiAdapter();
+        useToolStore.setState(state => ({
+          ...state,
+          availableTools: [
+            { name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' },
+          ] as any,
+          enabledTools: new Set(['webcodex.run_shell']),
+          catalogListVerified: true,
+          enablementLoadedOk: true,
+          isRefreshingCatalog: false,
+          isLoadingEnablement: false,
+        }));
+        useConnectionStore.setState(state => ({ ...state, status: 'connected' }));
+        initializeGeminiTurnGate();
+        await automationService.initialize();
+        await automationService.updateAutomationStateOnWindow();
+        initializeGeminiShorthandRecovery();
+        instructionsState.instructions =
+          "[SuperAssistant tools — provided by the user's browser extension]\n<system>You have real tools via MCP SuperAssistant.</system>";
+
+        const rpcCalls: string[] = [];
+        (window as any).mcpClient = {
+          isReady: () => true,
+          callTool: async (name: string) => {
+            rpcCalls.push(name);
+            return 'ok';
+          },
+        };
+
+        page.triggerUserSendViaButton('Run shell command');
+        page.appendUserBubble('Run shell command', { id: 'u_opt1_0' });
+        markGeminiToolResultSent({});
+        page.appendUserBubble('<function_result call_id="1">ok</function_result>', { id: 'u_opt1_1' });
+
+        const reply = page.appendShorthandModelResponse({
+          turnId: 'm_opt1_1',
+          toolName: 'webcodex.run_shell',
+          args: {},
+        });
+        reply.pre.textContent = [
+          '{"type": "function_call_start", "name": "webcodex.run_shell", "call_id": 2}',
+          '{"type": "parameter", "key": "command", "value": "echo "ok" ... "取消" ..."}',
+          '{"type": "function_call_end", "call_id": 2}',
+        ].join('\n');
+        const prose = document.createElement('p');
+        prose.textContent = '已完成前置检查，接下来执行脚本更新状态。';
+        const codeBlockHost = reply.pre.closest('code-block, .code-block, [data-testid="code-block"]') ?? reply.pre;
+        codeBlockHost.parentElement?.insertBefore(prose, codeBlockHost);
+
+        assert(
+          isGeminiShorthandOnlyResponse(reply.modelResponse, reply.pre) === false,
+          '[capsule] Exported isGeminiShorthandOnlyResponse must stay false when body prose is present',
+        );
+        scanGeminiShorthandRecovery(reply.pre);
+        await waitFor(
+          () => page.sentMessages.length === 2,
+          4000,
+          '[capsule] Option 1 must auto-recover once for prose + pure malformed_protocol',
+        );
+        await sleep(300);
+        assert(page.sentMessages.length === 2, `[capsule] Expected 1 recovery send, got ${page.sentMessages.length - 1}`);
+        assert(rpcCalls.length === 0, `[capsule] Malformed call must execute 0 RPC, got ${JSON.stringify(rpcCalls)}`);
+      });
     }
   }
 

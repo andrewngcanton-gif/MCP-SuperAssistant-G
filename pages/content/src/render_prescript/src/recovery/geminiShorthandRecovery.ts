@@ -202,34 +202,7 @@ const cardBelongsToPres = (card: Element, pres: readonly HTMLPreElement[]): bool
   });
 };
 
-/**
- * Automatic recovery is stricter than the manual hint: the reply may contain one or more
- * drift/malformed blocks (and their unexecuted loading/stalled cards), but no completed
- * tool cards (mixed-call stays manual-only), no prose, and no unrelated content.
- */
-export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreElement): boolean => {
-  const pres = countTopLevelPres(response);
-  if (pres.length === 0 || !pres.includes(pre)) return false;
-
-  const cards = Array.from(response.querySelectorAll('.function-block'));
-  // Mixed-call guard: if any card in this response already completed, keep recovery manual-only.
-  if (cards.some(isCompletedFunctionCard)) return false;
-  // Allow only incomplete loading/stalled cards belonging to the candidate source <pre>s.
-  if (cards.some(card => !isIncompleteFunctionCard(card) || !cardBelongsToPres(card, pres))) {
-    return false;
-  }
-
-  const advertised = advertisedTools();
-  const enabled = enabledTools();
-  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
-  for (const candidate of pres) {
-    const classification = classifyGeminiDrift(candidate.textContent || '');
-    if (!classification || classification.calls.length === 0) return false;
-    if (!classification.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady }) !== null)) {
-      return false;
-    }
-  }
-
+const hasResponseBodyProse = (response: Element, pres: readonly HTMLPreElement[]): boolean => {
   const bodyRoot = resolveResponseBodyRoot(response, pres);
   const clone = bodyRoot.cloneNode(true) as Element;
   clone
@@ -272,7 +245,54 @@ export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreEle
       ].join(','),
     )
     .forEach(node => node.remove());
-  return (clone.textContent || '').replace(/\s+/g, '').length === 0;
+  return (clone.textContent || '').replace(/\s+/g, '').length > 0;
+};
+
+const inspectRecoveryResponse = (
+  response: Element,
+  pre: HTMLPreElement,
+): { pres: HTMLPreElement[]; allMalformedProtocol: boolean; allCallsEnabled: boolean } | null => {
+  const pres = countTopLevelPres(response);
+  if (pres.length === 0 || !pres.includes(pre)) return null;
+
+  const cards = Array.from(response.querySelectorAll('.function-block'));
+  // Mixed-call guard: if any card in this response already completed, keep recovery manual-only.
+  if (cards.some(isCompletedFunctionCard)) return null;
+  // Allow only incomplete loading/stalled cards belonging to the candidate source <pre>s.
+  if (cards.some(card => !isIncompleteFunctionCard(card) || !cardBelongsToPres(card, pres))) {
+    return null;
+  }
+
+  const advertised = advertisedTools();
+  const enabled = enabledTools();
+  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
+  let allMalformedProtocol = true;
+  let allCallsEnabled = true;
+  for (const candidate of pres) {
+    const classification = classifyGeminiDrift(candidate.textContent || '');
+    if (!classification || classification.calls.length === 0) return null;
+    if (classification.driftKind !== 'malformed_protocol') {
+      allMalformedProtocol = false;
+    }
+    for (const call of classification.calls) {
+      const resolved = resolveDriftToolMatch(call, advertised, enabled, { catalogReady });
+      if (resolved === null) return null;
+      if (resolved.isEnabled !== true) {
+        allCallsEnabled = false;
+      }
+    }
+  }
+  return { pres, allMalformedProtocol, allCallsEnabled };
+};
+
+/**
+ * Strict shorthand-only response check: the reply may contain one or more
+ * drift/malformed blocks (and their unexecuted loading/stalled cards), but no completed
+ * tool cards (mixed-call stays manual-only), no prose, and no unrelated content.
+ */
+export const isGeminiShorthandOnlyResponse = (response: Element, pre: HTMLPreElement): boolean => {
+  const inspected = inspectRecoveryResponse(response, pre);
+  return inspected !== null && !hasResponseBodyProse(response, inspected.pres);
 };
 
 const automationFullyOn = (): boolean => {
@@ -484,23 +504,9 @@ const maybeRequestAutomaticRetry = (match: GeminiShorthandMatch, hint: HTMLEleme
   const sessionId = getCurrentConversationSessionId();
   if (!canAutoRecover(sessionId)) return; // one automatic full-instructions retry per failure chain
   if (!trustedSendMatches()) return;
-  if (!isGeminiShorthandOnlyResponse(match.response, match.pre)) return;
-  const allCalls: GeminiShorthandCall[] = [];
-  for (const candidate of countTopLevelPres(match.response)) {
-    const classified = classifyGeminiDrift(candidate.textContent || '');
-    if (!classified || classified.calls.length === 0) return;
-    allCalls.push(...classified.calls);
-  }
-  const advertised = advertisedTools();
-  const enabled = enabledTools();
-  const catalogReady = isCatalogReadyForNamespaceRecovery(advertised);
-  if (
-    allCalls.length === 0 ||
-    !match.calls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady })?.isEnabled === true) ||
-    !allCalls.every(c => resolveDriftToolMatch(c, advertised, enabled, { catalogReady })?.isEnabled === true)
-  ) {
-    return;
-  }
+  const inspected = inspectRecoveryResponse(match.response, match.pre);
+  if (!inspected || !inspected.allCallsEnabled) return;
+  if (!inspected.allMalformedProtocol && hasResponseBodyProse(match.response, inspected.pres)) return;
 
   autoAttemptToken = sent.token;
   autoInFlight = true;
