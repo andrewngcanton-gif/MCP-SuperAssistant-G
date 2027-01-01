@@ -686,6 +686,38 @@ async function main() {
       assert(calls.length === 0, `Scenario 1 expected 0 callTool calls after switch, got ${calls.length}`);
       assert(page.sentMessages.length === 0, `Scenario 1 expected 0 auto-send messages, got ${page.sentMessages.length}`);
 
+      // Scenario 1b: same profile, revision bump during autoExecuteDelay -> abort (0 calls, 0 auto-send)
+      useConnectionStore.setState(state => ({
+        ...state,
+        status: 'connected',
+        activeProfileId: 'prof-same',
+        activeRevision: 10,
+      }));
+      const preRevBump = document.createElement('pre');
+      preRevBump.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 9913 }),
+        JSON.stringify({ type: 'parameter', key: 'cmd', value: 'echo rev-bump' }),
+        JSON.stringify({ type: 'function_call_end', call_id: 9913 }),
+      ].join('\n');
+      page.main.appendChild(preRevBump);
+      assert(renderFunctionCall(preRevBump, { current: false }) === true, 'Scenario 1b card must render');
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      useConnectionStore.setState(state => ({
+        ...state,
+        status: 'connected',
+        activeProfileId: 'prof-same',
+        activeRevision: 11,
+      }));
+      await waitFor(
+        () => (window as any).__mcpAutoExecScheduled === 0 && (window as any).__mcpExecPending === 0,
+        3000,
+        'Scenario 1b auto-exec timer and queue should drain',
+      );
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert(calls.length === 0, `Scenario 1b expected 0 callTool calls after same-profile revision bump, got ${calls.length}`);
+      assert(page.sentMessages.length === 0, `Scenario 1b expected 0 auto-send messages, got ${page.sentMessages.length}`);
+
       // Scenario 2: no profile switch -> callTool receives expectedProfileId & expectedRevision
       useConnectionStore.setState(state => ({
         ...state,

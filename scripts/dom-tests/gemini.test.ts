@@ -26,10 +26,10 @@ import { renderFunctionCall, renderedFunctionBlocks, processedElements, performa
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
 import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDetector';
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
-import { hasVisibleGeminiStopControl, initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
+import { getGeminiToolResultSent, hasVisibleGeminiStopControl, initializeGeminiTurnGate, markGeminiToolResultSent, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
 import { readEditableText } from '@src/render_prescript/src/provenance/geminiControls';
 import { isGeminiShorthandOnlyResponse, resetGeminiShorthandRecoveryForTests, showGeminiRecoveryManualEntry } from '@src/render_prescript/src/recovery/geminiShorthandRecovery';
-import { resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
+import { canAutoRecover, resetGeminiRecoveryBudgetForTests } from '@src/render_prescript/src/recovery/geminiRecoveryBudget';
 import { GEMINI_RECOVERY_INSTRUCTIONS_KEY, GEMINI_RECOVERY_NOTE_TEXT, resolveGeminiRecoveryInstructions } from '@src/services/gemini-shorthand-recovery.service';
 import { buildUnknownToolError } from '@src/core/metaTools';
 import { mcpClient } from '@src/core/mcp-client';
@@ -9027,7 +9027,6 @@ async function main() {
         '{"type": "function_call_end", "call_id": 2}``` 방',
       ].join('\n');
       page.setStop(false);
-      renderFunctionCall(pre, { current: false });
 
       await waitFor(() => calls.length === 2, 6000, 'M1 streaming: final chunk with inline trailing fence must complete and execute');
       await waitFor(() => page.sentMessages.length === 2, 6000, 'M1 streaming: tool result must auto-submit');
@@ -9103,6 +9102,14 @@ async function main() {
     assert(calls.length === 1, `M3 Round 1: must execute 0 RPC (only seed=1), got ${calls.length}`);
     assert(page.sentMessages[1].includes(GEMINI_RECOVERY_NOTE_TEXT), 'M3 Round 1: must send recovery note');
     appendSentResult(page.sentMessages[1]);
+    assert(!canAutoRecover(), 'M3 Round 1 must consume failure-chain budget');
+    const prevToken = getGeminiToolResultSent()!.token;
+    markGeminiToolResultSent({});
+    assert(
+      getGeminiToolResultSent()!.token !== prevToken,
+      'M3 Round 2 must use a distinct token so budget gate is actually tested',
+    );
+    assert(!canAutoRecover(), 'token update without progress must not reset budget');
 
     // Round 2 (consecutive same shape without a new successful tool execution): budget exhausted -> 0 additional auto-send
     const resp2 = document.createElement('model-response');

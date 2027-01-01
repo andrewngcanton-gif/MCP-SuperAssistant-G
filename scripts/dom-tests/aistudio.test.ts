@@ -1514,6 +1514,51 @@ async function main() {
       assert(calls === 0, `Card must not be adopted after navigation, got ${calls}`);
       assert(page.sentMessages.length === 1, `Only the original prompt may be sent, got ${page.sentMessages.length}`);
     }
+
+    // 14d. Same profile with revision bump before deferred adoption must fail closed
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      try {
+        const page = await mountLateTurnPage('/prompts/late-revision-bump');
+        useConnectionStore.setState(state => ({
+          ...state,
+          status: 'connected',
+          activeProfileId: 'prof-same',
+          activeRevision: 1,
+        }));
+        let calls = 0;
+        (window as any).mcpClient = { isReady: () => true, callTool: async () => { calls++; return 'REV_BUMP'; } };
+
+        submitPrompt(page, 'Pending then revision bump');
+        const userTurn = page.appendUserTurn('rev-user', '');
+        const { block: modelBlock } = page.appendModelTurn('rev-model', '');
+        const pre = buildCallPre('list_projects', 62, ['{"type":"parameter","key":"query","value":"rev"}']);
+        modelBlock.replaceWith(pre);
+        assert(renderFunctionCall(pre, { current: false }), '14d pending card renders');
+        assert(isAistudioTurnDeferred(pre) === true, '14d card must be deferred before userTurn text arrives');
+
+        useConnectionStore.setState(state => ({
+          ...state,
+          status: 'connected',
+          activeProfileId: 'prof-same',
+          activeRevision: 2,
+        }));
+        userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Pending then revision bump';
+        checkForUnprocessedFunctionCalls();
+        await sleep(1200);
+        assert(calls === 0, `14d card must not execute after same-profile revision bump, got ${calls}`);
+        assert(page.sentMessages.length === 1, `14d only the original prompt may be sent, got ${page.sentMessages.length}`);
+      } finally {
+        useConnectionStore.setState(state => ({
+          ...state,
+          activeProfileId: null,
+          activeRevision: null,
+        }));
+      }
+    }
   });
 
 
