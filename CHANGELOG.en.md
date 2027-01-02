@@ -10,6 +10,12 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.3.9 (2027-01-02)
+
+- **Expanded trailing code-fence cleanup while tightening false-positive boundaries.** Building on `v0.3.8`'s standalone last-line handling, the parser now also strips **inline-glued** closing fences (including single-line calls and the final call in a multi-call block, e.g. ```` }``` 방 ````, ```` } ``` 發行 ````) and short suffixes with **common punctuation, dashes, or ellipses** (e.g. ```` ```。 ````, ```` ``` — ````, ```` ``` … ````) so valid calls execute directly. At the same time, the suffix cap is tightened to 12 characters and rejects quotes, brackets, code symbols, cross-newline text, and long thinking monologues so ordinary prose or incomplete calls are never mis-parsed.
+- **Automatic retry on Gemini for broken protocol blocks preceded by explanatory text.** When Gemini writes a short normal explanation (e.g. "Let me check that file first") before a malformed tool-call block (such as an unescaped quote in parameters), full automation no longer stalls on the manual button and automatically prompts the model once to resend in valid MCP format (never executing broken calls directly). Ordinary code blocks, prose + bare shorthand JSON, and mixed valid + broken calls stay strictly protected against false triggers.
+- **Expanded automated regression coverage for multi-profile configs and recovery flows.** Added unit and headless Chrome DOM tests covering multi-profile MCP server validation, content-script bridge sync and auth error latching, revision-change execution guards, and Gemini streaming recovery / budget boundaries.
+
 ### v0.3.8 (2026-12-29)
 
 - **Significantly fewer Gemini auto-execution stalls and dropped calls (#22).** Unified recovery for drifted `{"type":"function_call",...}` blocks, 3-key shorthand JSON, malformed protocol blocks, and invented tool names under active enabled MCP namespaces (never executing malformed calls directly—always guiding the model to resend in valid MCP format). Also fixed missed recovery scans after long >30s thinking phases and re-attaches cached cards in order if the host page re-renders mid-turn without losing in-flight results.

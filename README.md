@@ -208,15 +208,15 @@ Once the proxy is running, verify that the default profile uses **SSE** at `http
 
 ## Changelog
 
+### v0.3.9 (2027-01-02)
+
+- **Improved trailing-fence cleanup and Gemini auto-retry for broken calls with prose.** Now handles inline-glued closing fences (including single-line and multi-call endings, e.g. ```` }``` 방 ````) and short punctuation/dash/ellipsis suffixes (e.g. ```` ```。 ````, ```` ``` — ````) while tightening the cap to 12 characters to reject quotes, code symbols, and long prose. On Gemini, full automation now also auto-retries once when explanatory text precedes a broken protocol block (broken calls never execute; normal code blocks and mixed calls stay protected).
+- **Expanded automated regression coverage for recent releases.** Added unit and browser DOM tests covering multi-profile MCP server validation, profile-revision execution guards, and Gemini streaming recovery boundaries.
+
 ### v0.3.8 (2026-12-29)
 
 - **Fewer Gemini auto-run stalls on format glitches and long scripts (#22).** Recovers cleanly when the model emits drifted shorthand/pseudo-JSONL calls, invents a tool name under an active MCP server, adds stray characters after a closing code fence, or drops newline/regex escapes inside long scripts; keeps cards and in-flight results intact across page re-renders, and fixes dark-on-dark recovery hints and lingering banners in light mode.
 - **Fixed AI Studio first-turn auto-submit when opening chats with `?model=...`.** Tool results are no longer dropped when a new-chat URL with query parameters transitions to its permanent chat ID.
-
-### v0.3.7 (2026-12-27)
-
-- **Added multi-profile MCP server configuration with Bearer Token and custom HTTP headers.** Manage multiple `Streamable HTTP`, `SSE`, and `WebSocket` server profiles in Extension Settings with extension-isolated credential storage (never exposed to web pages) and safe profile switching from the sidebar gear menu `⚙`; existing local configs migrate automatically into `Default`, with `401`/`403` error latching, per-origin permission checks, and revision-gated tool execution.
-- **Expanded InstructionManager import/export DOM regression tests.** Added headless Chrome tests for file read failures, missing fields, repeated same-file imports, and real Blob export/re-import round-trips.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md); for deep customization, see [CUSTOMIZATIONS.en.md](CUSTOMIZATIONS.en.md).
 

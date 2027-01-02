@@ -87,6 +87,15 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.zh-CN.md](README.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.3.9（2027-01-02）
+
+- **统一并收紧末行尾围栏剥离规则（`protocolText.ts`）：**
+  - 将 Case 3 尾围栏剥离统一收口到最后一行（```` lastLine.includes('```') ```` 快速路径，严禁跨换行），以单一正则 `` /`{3,}[ \t]*([\p{L}\p{M}\p{N}\p{Pd}\p{Po} \t]{1,12})$/u `` 配合禁字符集 `/[\p{Quotation_Mark}#%&*\/:;@\\]/u` 实现：在继续要求前置内容严格通过 `isCompleteProtocolPrefix`（闭合至 `function_call_end`）的前提下，同时覆盖独立末行与行内粘连（含无换行单行与多条调用末条，如 ```` }``` 방 ````、```` } ``` 發行 ````）及常见标点/破折号/省略号短后缀（如 ```` ```。 ````、```` ``` — ````、```` ``` … ````）；同时将允许后缀长度收紧至 12 个 Unicode 码位，显式拒收中英文引号、各类括号、代码符号、emoji、额外反引号、跨换行后缀及长段思考独白（被拒长独白交由损坏协议恢复兜底）。
+- **放宽 Gemini「正文 + 纯损坏协议块」自动恢复（`geminiShorthandRecovery.ts`）：**
+  - 保持导出函数 `isGeminiShorthandOnlyResponse` 的严格零正文契约与既有边界不变，抽离内部 `hasResponseBodyProse`（完整保留既有 34 个宿主忽略选择器）与 `inspectRecoveryResponse`；在 `maybeRequestAutomaticRetry` 中保留全部既有门禁（全自动、可信回传令牌、单次恢复预算、Mixed-call 守卫、全部候选工具已启用等），仅当回复内所有顶层源 `<pre>` 均分类为 `malformed_protocol` 时豁免零正文校验，使「过渡说明 + 损坏协议块」可自动触发 1 次完整指令重传（0 坏调用执行），同时继续对 `inline_call` / `pseudo_jsonl` 保持零正文护栏并拦截普通代码块与混合调用。
+- **自动化回归测试补强：**
+  - 新增 `packages/shared/tests/mcpProfiles.test.ts`（接入 `package.json` `test:unit`，覆盖 `validateProfileConfig`、`isNonLoopbackHttpWithCredentials`、`isLoopbackUrl`，`pnpm test:unit` 增至 **277 通过 / 0 失败 / 1 跳过**）；扩充 `mcp-error-propagation.test.ts`（11 → 14，补齐 v0.3.7 内容脚本 `mcpClient` 桥接心跳、配置变更广播与 `forceReconnect` 终态）、`chatgpt.test.ts`（12/12，新增同配置仅修订号递增阻断自动执行）、`aistudio.test.ts`（37/37，新增延迟卡片同配置修订号递增 0 RPC / 0 提交）、`gemini.test.ts`（115 → 122，覆盖 Option 1 正/负边界、M1–M4 联合矩阵，并加固 M1 纯 `MutationObserver` 流式路径与 M3 独立恢复预算门禁）及 `gemini-capsule-compat.test.ts`（62 → 63），11 套无头 Chrome DOM 测试共 **321 / 321 通过**。
+
 ### v0.3.8（2026-12-29）
 
 - **统一协议纯文本有界容错与原文展示单源收口（`protocolText.ts`、`jsonFunctionParser.ts`）：**
